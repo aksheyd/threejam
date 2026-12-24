@@ -1,4 +1,4 @@
-// Skyhop, in 3D. W, A, S, and D or the arrows run, and Space jumps, from island to island to the flag. Gems on the way score, and three falls end the game.
+// Skyhop, in 3D. W, A, S, and D run, and Space jumps, from island to island to the flag. Gems on the way score, and three falls end the game.
 import { defineGame, group, look, oneOf, type Context, type Entities, type World } from 'threejam'
 
 // Each island is a box whose top is grass. sway is how far it swings to each side.
@@ -23,7 +23,7 @@ const entities = {
   sun: { light: 'sun', yaw: -0.35, pitch: -1.25, color: '#fff3d6', power: 0.85 },
   sky: { light: 'ambient', color: '#cfe6ff', power: 0.5 },
   clouds: group(8, (i) => ({
-    x: (i % 2 === 0 ? -1 : 1) * (5 + i % 3), y: (i * 3) % 5 - 3, z: -4 * i,
+    x: (i % 2 === 0 ? -1 : 1) * (5 + i % 3), y: (i * 3) % 5 - 3, z: 0 - 4 * i,
     parts: {
       left: { shape: 'sphere', x: -0.85, w: 1.4, h: 0.8, d: 1.2 },
       middle: { shape: 'sphere', y: 0.25, w: 1.6, h: 1.4, d: 1.5 },
@@ -106,8 +106,8 @@ function overlap(player: Skyhop['player'], island: Island, margin: number): { x:
 function move(world: Skyhop, ctx: Context): void {
   const { player, islands } = world
   const { held } = ctx.input
-  let dx = (held('Right') || held('D') ? 1 : 0) - (held('Left') || held('A') ? 1 : 0)
-  let dz = (held('Down') || held('S') ? 1 : 0) - (held('Up') || held('W') ? 1 : 0)
+  let dx = Number(held('D')) - Number(held('A'))
+  let dz = Number(held('S')) - Number(held('W'))
   if (dx !== 0 && dz !== 0) {
     dx *= Math.SQRT1_2
     dz *= Math.SQRT1_2

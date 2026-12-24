@@ -13,7 +13,7 @@ test('the autopilot takes every gem and reaches the flag without a fall', () => 
 test('nothing moves the player until Space starts the game, and then it runs the way it faces', () => {
   const waiting = simulate(skyhop, { ticks: 60, hold: ['W'] }).world
   assert.deepEqual([waiting.game.state, waiting.player.z], ['ready', 0.4])
-  const { player } = simulate(skyhop, { ticks: 13, press: ['Space@1'], hold: ['Up@2-13', 'Right@2-13'] }).world
+  const { player } = simulate(skyhop, { ticks: 13, press: ['Space@1'], hold: ['W@2-13', 'D@2-13'] }).world
   const facing = forward(player)
   const ran = 2.2 * (12 / 60)
   assert.ok(Math.abs(player.x - facing.x * ran) < 1e-9 && Math.abs(player.z - facing.z * ran) < 1e-9, `at ${player.x}, ${player.z}`)

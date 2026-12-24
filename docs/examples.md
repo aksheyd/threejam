@@ -6,7 +6,7 @@ All nine use the same 3D world. Skyhop uses a perspective camera. The others use
 
 | Game | How to play | Worth reading for |
 | --- | --- | --- |
-| [Skyhop](../games/skyhop) ([play](https://aksheyd.github.io/threejam/skyhop.html)) | Space starts and jumps. Use the arrows or W, A, S, and D to run. Reach the flag before you fall three times. | A perspective camera that follows the player, shadows, moving platforms, landing and side collisions in `game.ts`, and an [autopilot](../games/skyhop/autopilot.ts) that collects all five gems |
+| [Skyhop](../games/skyhop) ([play](https://aksheyd.github.io/threejam/skyhop.html)) | Space starts and jumps. Use W, A, S, and D to run. Reach the flag before you fall three times. | A perspective camera that follows the player, shadows, moving platforms, landing and side collisions in `game.ts`, and an [autopilot](../games/skyhop/autopilot.ts) that collects all five gems |
 | [Pong](../games/pong) ([play](https://aksheyd.github.io/threejam/pong.html)) | W and S move the left paddle, Up and Down the right. Space starts; first to 7 wins. | The smallest game; `view.ts` draws the net |
 | [Breakout](../games/breakout) ([play](https://aksheyd.github.io/threejam/breakout.html)) | Left and Right (or A and D) move the paddle, and Space serves. Three lives to clear every brick. | A `grid` of bricks, and tests that play single-brick variants |
 | [Snake](../games/snake) ([play](https://aksheyd.github.io/threejam/snake.html)) | An arrow key starts the snake, and the arrow keys turn it. Space plays again after a crash. | A `group` of hidden segments, since entities can't be added during a run |
