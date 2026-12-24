@@ -1003,10 +1003,14 @@ async function runWindowed(t: TestContext, name: string): Promise<{ run: ChildPr
   if (address === null || typeof address === 'string') throw new Error('the test server has no port')
   // The game's view tells the test once the window has loaded the game.
   const view = `export function init(): void {\n  void fetch('http://127.0.0.1:${address.port}/loaded', { mode: 'no-cors' })\n}\n`
-  // Headless, so the window needs no display.
-  const env = { ...process.env, CHROME_PATH: wrapper(dir, ['--headless=new']), TMPDIR: temp, TEMP: temp, TMP: temp }
+  // Unlike loadingPage, this window needs WebGL before init can signal readiness. Use shot's software renderer on runners without a GPU or display.
+  const chrome = wrapper(dir, ['--headless=new', '--use-gl=angle', '--use-angle=swiftshader', '--disable-gpu-compositing'], ['unset DISPLAY XAUTHORITY WAYLAND_DISPLAY'])
+  const env = { ...process.env, CHROME_PATH: chrome, TMPDIR: temp, TEMP: temp, TMP: temp }
   const run = spawnCli(['run', folder({ 'game.ts': GAME, 'view.ts': view })], t.signal, ROOT, env)
-  await until('the window to load the game', () => loaded)
+  let errors = ''
+  run.stderr.on('data', (chunk: Buffer) => (errors += chunk.toString()))
+  await until(() => `the window to load the game; launcher wrote ${launcherWrote(dir)}; ${errors || 'no stderr'}`, () => loaded || run.exitCode !== null || run.signalCode !== null)
+  assert.ok(loaded, `run ended before the game loaded (${run.exitCode ?? run.signalCode}); ${errors}`)
   const { profile } = given(dir)
   const window = pidIn(join(dir, 'pid'))
   assert.ok(profile && window !== undefined)
