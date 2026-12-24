@@ -2,6 +2,17 @@
 
 Every release of [`threejam`](https://www.npmjs.com/package/threejam), newest first. Until 1.0, a release can break a game or a script that worked with the one before, and each one that does says how under Breaking changes.
 
+## Unreleased
+
+### Breaking changes
+
+- `z`, `yaw`, `pitch`, `d`, `lens`, `light`, and `hud` are now engine fields. Rename any custom fields with those names. `fov` and `zoom` are reserved only on cameras, `power` and `range` only on lights. Games without a camera keep the default orthographic view.
+- In `view.ts`, `camera` can now be perspective or orthographic, and an entity mesh's material can be standard or basic. Narrow the type before using properties specific to one kind. Meshes now sit at their actual z positions; use `renderOrder` for layering flat meshes and `hud` for screen overlays.
+
+### Added
+
+- A 3D world with perspective and orthographic cameras, boxes, spheres, cylinders, cones, lights, shadows, and a HUD, all declared in `game.ts`. `look`, `forward`, and `ray` handle aiming and pointer input. The starter and existing examples use the orthographic setup, and [Skyhop](games/skyhop) is a 3D platformer with a following camera.
+
 ## [0.0.7](https://github.com/aksheyd/threejam/compare/v0.0.6...v0.0.7) - 2026-10-08
 
 `check` reads the start of every image and sound file in a game's folder and fails on one the page couldn't use, `run --port` and `--host` serve the page where you choose, and command lines that incur refused with its own codes, and MCP calls the MCP SDK refused with none, fail as `USAGE`, in ThreeJam's words. A sound's `pitch` must now be from 1/16 to 16. `run`, `shot`, `check`, `sim`, and the MCP server stop cleanly in more cases, and a file that never ends, like a FIFO, can't hold a command for good. From [#33](https://github.com/aksheyd/threejam/pull/33) through [#57](https://github.com/aksheyd/threejam/pull/57).

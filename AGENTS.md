@@ -1,6 +1,6 @@
 # ThreeJam
 
-ThreeJam is a game engine on Three.js for coding agents. A game is a folder with a `game.ts`: plain data for the entities and an `update` function, next to any images and sounds it uses. The engine owns the loop, time, input, and random numbers, so the same files, flags, and seed always give the same run. The same commands work as a CLI, as MCP tools, and as generated agent skills.
+ThreeJam is a 3D game engine on Three.js for coding agents. A 2D game uses the same world, with a camera looking straight at a plane of flat shapes. A game is a folder with a `game.ts`: plain data for the entities and an `update` function, next to any images and sounds it uses. The engine owns the loop, time, input, and random numbers, so the same files, flags, and seed always give the same run. The same commands work as a CLI, as MCP tools, and as generated agent skills.
 
 It's a prototype, published on npm as `threejam`, and this manual ships inside the package as `node_modules/threejam/AGENTS.md`, next to the agent skill, `node_modules/threejam/skills/threejam/SKILL.md`.
 
@@ -55,7 +55,11 @@ For agents:
 
 ## The screen
 
-The 800x600 window shows x from -2 to 2 and y from -1.5 to 1.5, with (0, 0) at the center. An entity's `x, y` is its center, `w, h` its size, and `angle` how far it's turned counterclockwise about its center, in radians. Entities are drawn in the order they're declared, group members in order at their group's place, and an entity's parts right after it. The mouse pointer is in the same units.
+The 800x600 window spans x from -2 to 2 and y from -1.5 to 1.5, with (0, 0) at the center. The pointer and the heads-up display (HUD) always use these screen units. With the default camera they match the world's x and y. In the world, x points right, y up, and z toward the viewer. An unturned camera looks along negative z.
+
+For 2D, use `camera: { lens: 'orthographic' }` and put shapes at `z: 0` (the default). For 3D, try `camera: { lens: 'perspective', z: 4 }` and `crate: { shape: 'box', yaw: 0.5, pitch: 0.3 }`. A camera at the origin looking along negative z won't see a box behind it at positive z. Both lenses can see both flat and solid shapes. There's no change to `update`, `sim`, or `shot` between them.
+
+The nearest opaque solid hides what's behind it. Flat shapes, text, and faded solids draw from far to near by their centers, then the HUD draws over the world. Ties among flat or faded entities go in declaration order, group members in order at their group's place, and parts right after their entity. For example, Pong puts the scores at `z: -1` so the ball can pass in front of them.
 
 ## game.ts
 
@@ -67,6 +71,7 @@ const sprites = {
 } satisfies Sprites
 
 const entities = {
+  camera: { lens: 'orthographic' },
   paddle: {
     x: -1.8, y: 0, w: 0.1, h: 0.5, color: 'white', speed: 2, up: oneOf(KEYS, 'W'),
     parts: { grip: { y: -0.2, w: 0.14, h: 0.06, color: 'gray' } },
@@ -75,8 +80,8 @@ const entities = {
   bricks: grid(4, 10, ({ row, col }) => ({ x: col * 0.4 - 1.8, y: 1.2 - row * 0.15, w: 0.36, h: 0.1, hits: 0 })),
   sparks: group(8, () => ({ x: 0, y: 0, w: 0.02, h: 0.02, visible: false, vx: 0 })),
   logo: { x: 1.6, y: -1.2, w: 0.4, h: 0.4, image: 'logo.png', angle: 0 },
-  life: { x: -1.8, y: 1.4, w: 0.15, h: 0.15, image: 'heart', color: 'red' },
-  score: { x: 0, y: 1.4, text: '0' },
+  life: { x: -1.8, y: 1.4, w: 0.15, h: 0.15, image: 'heart', color: 'red', hud: true },
+  score: { x: 0, y: 1.4, text: '0', hud: true },
   match: { state: oneOf(['ready', 'play', 'over']), points: 0, broken: listOf([0, 0]), last: maybe({ row: 0, col: 0 }) },
 } satisfies Entities
 
@@ -105,9 +110,14 @@ export default defineGame({
 })
 ```
 
-- An entity with `text` is text. One with any of `w`, `h`, `shape`, `color`, `opacity`, or `image` is a shape. Any other entity, like `match`, holds data and isn't drawn.
-- Every entity has `x` and `y` (default 0), `angle` (default 0), `visible` (default true), and a read-only `name`. Shapes have `w` and `h` (default 1), `shape` (`"square"`, `"circle"`, or `"triangle"`), `color` (a CSS color name, `#rgb`, or `#rrggbb`; default white), `opacity` (default 1), and `image` (default `""`, none). Text has `text`, `size` (the letter height, default 0.14), `align` (`"center"`, `"left"`, or `"right"`), `color`, and `opacity`.
-- `angle` turns a shape about its center and text about its `x` and `y`, counterclockwise in radians, so a triangle, which points up, points left at `Math.PI / 2`. Level text is snapped to screen pixels to keep its letters sharp; turned text can't be, so it looks rougher.
+- An entity with `text` is text, one with `lens` is a camera, and one with `light` is a light. Otherwise, any of `w`, `h`, `d`, `shape`, `color`, `opacity`, or `image` makes it a shape. Any other entity, like `match`, holds data and isn't drawn.
+- Every entity has `x`, `y`, `z`, `angle`, `pitch`, and `yaw` (default 0), `visible` (default true), and a read-only `name`. Shapes have `w`, `h`, and `d` (width, height, and depth, each positive, default 1), `shape` (`"square"`, `"circle"`, `"triangle"`, `"box"`, `"sphere"`, `"cylinder"`, or `"cone"`), `color` (a CSS color name, `#rgb`, or `#rrggbb`; default white), `opacity` (default 1), and `image` (default `""`, none). Text has `text`, `size` (the letter height, default 0.14), `align` (`"center"`, `"left"`, or `"right"`), `color`, and `opacity`.
+- A square (the default), circle, or triangle is a flat surface with no thickness, ignores `d`, and shows its color unlit from either side. A solid fills its `w` by `h` by `d` box, with an image mapped onto its surface. Cylinders stand along y and cones point up. Only opaque solids cast shadows.
+- Turns are in radians about the shape's center or the text's anchor: first `angle` about z, then `pitch` about x, then `yaw` about y. A triangle points left at `angle: Math.PI / 2`. Positive pitch aims a camera up, positive yaw left. Level text in a straight-on orthographic view snaps to screen pixels to keep its letters sharp.
+- `hud: true` on a shape, text, or container keeps it and its parts on the screen, unlit and independent of the camera. Set it on the parent, never a part. It defaults to false.
+- `lens` is `"orthographic"` or `"perspective"`. The first visible camera draws the frame. Hide it to switch to the next; with none visible, the default orthographic camera at the origin takes over. `zoom` (positive, default 1) magnifies either view. At zoom 1 the orthographic view is 4 by 3 at every depth. A perspective camera makes distant things smaller; `fov` is its vertical field of view in radians at zoom 1 (default 1, strictly between 0 and `Math.PI`). Its clipping distances are 0.05 and 1000; the orthographic view reaches 1000 units both ahead of and behind its camera.
+- `light` is `"ambient"` (everywhere), `"point"` (from its position), or `"sun"` (parallel rays in the direction it faces). Lights have `color` (default white), `power` (0 or more, default 1), and `range` (positive, default 10). A point light fades to nothing at `range`. A sun casts shadows in a region of that radius around the camera's line of sight. A game with solids but no lights gets white ambient light at 0.45 and a sun at 0.75. Declaring any light replaces both; hide all your lights to go dark.
+- Import `look`, `forward`, and `ray` from `'threejam'`. `look(camera, player)` sets the camera's yaw and pitch to face the player, keeping yaw when looking straight up or down. It works on any entity. `forward(player)` returns the unit vector `{ x, y, z }` it faces. `ray(camera, ctx.input.pointer)` gives `{ origin, direction }` in the world, each a `Point3`. The unit `direction` goes into the screen. Perspective rays start at the camera; orthographic rays start on the plane through it and run parallel. For a point at distance `t` along the ray, use `origin.x + t * direction.x` and likewise for y and z.
 - `image` names an image file next to `game.ts`, like `'logo.png'`: a PNG, JPEG, WebP, GIF, or SVG, named exactly as the file is, including case. The image is stretched over the shape's `w` by `h` and cut to its shape, so a square shows all of it; `color` tints it, with white leaving it as it is, and `opacity` fades it. Drawn larger than its file, a raster image keeps square pixels, which suits pixel art, while an SVG is drawn from a raster 1024 pixels on its longer side, and a GIF shows its first frame. An image the folder doesn't have is an error where it's declared or assigned, and `""` shows none. The page loads every image in the folder before it draws its first frame, and fails on one it can't, so `check` also reads the start of every image and sound file in the folder: it fails with `IO_ERROR` on one it can't read, and with `GAME_ERROR`, naming each, on one that's empty or doesn't start the way an image or a sound of a type the page takes does, like a Git LFS pointer or an error page saved under the file's name. Chrome reads an image's or a sound's own type, whatever its name says, so a PNG named `.jpg` passes, and so do the other images it draws, AVIF, BMP, ICO, and CUR, under any raster name, and the other sounds it plays, FLAC, MP4, and WebM, under any sound name. But an SVG must be named `.svg`, and a `.svg` must be an SVG.
 - `sprites` in `defineGame` declares pixel art as text, so a game can have art without image files or the tools to make them. Each sprite has a name with no dot and `rows`, a string of pixels for each row from the top, each as long as the first, where `.` shows what's behind and every other character is the color the sprite's `palette` gives it. The palette defaults to `{ '#': 'white' }`, so a sprite of `#` and `.` takes its color from `color`, as text does, and a sprite with colors of its own names them, like `coin: { rows: ['.oo.', 'oyyo', 'oyyo', '.oo.'], palette: { o: 'orange', y: 'yellow' } }`, each key one character from `!` to `~` and each color one that `color` takes. `image` names a sprite as it names a file, like `image: 'heart'`, since a name with no dot is a sprite's, and the page draws it as it would draw a PNG of its pixels, so `shot` draws it the same on every run. To animate a sprite, assign another one's name to `image`, as Invaders swaps its fleet's poses as it marches. A sprite whose rows differ in length, that has a character its palette lacks, or that has fewer than 1 or more than 256 rows or pixels to a row is an error when the game starts, and so are sprites with more than 4,194,304 pixels in all, as many as 64 sprites of 256 by 256 have, so that a page, a phone's too, makes them in a moment. An `image` that names a sprite the game lacks is an error where it's declared or assigned. Declare `sprites` with `satisfies Sprites`, so `check` catches a misspelled field as a type error.
 - Text uses a 5x7 pixel font with A-Z, 0-9, space, and `. , : ; ! ? - + / ( ) % ' "`; lowercase draws as capitals, and any other character is an error. Each character is `size * 6 / 7` wide, and `y` is the middle of the letters.
@@ -117,8 +127,8 @@ export default defineGame({
 - `oneOf(['ready', 'play', 'over'])` declares a field that only takes those strings, starting with the first; `oneOf(KEYS, 'W')` holds a key name for `ctx.input`, and `oneOf(SOUNDS, 'blip')` a built-in sound for `ctx.play`.
 - `listOf(example)` declares a list that starts empty, and `listOf(example, items)` one that starts with items. Every item must have the example's shape: the same keys, and each value the kind the example's has, so `listOf({ x: 0, y: 0 })` takes `{ x: 1, y: 2 }` but not `{ x: 1 }`. An array in the example keeps its length, so `listOf([0, 0])` holds pairs, and a `oneOf`, `listOf`, or `maybe` in it works as it does in a field, like `listOf(oneOf(['I', 'O', 'T']))`. `World` types the field as an array of the example's type, like `[number, number][]`.
 - `maybe(example)` declares a field that starts as `null` and can later hold a value shaped like the example, typed as that value or `null`.
-- `parts` gives an entity, including a group or grid member, shapes and text that move and turn with it: an object of named parts, like `parts: { grip: { y: -0.2, w: 0.14, h: 0.06 } }`, or an array of them. A part's `x` and `y` are offsets from its entity, turned by its entity's `angle`, and its own `angle` adds to its entity's. It's hidden whenever its entity is, and it keeps its own `opacity`. Parts draw right after their entity, in the order they're declared. An entity with only data fields and parts is a container that isn't drawn itself, and turning a container turns everything in it, like a ship made of several shapes.
-- Parts are read and written like entities, with the same checks: `world.pipes[0].parts.top.h = 1.2`, or `world.bunkers[2].parts[13].visible = false` for an array. Each part must be a shape or text and can have fields of its own, and its name is its path, like `pipes[0].parts.top`. `parts` can't be replaced or resized, and parts can't have parts. Game code that needs a part's place on the screen adds its entity's, `pipe.x + pipe.parts.top.x`, after turning the offset by the entity's `angle` if it has one.
+- `parts` gives an entity, including a group or grid member, shapes and text that move and turn with it: an object of named parts, like `parts: { grip: { y: -0.2, w: 0.14, h: 0.06 } }`, or an array of them. A part's `x`, `y`, and `z` are offsets from its entity. Its own turn is local, then its entity turns the whole assembly, offsets included. It's hidden whenever its entity is, and it keeps its own `opacity`. An entity with only data fields and parts is a container that isn't drawn itself, like the player in `games/skyhop`.
+- Parts are read and written like entities, with the same checks: `world.pipes[0].parts.top.h = 1.2`, or `world.bunkers[2].parts[13].visible = false` for an array. Each part must be a shape or text, never a camera or light. It can have fields of its own, and its name is its path, like `pipes[0].parts.top`. `parts` can't be replaced or resized, and parts can't have parts.
 - Assignments are checked where they happen, and the error names the file and line: undeclared fields, `NaN` and `Infinity` anywhere, including inside arrays (`list.push(NaN)`), sizes of 0 or less, unknown colors, images the folder lacks, sprites the game lacks, characters the font lacks, values outside `oneOf`, items and values that don't fit a `listOf` or `maybe` example (`cells.push([1])`), and missing entities and parts like `world.bal`.
 - Declare `entities` with `satisfies Entities` and type helper functions with `World<typeof entities>`, so `check` catches typos before anything runs.
 - Keep every value that changes during play on an entity. Variables at the top of `game.ts` survive from one run to the next when tests run the game repeatedly in one process.
@@ -128,7 +138,7 @@ export default defineGame({
 
 - `ctx.tick` is 1 on the first update, and `ctx.dt` is always 1/60.
 - `ctx.input.held(key)`, `ctx.input.pressed(key)` for the first tick a key is down, and `ctx.input.released(key)` for the first tick it's up. Keys are A-Z, 0-9, Space, Enter, Tab, Backspace, Shift, Ctrl, Alt, Up, Down, Left, and Right, plus `Mouse` and `MouseRight` for the mouse buttons, and a misspelled name fails `check`. Each key is a place on the keyboard, named for what a US keyboard has there, so on a French AZERTY keyboard a game's W, A, S, and D are the keys marked Z, Q, S, and D.
-- `ctx.input.pointer` is where the mouse points, as `{ x, y }` in world units, read-only and the same for the whole tick. It starts at (0, 0), moves only when the mouse does, and stays on the screen: past an edge it's at that edge, and when the mouse leaves the window it keeps its last place. On a touch screen a finger is the mouse: touching holds `Mouse` and puts the pointer under the finger, and the pointer follows a finger dragged on the game.
+- `ctx.input.pointer` is where the mouse points, as `{ x, y }` in screen units, read-only and the same for the whole tick. It starts at (0, 0), moves only when the mouse does, and stays on the screen: past an edge it's at that edge, and when the mouse leaves the window it keeps its last place. On a touch screen a finger is the mouse: touching holds `Mouse` and puts the pointer under the finger, and the pointer follows a finger dragged on the game.
 - On a touch screen, like a phone's, `run`'s page and an exported file also show keys below the game or beside it, whichever leaves it larger, never on it: one for each keyboard key the game has asked `ctx.input` about. A finger on one holds that key as the keyboard would, so `run --record` records it and `sim` replays it, and never reaches the game as the mouse. A key appears once the game first asks about it, so one a game reads only later, like Space after a game over, appears then. The arrow keys and W, A, S, and D each make a cross, one on either side when a game reads both, as Pong's two players do, and the other keys go on the right, with Space as a wide bar. A page without a touch screen, and `shot`, show none.
 - `ctx.random()` returns a seeded number from 0 up to 1.
 - `ctx.print(...values)` adds `{ tick, text }` to `sim`'s `log`.
@@ -140,7 +150,7 @@ The world takes writes only while `start` and `update` run, so code that runs be
 
 ## view.ts
 
-A game can add a `view.ts` for extras drawn with Three.js that the game logic never sees, like Pong's dashed net or Snake's grid, or to draw the whole game in 3D, as Racer's does:
+For a 3D game with no `view.ts`, see `games/skyhop/game.ts`. Add a `view.ts` for custom Three.js drawing the game logic never sees, like Pong's dashed net, Snake's grid, or Racer's road:
 
 ```ts
 import type { ViewFrame, ViewSetup } from 'threejam'
@@ -150,19 +160,20 @@ export function init({ THREE, scene, world, objects }: ViewSetup<typeof game>) {
 export function draw({ world, tick, objects }: ViewFrame<typeof game>) {}
 ```
 
-- `world` is the game's world, typed and read-only. `objects` maps entity and part names to the meshes the default view draws, each with a `MeshBasicMaterial`, and a part's mesh is already at its place on the screen.
+- `world` is the game's world, typed and read-only. `objects` maps shape and text names, parts included, to their meshes. A part's mesh already includes its parent's transform. A solid in the world has a `MeshStandardMaterial`; everything else uses `MeshBasicMaterial`.
 - Three.js is the `THREE` that `init` and `draw` receive, the copy the page draws with. `import type` from `'three'` gives its types, but importing `three` at runtime fails, as an import from outside the game's folder does.
 - `init` runs once per page, before the first frame, when `objects` is full. Use it to build meshes, and read entities from `draw`'s `world`: an entity kept from `init` goes stale when a test calls `engine.reset()`.
 - The default view resets each mesh's geometry, place, size, rotation, color, image, and visibility right before `draw`, so a change to one has to be made again every frame.
 - `draw` must depend only on what it's given, not on earlier frames, so `shot` shows exactly what players see.
-- `renderOrder` places a mesh among the entities: the entity declared Nth (counting group members and parts) draws at `renderOrder` N, so a view mesh at 2.5 draws between the third and fourth, and faded entities keep their places too. To fade a view mesh in place, give its material `blending: THREE.CustomBlending`; `transparent: true` moves a mesh after everything.
-- A view can draw the game in 3D while its rules stay 2D, as `games/racer/view.ts` does. `init` and `draw` also get the page's `renderer` and the orthographic `camera` it draws `scene` with. Build a scene of your own, with a `PerspectiveCamera`, lights, and meshes placed from `world`, and in `draw` render it into a `THREE.WebGLRenderTarget` as large as `renderer.getDrawingBufferSize()`, with `samples: 4` for smooth edges and `colorSpace: THREE.SRGBColorSpace` for the colors the page shows, then set the render target back to `null`. A 4 by 3 plane in `scene` shows the target's texture, at a `renderOrder` under the entities that should stay flat on top, like a score. Settings on the renderer, like `shadowMap.enabled`, hold for the page's own drawing too.
+- `init` and `draw` get the page's `renderer`, `scene`, `camera` (a `THREE.OrthographicCamera` or `THREE.PerspectiveCamera`), and `hud`, a separate scene drawn last with a fixed orthographic camera. Read `camera` each frame since the lens can change. Add a mesh to `scene` to see it through that camera, or to `hud` for a screen overlay.
+- Opaque solids use the depth buffer. In each scene flat and faded entities share their `renderOrder` slots in depth order. At equal depth the slots are the declaration indices, counting group members and parts from 0, so a view mesh at 2.5 draws between the third and fourth. To fade a view mesh in place, give its material `blending: THREE.CustomBlending`; `transparent: true` moves it after the scene's opaque pass.
+- Racer keeps its rules in 2D and draws its own 3D scene into a `THREE.WebGLRenderTarget` as large as `renderer.getDrawingBufferSize()`, with `samples: 4` for smooth edges and `colorSpace: THREE.SRGBColorSpace`. It sets the render target back to `null` and shows the texture on a 4 by 3 plane in `scene`. Settings on the renderer, like `shadowMap.enabled`, hold for the page's own drawing too.
 - `check` type-checks `view.ts` with browser types, and an error thrown in it names `view.ts` and the frame.
 
 ## Testing
 
 - `sim --ticks N` runs N updates and prints the entities, each part on its own row right after its entity with its offsets as `x` and `y`, then the `log` and the `sounds` played, each with its `tick`, `name`, `volume`, and `pitch`. It rounds the numbers it prints to 4 decimal places, so 0.11895782559369941 prints as 0.119, and `--exact` prints them as they are. `--press KEY@T[,T...]` presses a key on those ticks, and presses on neighboring ticks join into one; `--hold KEY` holds it on every tick and `--hold KEY@SPANS` on spans like `30-90,120-`. Mouse buttons are keys here too, as in `--press Mouse@10` and `--hold MouseRight@30-60`. Tick 1 is the first update, and `start` sees every key up.
-- `--pointer X,Y@T` moves the pointer to X,Y in world units on tick T, and it stays there until the next `--pointer` moves it; `--pointer X,Y` puts it there from tick 1. The flag repeats, as in `--pointer 0.5,-0.2@30 --pointer -1,1@90`, and a pointer off the screen is an error.
+- `--pointer X,Y@T` moves the pointer to X,Y in screen units on tick T, and it stays there until the next `--pointer` moves it; `--pointer X,Y` puts it there from tick 1. The flag repeats, as in `--pointer 0.5,-0.2@30 --pointer -1,1@90`, and a pointer off the screen is an error.
 - `--driver FILE` picks the input with code instead of `--press`, `--hold`, and `--pointer`. The file's default export gets `{ world, tick, keys, pointer, random }` before each tick, where `world` is read-only, `keys` lists the keys held during the tick before (none before tick 1), `pointer` is where the pointer was then, and `random` is a seeded stream of its own. It returns the keys held during that tick, or `{ keys, pointer }` to move the pointer too; without `pointer`, the pointer stays where it is. Since a press needs its key up the tick before, a driver taps Space by returning it only when `keys` lacks it: `keys.includes('Space') ? [] : ['Space']`.
 
 ```ts
@@ -193,6 +204,8 @@ Tests use the library, as in `games/*/game.test.ts` and the `game.test.ts` that 
 - Build a variant of a game by spreading it: `simulate({ ...game, entities: { ...game.entities, ball: { ...game.entities.ball, vx: 3 } } }, { ticks: 60 })`. A grid's cells are in `game.entities.bricks.rows` and a group's in `.members`, so `grid(1, 1, () => game.entities.bricks.rows[7][2])` keeps one brick.
 - Pass a bot as `drive`, or step a `Session` yourself: `const s = new Session(game, { seed: 0 }); s.start(); s.step(['Space'])`, or `s.step({ keys: ['Mouse'], pointer: { x: 1, y: 0 } })`, then read `s.world` (typed and read-only), `s.state()`, `s.sounds`, or `s.keysRead`, the keys game code has asked `ctx.input` about so far, `Mouse` and `MouseRight` among them; the rest are the keys a touch screen shows.
 
+- `s.eye()` gives the active camera, `s.lights()` all declared lights including their `visible` flags, and `s.drawables()` the shapes and text with their parts already placed and turned. `s.state()` keeps the offsets and local turns instead.
+
 ## Known problems
 
 - `Math.pow`, `Math.hypot`, and `**` come from the JavaScript engine; engines agree on them today, but nothing guarantees it.
@@ -214,7 +227,7 @@ Tests use the library, as in `games/*/game.test.ts` and the `game.test.ts` that 
 
 ## Not in ThreeJam yet
 
-Adding or removing entities during a run (a group used with `spawn` stands in), images and sounds in folders inside a game's folder, animated images, sounds that loop or stop, and gamepads.
+Built-in physics or collision detection (write the rules in `update`), 3D model files, first-person mouse capture, adding or removing entities during a run (a group used with `spawn` stands in), images and sounds in folders inside a game's folder, animated images, sounds that loop or stop, and gamepads.
 
 ## Working on ThreeJam
 
