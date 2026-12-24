@@ -36,7 +36,7 @@ function turnOf(m: Matrix): Turn {
 export function attach(owner: Point3 & Turn, part: Point3 & Turn): Point3 & Turn {
   if (owner.yaw === 0 && owner.pitch === 0) {
     const [c, s] = owner.angle === 0 ? [1, 0] : [cos(owner.angle), sin(owner.angle)]
-    const place = { x: owner.x + (c * part.x - s * part.y), y: owner.y + (s * part.x + c * part.y), z: owner.z + part.z }
+    const place = { x: owner.x + c * part.x - s * part.y, y: owner.y + s * part.x + c * part.y, z: owner.z + part.z }
     if (owner.angle === 0 || (part.yaw === 0 && part.pitch === 0)) return { ...place, angle: owner.angle + part.angle, yaw: part.yaw, pitch: part.pitch }
   }
   const [a, b] = [matrixOf(owner), matrixOf(part)]

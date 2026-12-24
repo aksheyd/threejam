@@ -314,7 +314,7 @@ export async function play(page: PageModules & { assets: unknown; config: unknow
     const key = keyFromCode(event.code)
     if (key) down.delete(key)
   })
-  // The pointer is in world units and stays on the screen, keeping its last place when the mouse leaves the page.
+  // The pointer is in screen units and stays on the screen, keeping its last place when the mouse leaves the page.
   const aim = (event: PointerEvent) => {
     const box = canvas.getBoundingClientRect()
     const x = ((event.clientX - box.left) / box.width) * 4 - 2

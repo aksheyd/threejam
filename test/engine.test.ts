@@ -329,7 +329,7 @@ test('key schedules and overrides reject mistakes as usage errors', () => {
     [{ set: ['ball.w=0'] }, /w must be greater than 0/],
     [{ press: ['Space@2'], drive: () => [] }, /a driver or --press, --hold, and --pointer, not both/],
     [{ pointer: ['2.5,0@2'] }, /--pointer "2\.5,0@2": the pointer stays on the screen, with x from -2 to 2 and y from -1\.5 to 1\.5/],
-    [{ pointer: ['0.5@2'] }, /--pointer "0\.5@2" should look like X,Y@T in world units, like 0\.5,-0\.2@30/],
+    [{ pointer: ['0.5@2'] }, /--pointer "0\.5@2" should look like X,Y@T in screen units, like 0\.5,-0\.2@30/],
     [{ pointer: ['0,0@20'] }, /--pointer "0,0@20": tick 20 is after --ticks 10/],
     [{ pointer: ['0,0@3', '1,1@3'] }, /another --pointer already moves it on tick 3/],
   ] as const) {

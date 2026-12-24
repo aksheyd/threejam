@@ -103,6 +103,8 @@ const PROBED: ReadonlySet<string> = new Set(['toJSON', 'then', 'constructor', 'v
 interface Base {
   readonly name: string
   readonly kind: Kind
+  // A part's entity, which it draws relative to.
+  readonly owner: Base | undefined
   readonly order: number
   readonly engine: Engine
   readonly custom: Fields
@@ -120,8 +122,6 @@ interface Gate {
 }
 
 export interface Stored extends Base {
-  // A part's entity, which it draws relative to.
-  readonly owner: Base | undefined
   readonly parts: readonly Stored[] | undefined
   readonly live: Entity
   readonly frozen: Entity
@@ -229,9 +229,9 @@ export function eyeOf(all: readonly Stored[]): Eye {
 
 export function lightsOf(all: readonly Stored[]): Light[] {
   return all.flatMap(({ name, kind, engine }) => {
-    if (kind !== 'light' || !engine.visible) return []
-    const { x, y, z, angle, yaw, pitch, light, color, power, range } = engine
-    return [{ name, x, y, z, angle, yaw, pitch, light, color, power, range }]
+    if (kind !== 'light') return []
+    const { x, y, z, angle, yaw, pitch, visible, light, color, power, range } = engine
+    return [{ name, x, y, z, angle, yaw, pitch, visible, light, color, power, range }]
   })
 }
 
@@ -264,15 +264,14 @@ function createEntity(name: string, order: number, init: unknown, { owner, image
   if ('name' in init) throw new GameError(`${where}: name is set by the engine, so it can't be declared`)
   const kind: Kind = 'text' in init ? 'text' : 'lens' in init ? 'camera' : 'light' in init ? 'light' : SHAPE_FIELDS.some((field) => field in init) ? 'shape' : 'data'
   if (owner !== undefined && kind === 'data') {
-    throw new GameError(`${where} has no shape or text; give a part w, h, shape, color, opacity, or image to be a shape, or text to be text`)
+    throw new GameError(`${where} has no shape or text; give a part w, h, d, shape, color, opacity, or image to be a shape, or text to be text`)
   }
   if (owner !== undefined && (kind === 'camera' || kind === 'light')) throw new GameError(`${where} ${KIND_NOTE[kind]}, and a part must be a shape or text; declare it as an entity, and move it in update`)
-  if (owner !== undefined && 'hud' in init) throw new GameError(`${where}: a part is on the screen or in the world with its entity, so set hud on "${owner.name}"`)
   const fields = Object.entries(init).filter(([field]) => field !== 'parts')
   const custom: Fields = {}
   const initial: Fields = {}
   const schemas = new Map<string, Schema>()
-  const base: Base = { name, kind, order, engine: { ...DEFAULTS }, custom, declared: fields.map(([field]) => field), initial, schemas, images, gate }
+  const base: Base = { name, kind, owner, order, engine: { ...DEFAULTS }, custom, declared: fields.map(([field]) => field), initial, schemas, images, gate }
   for (const [field, raw] of fields) {
     if (raw === undefined) throw new GameError(`${where}: ${field} is undefined; give it a starting value`)
     const schema = declaredSchema(where, field, raw)
@@ -284,7 +283,7 @@ function createEntity(name: string, order: number, init: unknown, { owner, image
   const parts = 'parts' in init ? createParts(base, init.parts) : undefined
   const live = entityProxy(base, true, parts?.live)
   const frozen = entityProxy(base, false, parts?.frozen)
-  const stored: Stored = { ...base, owner, parts: parts?.all, live, frozen, starting: { engine: { ...base.engine }, custom: {} } }
+  const stored: Stored = { ...base, parts: parts?.all, live, frozen, starting: { engine: { ...base.engine }, custom: {} } }
   STORED.set(live, stored)
   STORED.set(frozen, stored)
   return stored
@@ -388,6 +387,7 @@ function setEngine(entity: Base, field: EngineField, value: unknown): void {
     }
     case 'visible':
     case 'hud':
+      if (field === 'hud' && entity.owner !== undefined) throw new GameError(`${where}: a part is on the screen or in the world with its entity, so set hud on "${entity.owner.name}"`)
       if (typeof value !== 'boolean') throw new GameError(`${where}: ${field} must be true or false, got ${show(value)}`)
       fields[field] = value
       return
@@ -480,6 +480,7 @@ function entityProxy(entity: Base, live: boolean, parts: object | undefined): En
     (isEngineField(entity.kind, field) ? FIELDS_OF[entity.kind].has(field) : Object.hasOwn(entity.custom, field))
   const get = (field: string): unknown => {
     if (field === 'name') return entity.name
+    if (field === 'hud' && entity.owner !== undefined) return entity.owner.engine.hud
     if (isEngineField(entity.kind, field)) {
       if (!FIELDS_OF[entity.kind].has(field)) throw new GameError(`${where} ${KIND_NOTE[entity.kind]}, so it has no ${field}`)
       return entity.engine[field]
@@ -509,7 +510,7 @@ function entityProxy(entity: Base, live: boolean, parts: object | undefined): En
     ownKeys: () => ['name', ...FIELDS_OF[entity.kind], ...Object.keys(entity.custom), ...(parts === undefined ? [] : ['parts'])],
     getOwnPropertyDescriptor(_, prop) {
       if (typeof prop === 'symbol' || !has(prop)) return undefined
-      return { value: get(prop), writable: live && prop !== 'name' && prop !== 'parts', enumerable: true, configurable: true }
+      return { value: get(prop), writable: live && prop !== 'name' && prop !== 'parts' && !(prop === 'hud' && entity.owner), enumerable: true, configurable: true }
     },
     deleteProperty(_, prop) {
       throw new GameError(`can't delete ${String(prop)} from ${where}; set it to another value`)

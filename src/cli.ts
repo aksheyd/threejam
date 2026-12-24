@@ -69,7 +69,7 @@ const inputs = {
   pointer: z
     .array(z.string())
     .optional()
-    .describe('Move the pointer to X,Y in world units on a tick, like 0.5,-0.2@30, where it stays until the next move; X,Y alone starts it there; repeatable'),
+    .describe('Move the pointer to X,Y in screen units on a tick, like 0.5,-0.2@30, where it stays until the next move; X,Y alone starts it there; repeatable'),
   driver: z
     .string()
     .optional()

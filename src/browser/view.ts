@@ -59,8 +59,8 @@ const SHADOW_PIXELS = 2048
 const FULL = Math.PI
 // What lights the solids of a game that declares no lights.
 const DEFAULT_LIGHTS: readonly Light[] = [
-  { name: '', light: 'ambient', color: '#ffffff', power: 0.45, range: 10, x: 0, y: 0, z: 0, angle: 0, yaw: 0, pitch: 0 },
-  { name: '', light: 'sun', color: '#ffffff', power: 0.75, range: 10, x: 0, y: 0, z: 0, angle: 0, yaw: -0.5, pitch: -0.9 },
+  { name: '', light: 'ambient', visible: true, color: '#ffffff', power: 0.45, range: 10, x: 0, y: 0, z: 0, angle: 0, yaw: 0, pitch: 0 },
+  { name: '', light: 'sun', visible: true, color: '#ffffff', power: 0.75, range: 10, x: 0, y: 0, z: 0, angle: 0, yaw: -0.5, pitch: -0.9 },
 ]
 
 interface Materials {
@@ -157,6 +157,7 @@ export class View {
     }
     for (const [i, light] of lights.entries()) {
       const made = this.#lights[i]
+      made.visible = light.visible
       made.color.set(light.color)
       made.intensity = light.power * FULL
       if (made instanceof THREE.PointLight) {
@@ -194,7 +195,7 @@ export class View {
         mesh.castShadow = solid && drawable.opacity === 1
         if (material instanceof THREE.MeshStandardMaterial) fade(material, drawable.opacity < 1)
         else material.depthTest = solids
-        this.#texture(material, drawable.image === '' ? null : this.#image(drawable.image), solid && drawable.image !== '' ? 0.5 : 0)
+        this.#texture(material, drawable.image === '' ? null : this.#image(drawable.image), solid && drawable.image !== '' ? 0.5 * drawable.opacity : 0)
         return
       }
       case 'text': {
@@ -221,7 +222,7 @@ export class View {
           // Text that's turned, or seen at an angle, can't line up with screen pixels, so it turns about its place unsnapped.
           mesh.translateX(shift)
         }
-        this.#texture(material, label.texture, 0.5)
+        this.#texture(material, label.texture, 0.5 * drawable.opacity)
         return
       }
       default: {
@@ -247,9 +248,9 @@ export class View {
 
   #texture(material: THREE.MeshBasicMaterial | THREE.MeshStandardMaterial, texture: THREE.Texture | null, alphaTest: number): void {
     if (material.map === texture && material.alphaTest === alphaTest) return
+    if (material.map !== texture) material.needsUpdate = true
     material.map = texture
     material.alphaTest = alphaTest
-    material.needsUpdate = true
   }
 
   #label(name: string, text: string): Label | undefined {
@@ -293,18 +294,18 @@ function turn(object: THREE.Object3D, { x, y, z, angle, yaw, pitch }: Pick<Eye, 
   object.rotation.set(pitch, yaw, angle, 'YXZ')
 }
 
-// Flat and faded entities are painted from the farthest from the camera to the nearest, and in the order they're declared where they're equally far, so a flat game's draw in declared order. They share out the orders they were declared with, so a view.ts can put a mesh between two of them.
+// Within each scene, flat and faded shapes share their declared slots from far to near, so view.ts can still put a mesh between two of them.
 function paintOrders(drawables: readonly Drawable[], camera: ViewCamera): Map<Drawable, number> {
-  const painted = drawables.filter((drawable) => !isSolid(drawable) || drawable.opacity < 1)
   const [, , , , , , , , bx, by, bz] = camera.matrixWorld.elements
-  // Rounded, so rounding errors in a turned camera's axes don't reorder entities on one plane.
-  const nearness = new Map(painted.map((drawable) => {
-    const { x, y, z, hud } = drawable
-    return [drawable, hud ? z : Math.round((bx * x + by * y + bz * z) * 1e6)]
-  }))
-  const sorted = painted.toSorted((a, b) => (nearness.get(a) ?? 0) - (nearness.get(b) ?? 0) || a.order - b.order)
-  const orders = painted.map(({ order }) => order)
-  return new Map(sorted.map((drawable, i) => [drawable, orders[i]]))
+  const orders = new Map<Drawable, number>()
+  for (const hud of [false, true]) {
+    const painted = drawables.filter((item) => item.hud === hud && (!isSolid(item) || item.opacity < 1))
+    // Rounding errors in a turned camera's axes shouldn't reorder entities on one plane.
+    const depth = ({ x, y, z }: Drawable) => hud ? z : Math.round((bx * x + by * y + bz * z) * 1e6)
+    const sorted = painted.toSorted((a, b) => depth(a) - depth(b))
+    for (const [i, item] of sorted.entries()) orders.set(item, painted[i].order)
+  }
+  return orders
 }
 
 // A faded solid is painted among the flat entities, so it no longer hides what's behind it.
@@ -340,7 +341,7 @@ function aimSun(light: THREE.DirectionalLight, { angle, yaw, pitch, range }: Lig
   light.target.position.copy(center)
   light.position.set(0, 0, 2 * range).applyQuaternion(turned).add(center)
   const { camera: box } = light.shadow
-  if (box.right === range) return
+  if (box.right === range && box.far === 4 * range) return
   Object.assign(box, { left: -range, right: range, top: range, bottom: -range, near: 0, far: 4 * range })
   box.updateProjectionMatrix()
 }

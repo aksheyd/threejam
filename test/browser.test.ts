@@ -18,6 +18,7 @@ import { checkAssets, runGame } from '../src/load.ts'
 import { ROOT } from '../src/package.ts'
 import { buildPage, serve } from '../src/serve.ts'
 import { openPage, shoot } from '../src/shot.ts'
+import { ray } from '../src/space.ts'
 import { isDrive, type Drive, type Snapshot } from '../src/types.ts'
 import { CHROME as chrome, testChrome, type TestChrome } from './chrome.ts'
 import { spawnCli } from './children.ts'
@@ -340,6 +341,85 @@ test('from the first frame the page draws images with square pixels and turned p
     )
     assert.deepEqual(actual.pixels, [[255, 0, 0], [0, 255, 0], [0, 0, 255], [255, 255, 255], [255, 0, 255], [0, 0, 0]])
     assert.deepEqual(actual.state, expected)
+  } finally {
+    server.close()
+    await page.dispose()
+  }
+})
+
+test('solids hide what is behind them, flat and faded shapes draw back to front under the HUD, and both cameras see points where ray puts them', { skip: !chrome && 'needs Chrome' }, async (t) => {
+  const camera = { x: 3, y: 2, z: 4, angle: 0.2, yaw: 0.6, pitch: -0.3, fov: 0.8, zoom: 1.2 }
+  const dot = ({ origin, direction }: ReturnType<typeof ray>, distance: number) => ({
+    x: origin.x + distance * direction.x, y: origin.y + distance * direction.y, z: origin.z + distance * direction.z,
+    w: 0.1, h: 0.1, d: 0.1, shape: 'sphere', visible: false,
+  })
+  const entities = {
+    front: { lens: 'orthographic' },
+    turned: { ...camera, lens: 'perspective', visible: false },
+    level: { ...camera, lens: 'orthographic', visible: false },
+    light: { light: 'ambient' },
+    note: { x: 1, y: 1, w: 0.4, h: 0.4, color: '#ffffff', hud: true },
+    near_box: { x: -1, y: 1, z: 1, w: 0.4, h: 0.4, d: 0.4, shape: 'box', color: '#ff0000' },
+    far_box: { x: -1, y: 1, z: -1, w: 0.8, h: 0.8, d: 0.4, shape: 'box', color: '#0000ff' },
+    behind: { x: -1, y: 1, z: -2, w: 1, h: 1, color: '#00ff00' },
+    near_card: { y: 1, z: 0.5, w: 0.2, h: 0.2, color: '#ff00ff' },
+    far_card: { y: 1, w: 0.4, h: 0.4, color: '#ffff00' },
+    under_note: { x: 1, y: 1, z: 5, w: 0.8, h: 0.8, d: 0.1, shape: 'box', color: '#00ffff' },
+    glass: { y: -1, z: 1, w: 0.4, h: 0.4, d: 0.4, shape: 'box', color: '#ff0000', opacity: 0.5 },
+    seen: { y: -1, z: -1, w: 0.8, h: 0.8, d: 0.4, shape: 'box', color: '#0000ff' },
+    orange: { ...dot(ray({ ...camera, lens: 'perspective' }, { x: 1, y: 0.5 }), 5), color: '#ff8800' },
+    blue: { ...dot(ray({ ...camera, lens: 'orthographic' }, { x: -1, y: 0.75 }), 1), color: '#0088ff' },
+  }
+  const dir = mkdtempSync(join(TMP, 'space-'))
+  made.push(dir)
+  writeFileSync(join(dir, 'game.ts'), `export default {
+    background: '#000000',
+    entities: ${JSON.stringify(entities)},
+    update({ front, turned, level, orange, blue, light }, { tick }) {
+      front.visible = tick === 3
+      turned.visible = orange.visible = tick === 1
+      level.visible = blue.visible = tick === 2
+      light.visible = tick !== 3
+    },
+  }`)
+  const page = await buildPage({ dir, config: { mode: 'shot' } })
+  const server = await serve({ page })
+  try {
+    const tab = await newTab(t)
+    await openPage(tab, server.url)
+    await tab.waitForFunction('window.engine !== undefined')
+    const pixels = await tab.evaluate(() => {
+      window.engine.reset({ seed: 0 })
+      const context = document.createElement('canvas').getContext('2d')
+      const canvas = document.querySelector('canvas')
+      if (!context || !canvas) throw new Error('the page has no canvas to read')
+      const at = (x: number, y: number) => {
+        context.drawImage(canvas, x, y, 1, 1, 0, 0, 1, 1)
+        return [...context.getImageData(0, 0, 1, 1).data.slice(0, 3)]
+      }
+      const boxes = [at(200, 100), at(200, 45), at(200, 8)]
+      const cards = [at(400, 100), at(400, 70)]
+      const hud = [at(600, 100), at(600, 40)]
+      const glass = at(400, 500)
+      window.engine.advanceTo(1)
+      const orange = at(600, 200)
+      window.engine.advanceTo(2)
+      const blue = at(200, 150)
+      window.engine.advanceTo(3)
+      return { boxes, cards, hud, glass, orange, blue, dark: at(200, 100) }
+    })
+    // Even in white ambient light, the standard material reflects a little less than its base color.
+    const lit = (actual: number[], expected: number[]) => assert.ok(actual.every((channel, i) => Math.abs(channel - expected[i]) <= 4), `${actual} should be close to ${expected}`)
+    lit(pixels.boxes[0], [255, 0, 0])
+    lit(pixels.boxes[1], [0, 0, 255])
+    assert.deepEqual(pixels.boxes[2], [0, 255, 0])
+    assert.deepEqual(pixels.cards, [[255, 0, 255], [255, 255, 0]])
+    assert.deepEqual(pixels.hud[0], [255, 255, 255])
+    lit(pixels.hud[1], [0, 255, 255])
+    assert.ok(pixels.glass[0] > 100 && pixels.glass[2] > 100, 'a faded box should show the box behind it')
+    lit(pixels.orange, [255, 136, 0])
+    lit(pixels.blue, [0, 136, 255])
+    assert.deepEqual(pixels.dark, [0, 0, 0])
   } finally {
     server.close()
     await page.dispose()

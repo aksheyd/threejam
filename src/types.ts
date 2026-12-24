@@ -76,7 +76,7 @@ export interface Maybe<T extends Example> {
 
 export type FieldValue = Value | Choice<string> | ListOf<Example> | Maybe<Example>
 
-export type PartInit = Partial<EngineFields> & { readonly parts?: never; readonly [field: string]: FieldValue | undefined }
+export type PartInit = Partial<EngineFields> & { readonly parts?: never; readonly lens?: never; readonly light?: never; readonly hud?: never; readonly [field: string]: FieldValue | undefined }
 
 export type PartsInit = { readonly [name: string]: PartInit } | readonly PartInit[]
 
@@ -146,10 +146,10 @@ type KindFields<I extends EntityInit> = 'text' extends Given<I>
     : 'light' extends Given<I>
       ? LightFields
       : [Extract<Given<I>, ShapeField>] extends [never]
-        ? unknown
+        ? Pick<EngineFields, 'hud'>
         : Pick<EngineFields, ShapeField | 'hud'>
 
-type Part<I> = I extends EntityInit ? Entity<I> : never
+type Part<I> = I extends EntityInit ? Omit<Entity<I>, 'hud'> & { readonly hud: boolean } : never
 
 type PartsOf<I extends EntityInit> = I extends { readonly parts: infer P }
   ? { readonly parts: P extends readonly (infer Each)[] ? readonly Part<Each>[] : { readonly [K in keyof P]: Part<P[K]> } }
@@ -186,7 +186,7 @@ export interface Input {
   held(key: Key): boolean
   pressed(key: Key): boolean
   released(key: Key): boolean
-  // Where the mouse is in world units, the same for the whole tick.
+  // Where the mouse is in screen units, the same for the whole tick.
   readonly pointer: Point
 }
 
@@ -288,7 +288,7 @@ export type Drawable =
 // The camera a frame is drawn through.
 export type Eye = Readonly<Omit<Common, 'visible'> & CameraFields & { name: string }>
 
-export type Light = Readonly<Omit<Common, 'visible'> & LightFields & { name: string }>
+export type Light = Readonly<Common & LightFields & { name: string }>
 
 export function defineGame<E extends Entities>(game: Game<E>): Game<E> {
   return game

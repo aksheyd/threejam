@@ -207,7 +207,7 @@ export function pointerMoves({ pointer, ticks, clip }: PointerOptions): (tick: n
   const moves = new Map<number, Point>()
   for (const value of pointer) {
     const match = POINTER.exec(value.trim())
-    if (!match) throw new UsageError(`--pointer ${quote(value)} should look like X,Y@T in world units, like 0.5,-0.2@30, or X,Y to start there`)
+    if (!match) throw new UsageError(`--pointer ${quote(value)} should look like X,Y@T in screen units, like 0.5,-0.2@30, or X,Y to start there`)
     const [x, y] = [Number(match[1]), Number(match[2])]
     if (!onScreen(x, y)) throw new UsageError(`--pointer ${quote(value)}: the pointer stays on the screen, with ${SCREEN}`)
     const tick = match[3] === undefined ? 1 : tickIn('--pointer', value, match[3], limit)
