@@ -2,11 +2,12 @@
 
 Play them in the browser from the [gallery](https://aksheyd.github.io/threejam/), where each one is the HTML file `npx threejam export` writes for it. Play them with a keyboard, or on a phone or tablet with the keys each one shows next to it, one for each key it reads. Asteroids also plays with the mouse, and on a touch screen a tap on the game starts it and a held finger aims and fires.
 
-All nine use the same 3D world. Skyhop uses a perspective camera. The others use an orthographic camera facing the x,y plane, with flat shapes and sprites. In Pong the scores sit behind the ball at `z: -1`; the prompts have `hud: true` so they stay on top. Racer adds a custom view of the road.
+All ten use the same 3D world. Skyhop and Beacon use perspective cameras, rigid body physics, and animated GLB models. The others use an orthographic camera facing the x,y plane, with flat shapes and sprites. In Pong the scores sit behind the ball at `z: -1`; the prompts have `hud: true` so they stay on top. Racer adds a custom view of the road.
 
 | Game | How to play | Worth reading for |
 | --- | --- | --- |
-| [Skyhop](../games/skyhop) ([play](https://aksheyd.github.io/threejam/skyhop.html)) | Space starts and jumps. Use W, A, S, and D to run. Reach the flag before you fall three times. | A perspective camera that follows the player, shadows, moving platforms, landing and side collisions in `game.ts`, and an [autopilot](../games/skyhop/autopilot.ts) that collects all five gems |
+| [Skyhop](../games/skyhop) ([play](https://aksheyd.github.io/threejam/skyhop.html)) | Space starts and jumps. Use W, A, S, and D to run. Reach the flag before you fall three times. | A perspective camera that follows the player, rigid body physics, triggers, moving kinematic platforms, an animated GLB character, and an [autopilot](../games/skyhop/autopilot.ts) that collects all five gems |
+| [Beacon](../games/beacon) ([play](https://aksheyd.github.io/threejam/beacon.html)) | Move the mouse to look (click to lock pointer), W, A, S, and D to move, Space to jump, and click or F to fire at the drones. | First-person mouse-look (`pointerLock` and `pointerDelta`), fog, dynamic crates, animated GLB drones, screen-point ray picking (`ctx.pick`), and an [autopilot](../games/beacon/autopilot.ts) that clears the arena |
 | [Pong](../games/pong) ([play](https://aksheyd.github.io/threejam/pong.html)) | W and S move the left paddle, Up and Down the right. Space starts; first to 7 wins. | The smallest game; `view.ts` draws the net |
 | [Breakout](../games/breakout) ([play](https://aksheyd.github.io/threejam/breakout.html)) | Left and Right (or A and D) move the paddle, and Space serves. Three lives to clear every brick. | A `grid` of bricks, and tests that play single-brick variants |
 | [Snake](../games/snake) ([play](https://aksheyd.github.io/threejam/snake.html)) | An arrow key starts the snake, and the arrow keys turn it. Space plays again after a crash. | A `group` of hidden segments, since entities can't be added during a run |
@@ -20,6 +21,7 @@ Keys are places on the keyboard, named for what a US keyboard has there, so on a
 
 ```bash
 npx threejam shot games/skyhop --driver games/skyhop/autopilot.ts --at 105 -o docs/images/skyhop.png
+npx threejam shot games/beacon --driver games/beacon/autopilot.ts --at 30 -o docs/images/beacon.png
 npx threejam shot games/racer --driver games/racer/autopilot.ts --at 1500 -o docs/images/racer.png
 npx threejam shot games/asteroids --driver games/asteroids/autopilot.ts --at 420 -o docs/images/asteroids.png
 npx threejam shot games/invaders --driver games/invaders/autopilot.ts --at 1075 -o docs/images/invaders.png

@@ -76,7 +76,7 @@ export default defineGame({
 
 `w`, `h`, and `d` give a solid's width, height, and depth, each 1 by default. Positive z is toward you. `yaw` turns about y, `pitch` about x, and `angle` about z, all in radians. `look` aims the camera by setting its yaw and pitch. The light from a sun travels the way it faces; a point light shines from its position. With no lights declared you get a sun and ambient light automatically.
 
-For movement in the direction a character faces, import `forward` and use `const heading = forward(player)`. Add `heading.x * speed * ctx.dt` to `player.x` and likewise for y and z. For picking, `ray(camera, ctx.input.pointer)` gives the world-space origin and direction through the pointer. The game decides what it hits. See [Skyhop](../games/skyhop/game.ts) for a full game with a moving camera, shadows, and collisions, all in `game.ts`.
+For movement in the direction a character faces, import `forward` and use `const heading = forward(player)`. Add `heading.x * speed * ctx.dt` to `player.x` and likewise for y and z. For picking, use `ctx.pick()` for a collider hit under the pointer or `ray(camera, ctx.input.pointer)` for the world-space origin and direction. Declare `rigidbody` and `collider` for deterministic 3D physics, `model` for self-contained animated `.glb` models, and `pointerLock: true` with `ctx.input.pointerDelta` for first-person mouse-look. See [Skyhop](../games/skyhop/game.ts) and [Beacon](../games/beacon/game.ts) for playable 3D examples.
 
 ## Check it and prove what it does
 

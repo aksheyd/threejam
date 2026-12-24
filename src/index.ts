@@ -2,6 +2,9 @@ export { KEYS, SOUNDS, defineDriver, defineGame, grid, group, listOf, maybe, one
 export type {
   Align,
   Choice,
+  ColliderKind,
+  ContactEvent,
+  ContactPhase,
   Context,
   Controls,
   Drawable,
@@ -13,9 +16,11 @@ export type {
   EntitiesOf,
   Entity,
   EntityInit,
+  EntityRef,
   EntityState,
   Example,
   Eye,
+  Fog,
   Game,
   Grid,
   Group,
@@ -27,23 +32,40 @@ export type {
   ListOf,
   LogEntry,
   Maybe,
+  ModelFields,
+  OverlapHit,
   PartInit,
   PartsInit,
+  PhysicsFields,
+  PickOptions,
   Point,
   Point3,
+  QueryOptions,
+  QueryShape,
+  RaycastHit,
+  RaycastOptions,
   ReadonlyDeep,
+  RigidbodyKind,
   Shape,
+  SlideOptions,
+  SlideResult,
   Snapshot,
   Sound,
   SoundEntry,
+  SoundOptions,
   Sprite,
   Sprites,
+  SweepHit,
+  TriggerEvent,
   Value,
   World,
 } from './types.ts'
 export { spawn } from './entities.ts'
 export type { Spawn } from './entities.ts'
-export { forward, look, ray } from './space.ts'
-export { DT, Session, pick, simulate } from './engine.ts'
+export { forward, look, ray, worldToScreen } from './space.ts'
+export type { CameraRayInput } from './space.ts'
+export { DEFAULT_GRAVITY, DT, Session, pick, simulate } from './engine.ts'
 export type { SessionOptions, SimOptions, SimResult } from './engine.ts'
+export { findAnimation, modelInfoOf, parseGlb } from './glb.ts'
+export type { ModelAnimation, ModelBounds, ModelInfo, Models, ParsedGlb } from './glb.ts'
 export type { EntityMesh, ViewCamera, ViewFrame, ViewModule, ViewSetup } from './browser/view.ts'

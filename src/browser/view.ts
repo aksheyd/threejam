@@ -1,6 +1,7 @@
 import * as THREE from 'three'
 import { FONT_ADVANCE, FONT_ROWS, glyph } from '../font.ts'
-import type { Drawable, Entities, EntitiesOf, Eye, Game, Light, ReadonlyDeep, Shape, World } from '../types.ts'
+import type { Drawable, Entities, EntitiesOf, Eye, Fog, Game, Light, ReadonlyDeep, Shape, World } from '../types.ts'
+import { cloneModel, type LoadedModel } from './models.ts'
 
 // Flat shapes and text show their color as it is, with a MeshBasicMaterial, and lights shade solids, with a MeshStandardMaterial.
 export type EntityMesh = THREE.Mesh<THREE.BufferGeometry, THREE.MeshBasicMaterial | THREE.MeshStandardMaterial>
@@ -16,6 +17,7 @@ export interface ViewSetup<G extends Game = Game> {
   readonly camera: ViewCamera
   readonly renderer: THREE.WebGLRenderer
   readonly objects: ReadonlyMap<string, EntityMesh>
+  readonly models: ReadonlyMap<string, THREE.Group>
   readonly world: ReadonlyDeep<World<EntitiesOf<G>>>
 }
 
@@ -59,8 +61,8 @@ const SHADOW_PIXELS = 2048
 const FULL = Math.PI
 // What lights the solids of a game that declares no lights.
 const DEFAULT_LIGHTS: readonly Light[] = [
-  { name: '', light: 'ambient', visible: true, color: '#ffffff', power: 0.45, range: 10, x: 0, y: 0, z: 0, angle: 0, yaw: 0, pitch: 0 },
-  { name: '', light: 'sun', visible: true, color: '#ffffff', power: 0.75, range: 10, x: 0, y: 0, z: 0, angle: 0, yaw: -0.5, pitch: -0.9 },
+  { name: '', light: 'ambient', visible: true, color: '#ffffff', power: 0.45, range: 10, cone: 0.6, x: 0, y: 0, z: 0, angle: 0, yaw: 0, pitch: 0 },
+  { name: '', light: 'sun', visible: true, color: '#ffffff', power: 0.75, range: 10, cone: 0.6, x: 0, y: 0, z: 0, angle: 0, yaw: -0.5, pitch: -0.9 },
 ]
 
 interface Materials {
@@ -72,6 +74,17 @@ interface Label {
   readonly text: string
   readonly texture: THREE.CanvasTexture
   readonly columns: number
+}
+
+interface ModelInstance {
+  readonly modelName: string
+  readonly root: THREE.Group
+  readonly mixer: THREE.AnimationMixer
+  readonly clips: readonly THREE.AnimationClip[]
+  readonly actions: Map<number, THREE.AnimationAction>
+  activeClip: number
+  tint: string
+  opacity: number
 }
 
 export class View {
@@ -86,15 +99,33 @@ export class View {
   #lights: THREE.Light[] = []
   #kinds = ''
   readonly #objects = new Map<string, EntityMesh>()
+  readonly #modelInstances = new Map<string, ModelInstance>()
+  readonly #modelRoots = new Map<string, THREE.Group>()
   readonly #labels = new Map<string, Label>()
   readonly #images: ReadonlyMap<string, THREE.Texture>
+  readonly #models: ReadonlyMap<string, LoadedModel>
   readonly #custom: ViewModule
   #started = false
 
-  constructor({ canvas, game, custom, images }: { canvas: HTMLCanvasElement; game: Game; custom: ViewModule; images: ReadonlyMap<string, THREE.Texture> }) {
+  constructor({
+    canvas,
+    game,
+    custom,
+    images,
+    models = new Map(),
+  }: {
+    canvas: HTMLCanvasElement
+    game: Game
+    custom: ViewModule
+    images: ReadonlyMap<string, THREE.Texture>
+    models?: ReadonlyMap<string, LoadedModel>
+  }) {
     this.#renderer = new THREE.WebGLRenderer({ canvas, antialias: true, preserveDrawingBuffer: true })
-    this.#scene.background = new THREE.Color(game.background ?? '#08080d')
+    const background = game.background ?? '#08080d'
+    this.#scene.background = new THREE.Color(background)
+    if (game.fog !== undefined) this.#scene.fog = makeFog(game.fog, background)
     this.#images = images
+    this.#models = models
     this.#custom = custom
   }
 
@@ -110,11 +141,15 @@ export class View {
     this.#light(lights.length > 0 || !solids ? lights : DEFAULT_LIGHTS, camera)
     const orders = paintOrders(drawables, camera)
     for (const drawable of drawables) {
+      if (drawable.kind === 'model') {
+        this.#placeModel(drawable, orders.get(drawable) ?? SOLID_ORDER)
+        continue
+      }
       const mesh = this.#objects.get(drawable.name) ?? this.#create(drawable)
       this.#place(mesh, drawable, { eye, solids })
       mesh.renderOrder = orders.get(drawable) ?? SOLID_ORDER
     }
-    const setup: ViewSetup = { THREE, scene: this.#scene, hud: this.#hud, camera, renderer: this.#renderer, objects: this.#objects, world }
+    const setup: ViewSetup = { THREE, scene: this.#scene, hud: this.#hud, camera, renderer: this.#renderer, objects: this.#objects, models: this.#modelRoots, world }
     if (!this.#started) {
       this.#started = true
       custom('init', () => this.#custom.init?.(setup))
@@ -132,6 +167,8 @@ export class View {
     const camera = eye.lens === 'perspective' ? this.#perspective : this.#orthographic
     if (camera instanceof THREE.PerspectiveCamera) camera.fov = THREE.MathUtils.radToDeg(eye.fov)
     camera.zoom = eye.zoom
+    camera.near = eye.near
+    camera.far = eye.far
     camera.updateProjectionMatrix()
     turn(camera, eye)
     camera.updateMatrixWorld()
@@ -143,14 +180,14 @@ export class View {
     if (kinds !== this.#kinds) {
       for (const made of this.#lights) {
         this.#scene.remove(made)
-        if (made instanceof THREE.DirectionalLight) this.#scene.remove(made.target)
+        if (made instanceof THREE.DirectionalLight || made instanceof THREE.SpotLight) this.#scene.remove(made.target)
         made.dispose()
       }
       this.#kinds = kinds
       this.#lights = lights.map(({ light }) => {
-        const made = light === 'sun' ? sun() : light === 'point' ? new THREE.PointLight() : new THREE.AmbientLight()
+        const made = light === 'sun' ? sun() : light === 'point' ? new THREE.PointLight() : light === 'spot' ? new THREE.SpotLight() : new THREE.AmbientLight()
         this.#scene.add(made)
-        if (made instanceof THREE.DirectionalLight) this.#scene.add(made.target)
+        if (made instanceof THREE.DirectionalLight || made instanceof THREE.SpotLight) this.#scene.add(made.target)
         return made
       })
       if (lights.some(({ light }) => light === 'sun')) this.#renderer.shadowMap.enabled = true
@@ -163,6 +200,13 @@ export class View {
       if (made instanceof THREE.PointLight) {
         made.position.set(light.x, light.y, light.z)
         made.distance = light.range
+      } else if (made instanceof THREE.SpotLight) {
+        made.position.set(light.x, light.y, light.z)
+        made.distance = light.range
+        made.angle = light.cone
+        const turned = new THREE.Quaternion().setFromEuler(new THREE.Euler(light.pitch, light.yaw, light.angle, 'YXZ'))
+        const dir = new THREE.Vector3(0, 0, -1).applyQuaternion(turned)
+        made.target.position.set(light.x + dir.x * light.range, light.y + dir.y * light.range, light.z + dir.z * light.range)
       } else if (made instanceof THREE.DirectionalLight) aimSun(made, light, camera)
     }
   }
@@ -177,7 +221,7 @@ export class View {
     return mesh
   }
 
-  #place(mesh: EntityMesh, drawable: Drawable, { eye, solids }: { eye: Eye; solids: boolean }): void {
+  #place(mesh: EntityMesh, drawable: Exclude<Drawable, { kind: 'model' }>, { eye, solids }: { eye: Eye; solids: boolean }): void {
     const parent = drawable.hud ? this.#hud : this.#scene
     if (mesh.parent !== parent) parent.add(mesh)
     const material = this.#material(mesh, drawable)
@@ -191,10 +235,18 @@ export class View {
         mesh.geometry = geometry
         mesh.scale.set(drawable.w, drawable.h, solid ? drawable.d : 1)
         mesh.visible = drawable.visible
-        mesh.receiveShadow = solid
-        mesh.castShadow = solid && drawable.opacity === 1
-        if (material instanceof THREE.MeshStandardMaterial) fade(material, drawable.opacity < 1)
-        else material.depthTest = solids
+        mesh.receiveShadow = solid && drawable.receiveShadow
+        mesh.castShadow = solid && drawable.castShadow && drawable.opacity === 1
+        if (material instanceof THREE.MeshStandardMaterial) {
+          material.roughness = drawable.roughness
+          material.metalness = drawable.metalness
+          material.emissive.set(drawable.emissive)
+          material.emissiveIntensity = drawable.emissiveIntensity
+          material.wireframe = drawable.wireframe
+          fade(material, drawable.opacity < 1)
+        } else {
+          material.depthTest = solids
+        }
         this.#texture(material, drawable.image === '' ? null : this.#image(drawable.image), solid && drawable.image !== '' ? 0.5 * drawable.opacity : 0)
         return
       }
@@ -232,7 +284,99 @@ export class View {
     }
   }
 
-  #material(mesh: EntityMesh, drawable: Drawable): THREE.MeshBasicMaterial | THREE.MeshStandardMaterial {
+  #placeModel(drawable: Extract<Drawable, { kind: 'model' }>, renderOrder: number): void {
+    let inst = this.#modelInstances.get(drawable.name)
+    if (drawable.model === '') {
+      if (inst !== undefined) inst.root.visible = false
+      return
+    }
+    if (inst === undefined || inst.modelName !== drawable.model) {
+      if (inst !== undefined) inst.root.parent?.remove(inst.root)
+      const loaded = this.#models.get(drawable.model)
+      if (loaded === undefined) throw new Error(`the page has no model ${drawable.model}; save a file of that name next to game.ts`)
+      const root = cloneModel(loaded)
+      root.name = drawable.name
+      // Clone materials per instance so tint and opacity changes stay isolated.
+      root.traverse((obj) => {
+        if (obj instanceof THREE.Mesh) {
+          if (Array.isArray(obj.material)) obj.material = obj.material.map((m) => m.clone())
+          else if (obj.material) obj.material = obj.material.clone()
+        }
+      })
+      const mixer = new THREE.AnimationMixer(root)
+      inst = { modelName: drawable.model, root, mixer, clips: loaded.animations, actions: new Map(), activeClip: -1, tint: '#ffffff', opacity: 1 }
+      this.#modelInstances.set(drawable.name, inst)
+      this.#modelRoots.set(drawable.name, root)
+    }
+    const parent = drawable.hud ? this.#hud : this.#scene
+    if (inst.root.parent !== parent) parent.add(inst.root)
+    inst.root.visible = drawable.visible
+    turn(inst.root, drawable)
+    inst.root.scale.set(drawable.w, drawable.h, drawable.d)
+    inst.root.renderOrder = renderOrder
+
+    const tintChanged = inst.tint !== drawable.color
+    const opacityChanged = inst.opacity !== drawable.opacity
+    inst.tint = drawable.color
+    inst.opacity = drawable.opacity
+    const tintColor = tintChanged ? new THREE.Color(drawable.color) : undefined
+    inst.root.traverse((obj) => {
+      if (!(obj instanceof THREE.Mesh)) return
+      obj.castShadow = !drawable.hud && drawable.castShadow && drawable.opacity === 1
+      obj.receiveShadow = !drawable.hud && drawable.receiveShadow
+      obj.renderOrder = renderOrder
+      if (!tintChanged && !opacityChanged) return
+      const mats = Array.isArray(obj.material) ? obj.material : [obj.material]
+      for (const mat of mats) {
+        if (!mat) continue
+        if (opacityChanged) {
+          mat.transparent = drawable.opacity < 1
+          mat.opacity = drawable.opacity
+          mat.needsUpdate = true
+        }
+        if (tintColor !== undefined && 'color' in mat && mat.color instanceof THREE.Color) {
+          const base = (mat.userData.threejamBaseColor as THREE.Color | undefined) ?? mat.color.clone()
+          mat.userData.threejamBaseColor = base
+          mat.color.copy(base).multiply(tintColor)
+        }
+      }
+    })
+
+    // Deterministic skeletal / node animation pose from engine animTime.
+    if (drawable.animation === '' || inst.clips.length === 0) {
+      if (inst.activeClip !== -1) {
+        inst.mixer.stopAllAction()
+        inst.activeClip = -1
+      }
+      return
+    }
+    let clipIndex = inst.clips.findIndex((c) => c.name === drawable.animation)
+    if (clipIndex === -1 && /^(?:0|[1-9]\d*)$/.test(drawable.animation)) {
+      const idx = Number(drawable.animation)
+      if (idx >= 0 && idx < inst.clips.length) clipIndex = idx
+    }
+    if (clipIndex === -1) return
+    if (inst.activeClip !== clipIndex) {
+      inst.mixer.stopAllAction()
+      let action = inst.actions.get(clipIndex)
+      if (action === undefined) {
+        action = inst.mixer.clipAction(inst.clips[clipIndex])
+        inst.actions.set(clipIndex, action)
+      }
+      action.play()
+      inst.activeClip = clipIndex
+    }
+    const clip = inst.clips[clipIndex]
+    const action = inst.actions.get(clipIndex)!
+    action.setLoop(drawable.animLoop ? THREE.LoopRepeat : THREE.LoopOnce, drawable.animLoop ? Number.POSITIVE_INFINITY : 1)
+    action.clampWhenFinished = !drawable.animLoop
+    const duration = clip.duration
+    const t = duration <= 0 ? 0 : drawable.animLoop ? ((drawable.animTime % duration) + duration) % duration : Math.max(0, Math.min(duration, drawable.animTime))
+    action.time = t
+    inst.mixer.update(0)
+  }
+
+  #material(mesh: EntityMesh, drawable: Exclude<Drawable, { kind: 'model' }>): THREE.MeshBasicMaterial | THREE.MeshStandardMaterial {
     const made = this.#materials.get(mesh)
     if (made === undefined) throw new Error(`the page made no material for ${mesh.name}`)
     // On the screen nothing lights a solid, so there it shows its color as a flat shape does.
@@ -281,8 +425,13 @@ export class View {
   }
 }
 
+function makeFog(fog: Fog, background: string): THREE.Fog | THREE.FogExp2 {
+  const color = new THREE.Color(fog.color ?? background)
+  return fog.kind === 'exp2' ? new THREE.FogExp2(color, fog.density) : new THREE.Fog(color, fog.near, fog.far)
+}
+
 function isSolid(drawable: Drawable): boolean {
-  return drawable.kind === 'shape' && !drawable.hud && GEOMETRY[drawable.shape].solid
+  return !drawable.hud && (drawable.kind === 'model' || (drawable.kind === 'shape' && GEOMETRY[drawable.shape].solid))
 }
 
 function isLevel({ angle, yaw, pitch }: { readonly angle: number; readonly yaw: number; readonly pitch: number }): boolean {

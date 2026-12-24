@@ -1,5 +1,5 @@
 import { asin, atan2, cos, sin, tan } from './math.ts'
-import type { Eye, Point, Point3 } from './types.ts'
+import type { Eye, Lens, Point, Point3 } from './types.ts'
 
 // The world is right-handed: x is right, y up, and z toward the viewer, so a camera that isn't turned looks along -z.
 // An entity turns by angle about its own z, then by pitch about x, then by yaw about y.
@@ -9,23 +9,35 @@ export interface Turn {
   readonly pitch: number
 }
 
+export interface CameraRayInput {
+  readonly x: number
+  readonly y: number
+  readonly z: number
+  readonly angle: number
+  readonly yaw: number
+  readonly pitch: number
+  readonly lens: Lens
+  readonly fov: number
+  readonly zoom: number
+}
+
 // A rotation's rows, one after another.
-type Matrix = readonly [number, number, number, number, number, number, number, number, number]
+export type Mat3 = readonly [number, number, number, number, number, number, number, number, number]
 
 const point3 = (x: number, y: number, z: number): Point3 => Object.freeze({ x, y, z })
 
-function matrixOf({ angle, yaw, pitch }: Turn): Matrix {
+export function matrixOf({ angle, yaw, pitch }: Turn): Mat3 {
   const [ca, sa] = [cos(angle), sin(angle)]
   const [cy, sy] = [cos(yaw), sin(yaw)]
   const [cp, sp] = [cos(pitch), sin(pitch)]
   return [cy * ca + sy * sp * sa, sy * sp * ca - cy * sa, sy * cp, cp * sa, cp * ca, -sp, cy * sp * sa - sy * ca, sy * sa + cy * sp * ca, cy * cp]
 }
 
-function apply(m: Matrix, x: number, y: number, z: number): Point3 {
+function apply(m: Mat3, x: number, y: number, z: number): Point3 {
   return point3(m[0] * x + m[1] * y + m[2] * z, m[3] * x + m[4] * y + m[5] * z, m[6] * x + m[7] * y + m[8] * z)
 }
 
-function turnOf(m: Matrix): Turn {
+function turnOf(m: Mat3): Turn {
   const pitch = asin(Math.max(-1, Math.min(1, -m[5])))
   // Looking straight up or down, yaw and angle turn about the same line, so yaw takes all of it.
   if (Math.abs(m[5]) > 0.9999999) return { pitch, yaw: atan2(-m[6], m[0]), angle: 0 }
@@ -63,7 +75,7 @@ export function look(entity: { readonly x: number; readonly y: number; readonly 
 }
 
 // The line into the world that a point on the screen, like ctx.input.pointer, covers: where it starts and its direction, one unit long.
-export function ray(camera: Omit<Eye, 'name'>, point: Point): { readonly origin: Point3; readonly direction: Point3 } {
+export function ray(camera: CameraRayInput, point: Point): { readonly origin: Point3; readonly direction: Point3 } {
   const turn = matrixOf(camera)
   switch (camera.lens) {
     case 'orthographic': {
@@ -83,3 +95,31 @@ export function ray(camera: Omit<Eye, 'name'>, point: Point): { readonly origin:
     }
   }
 }
+
+// Projects a world point onto the screen (x from -2 to 2, y from -1.5 to 1.5, z > 0 in front of camera), or null if behind a perspective camera.
+export function worldToScreen(camera: CameraRayInput, point: Point3): Point3 | null {
+  const m = matrixOf(camera)
+  const dx = point.x - camera.x
+  const dy = point.y - camera.y
+  const dz = point.z - camera.z
+  // Inverse of orthonormal rotation matrix is its transpose.
+  const lx = m[0] * dx + m[3] * dy + m[6] * dz
+  const ly = m[1] * dx + m[4] * dy + m[7] * dz
+  const lz = m[2] * dx + m[5] * dy + m[8] * dz
+  switch (camera.lens) {
+    case 'orthographic':
+      return point3(lx * camera.zoom, ly * camera.zoom, -lz)
+    case 'perspective': {
+      const depth = -lz
+      if (depth <= 0) return null
+      const scale = (1.5 * camera.zoom) / (tan(camera.fov / 2) * depth)
+      return point3(lx * scale, ly * scale, depth)
+    }
+    default: {
+      const _exhaustive: never = camera.lens
+      return _exhaustive
+    }
+  }
+}
+
+export type { Eye }

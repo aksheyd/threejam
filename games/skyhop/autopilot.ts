@@ -10,11 +10,12 @@ const autopilot: Driver<EntitiesOf<typeof skyhop>> = ({ world, keys }) => {
   const target = islands[Math.min(player.last + 1, islands.length - 1)]
   const across = target.x - player.x
   const steer: Key[] = Math.abs(across) < 0.05 ? [] : [across > 0 ? 'D' : 'A']
-  if (player.on < 0) return player.z > target.z ? ['W', ...steer] : steer
-  const here = islands[player.on]
-  // It takes the gem in the middle of the island before it lines up with the next one.
+  const onMatch = /^islands\[(\d+)\]$/.exec(player.groundedOn)
+  const on = player.grounded && onMatch ? Number(onMatch[1]) : -1
+  if (on < 0) return player.z > target.z ? ['W', ...steer] : steer
+  const here = islands[on]
   if (player.z > here.z + 0.1) return Math.abs(here.x - player.x) < 0.05 ? ['W'] : ['W', here.x > player.x ? 'D' : 'A']
-  if (player.z > here.z - here.d / 2 + 0.12) return ['W']
+  if (player.z > here.z - here.d / 2 + 0.14) return ['W']
   const inside = Math.abs(target.x - here.x) < here.w / 2 ? Math.abs(across) < 0.2 : Math.abs(target.x - here.x) < 1.25
   return inside ? ['W', ...steer, ...tap('Space')] : []
 }

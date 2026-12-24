@@ -2,8 +2,10 @@ import { parseSprites, soundEntry } from './assets.ts'
 import { isColor } from './colors.ts'
 import { createStore, drawableOf, eyeOf, lightsOf, settle, stateOf, type Store } from './entities.ts'
 import { GameError, RunError, UsageError, quote, show } from './errors.ts'
+import { type ModelInfo, type Models } from './glb.ts'
 import { guarded, newRun, throughout } from './guard.ts'
-import { InputState, controlsOf, pointerMoves, schedule } from './input.ts'
+import { InputState, controlsOf, lookMoves, pointerMoves, schedule } from './input.ts'
+import { PhysicsWorld } from './physics.ts'
 import { checkSeed, createRandom } from './random.ts'
 import {
   KEYS,
@@ -14,25 +16,36 @@ import {
   type Drive,
   type Driver,
   type Entities,
+  type EntityRef,
   type EntityState,
   type Eye,
   type Game,
   type Key,
   type Light,
   type LogEntry,
+  type PickOptions,
+  type Point,
+  type Point3,
+  type QueryOptions,
+  type QueryShape,
+  type RaycastOptions,
   type ReadonlyDeep,
+  type SlideOptions,
   type Snapshot,
   type SoundEntry,
   type World,
 } from './types.ts'
 
 export const DT = 1 / 60
+export const DEFAULT_GRAVITY: Point3 = Object.freeze({ x: 0, y: -9.81, z: 0 })
 
 export interface SessionOptions {
   readonly seed?: number
   readonly set?: readonly string[]
-  // The image and sound files in the game's folder, which the loader and the page pass; without them, any name of the right type passes.
+  // The image, sound, and model files in the game's folder, which the loader and the page pass; without them, any name of the right type passes.
   readonly assets?: readonly string[]
+  // Parsed GLB metadata for deterministic animation timing and modelInfo queries.
+  readonly models?: Models
 }
 
 export class Session<E extends Entities = Entities> {
@@ -42,6 +55,8 @@ export class Session<E extends Entities = Entities> {
   readonly sounds: SoundEntry[] = []
   #tick = 0
   #store: Store<E>
+  #physics: PhysicsWorld
+  #models: Models
   #input = new InputState()
   #held: readonly Key[] = Object.freeze([])
   #ctx: Context
@@ -52,15 +67,19 @@ export class Session<E extends Entities = Entities> {
     this.game = game
     this.seed = checkSeed(options.seed ?? 0)
     const files = options.assets === undefined ? undefined : Object.freeze([...options.assets])
-    this.#store = createStore(game.entities, { files, sprites: [...parseSprites(game.sprites).keys()] })
+    this.#models = options.models ?? Object.freeze({})
+    this.#store = createStore(game.entities, { files, sprites: [...parseSprites(game.sprites).keys()], models: options.models })
     const store = this.#store
     store.edit(() => {
       for (const assignment of options.set ?? []) applySet(store, assignment)
     })
     settle(this.#store.all)
+    const gravity = gravityOf(game.gravity)
+    this.#physics = new PhysicsWorld(this.#store.all, this.#store.byName, gravity, options.models)
     this.#driverRandom = createRandom({ seed: this.seed, stream: 1 })
     const session = this
     const input = this.#input
+    const physics = this.#physics
     // Frozen, with input behind functions of its own, so game code can't change time, input, or randomness for the ticks after.
     this.#ctx = Object.freeze({
       get tick() {
@@ -74,7 +93,16 @@ export class Session<E extends Entities = Entities> {
         get pointer() {
           return input.pointer
         },
+        get pointerDelta() {
+          return input.pointerDelta
+        },
       }),
+      get contacts() {
+        return physics.contacts
+      },
+      get triggers() {
+        return physics.triggers
+      },
       random: createRandom({ seed: this.seed }),
       print: (...values: unknown[]) => {
         this.logs.push({ tick: this.#tick, text: values.map((value) => (typeof value === 'string' ? value : show(value))).join(' ') })
@@ -82,6 +110,16 @@ export class Session<E extends Entities = Entities> {
       play: (sound: unknown, options?: unknown) => {
         this.sounds.push(soundEntry({ tick: this.#tick, sound, options, files }))
       },
+      applyForce: (entity: EntityRef, force: Point3) => physics.applyForce(entity, force),
+      applyImpulse: (entity: EntityRef, impulse: Point3) => physics.applyImpulse(entity, impulse),
+      overlap: (shape: QueryShape, opts?: QueryOptions) => physics.overlap(shape, opts),
+      raycast: (origin: Point3, direction: Point3, opts?: RaycastOptions) => physics.raycast(origin, direction, opts),
+      raycastAll: (origin: Point3, direction: Point3, opts?: RaycastOptions) => physics.raycastAll(origin, direction, opts),
+      sweep: (shape: QueryShape, displacement: Point3, opts?: QueryOptions) => physics.sweep(shape, displacement, opts),
+      slide: (shape: QueryShape, displacement: Point3, opts?: SlideOptions) => physics.slide(shape, displacement, opts),
+      moveAndSlide: (entity: EntityRef, displacement: Point3, opts?: SlideOptions) => physics.moveAndSlide(entity, displacement, opts),
+      pick: (point?: Point, opts?: PickOptions) => physics.pick(point ?? input.pointer, opts),
+      modelInfo: (name: string) => modelInfoLookup(session.#models, name, files),
     })
   }
 
@@ -99,23 +137,36 @@ export class Session<E extends Entities = Entities> {
   }
 
   start(): void {
+    for (const entity of this.#store.all) entity.anim.explicitTime = false
     this.#run('start', this.#tick, () => this.game.start?.(this.#store.live, this.#ctx))
   }
 
   // A pointer stays where the last step that moved it left it.
   step(controls: Iterable<Key> | Controls): void {
-    const { keys, pointer } = controlsOf(controls)
+    const { keys, pointer, pointerDelta } = controlsOf(controls)
     this.#tick += 1
-    this.#input.advance(keys, pointer)
+    this.#input.advance(keys, pointer, pointerDelta)
     this.#held = Object.freeze([...new Set(keys)])
+    for (const entity of this.#store.all) entity.anim.explicitTime = false
     this.#run('update', this.#tick, () => this.game.update(this.#store.live, this.#ctx))
+    this.#physics.step(DT)
+    this.#advanceAnimations(DT)
+  }
+
+  #advanceAnimations(dt: number): void {
+    for (const entity of this.#store.all) {
+      if (entity.kind !== 'model' || entity.anim.explicitTime) continue
+      const e = entity.engine
+      if (e.model === '' || e.animation === '' || e.animSpeed === 0) continue
+      e.animTime += dt * e.animSpeed
+    }
   }
 
   drive(driver: Driver<E>): Controls {
     const tick = this.#tick + 1
     let controls: Controls = {}
     this.#run('driver', tick, () => {
-      const frame = { world: this.#store.frozen, tick, keys: this.#held, pointer: this.#input.pointer, random: this.#driverRandom }
+      const frame = { world: this.#store.frozen, tick, keys: this.#held, pointer: this.#input.pointer, pointerDelta: this.#input.pointerDelta, random: this.#driverRandom }
       controls = controlsOf(driver(frame))
     })
     return controls
@@ -149,11 +200,31 @@ export class Session<E extends Entities = Entities> {
   }
 }
 
+function gravityOf(value: Game['gravity']): Point3 {
+  if (value === undefined) return DEFAULT_GRAVITY
+  if (typeof value === 'number') return Object.freeze({ x: 0, y: value, z: 0 })
+  return Object.freeze({ x: value.x, y: value.y, z: value.z })
+}
+
+function modelInfoLookup(models: Models, name: string, files: readonly string[] | undefined): ModelInfo {
+  if (typeof name !== 'string') throw new GameError(`modelInfo takes a GLB file name, got ${show(name)}`)
+  const info = models[name]
+  if (info !== undefined) return info
+  const known = Object.keys(models)
+  if (known.length > 0) throw new GameError(`no model ${show(name)} in the game's folder, which has ${known.join(', ')}`)
+  if (files !== undefined) throw new GameError(`no model ${show(name)} in the game's folder`)
+  return Object.freeze({
+    animations: Object.freeze([]),
+    bounds: Object.freeze({ min: Object.freeze({ x: 0, y: 0, z: 0 }), max: Object.freeze({ x: 0, y: 0, z: 0 }), size: Object.freeze({ x: 0, y: 0, z: 0 }) }),
+  })
+}
+
 export interface SimOptions<E extends Entities = Entities> extends SessionOptions {
   readonly ticks: number
   readonly press?: readonly string[]
   readonly hold?: readonly string[]
   readonly pointer?: readonly string[]
+  readonly look?: readonly string[]
   readonly drive?: Drive<E>
   // Stops the run after the first tick this returns true, so ticks becomes the most it runs.
   readonly until?: (frame: { readonly world: ReadonlyDeep<World<E>>; readonly tick: number }) => boolean
@@ -180,10 +251,12 @@ export function simulate<E extends Entities>(game: Game<E>, options: SimOptions<
   const press = options.press ?? []
   const hold = options.hold ?? []
   const pointer = options.pointer ?? []
-  if (drive !== undefined && press.length + hold.length + pointer.length > 0) throw new UsageError('use a driver or --press, --hold, and --pointer, not both')
+  const look = options.look ?? []
+  if (drive !== undefined && press.length + hold.length + pointer.length + look.length > 0) throw new UsageError('use a driver or --press, --hold, --pointer, and --look, not both')
   const clip = options.clip ?? false
   const keysAt = schedule({ press, hold, ticks, clip })
   const pointerAt = pointerMoves({ pointer, ticks, clip })
+  const lookAt = lookMoves({ look, ticks, clip })
   const session = new Session(game, options)
   const snapshots: Snapshot[] = []
   const take = () => snapshots.push({ tick: session.tick, entities: pick(session.state(), options.only) })
@@ -194,7 +267,7 @@ export function simulate<E extends Entities>(game: Game<E>, options: SimOptions<
     if (every) take()
     let done = false
     for (let tick = 1; tick <= ticks && !done; tick++) {
-      session.step(driver === undefined ? { keys: keysAt(tick), pointer: pointerAt(tick) } : session.drive(driver))
+      session.step(driver === undefined ? { keys: keysAt(tick), pointer: pointerAt(tick), pointerDelta: lookAt(tick) } : session.drive(driver))
       done = until?.({ world: session.world, tick }) ?? false
       if (every && tick % every === 0 && tick < ticks && !done) take()
     }
@@ -239,6 +312,38 @@ function gameProblem(value: unknown): string | undefined {
   if (value.title !== undefined && typeof value.title !== 'string') return `title must be a string, got ${show(value.title)}`
   if (value.background !== undefined && !(typeof value.background === 'string' && isColor(value.background))) {
     return `background must be a CSS color like "#08080d", got ${show(value.background)}`
+  }
+  if (value.pointerLock !== undefined && typeof value.pointerLock !== 'boolean') {
+    return `pointerLock must be true or false, got ${show(value.pointerLock)}`
+  }
+  if (value.gravity !== undefined) {
+    if (typeof value.gravity === 'number') {
+      if (!Number.isFinite(value.gravity)) return `gravity must be a finite number or { x, y, z }, got ${show(value.gravity)}`
+    } else if (isRecord(value.gravity)) {
+      const { x, y, z } = value.gravity
+      if (typeof x !== 'number' || !Number.isFinite(x) || typeof y !== 'number' || !Number.isFinite(y) || typeof z !== 'number' || !Number.isFinite(z)) {
+        return `gravity must be a finite number or { x, y, z } of finite numbers, got ${show(value.gravity)}`
+      }
+    } else {
+      return `gravity must be a finite number or { x, y, z }, got ${show(value.gravity)}`
+    }
+  }
+  if (value.fog !== undefined) {
+    if (!isRecord(value.fog)) return `fog must be { near, far } or { kind: 'exp2', density }, got ${show(value.fog)}`
+    if (value.fog.color !== undefined && !(typeof value.fog.color === 'string' && isColor(value.fog.color))) {
+      return `fog.color must be a CSS color, got ${show(value.fog.color)}`
+    }
+    if (value.fog.kind === 'exp2') {
+      if (typeof value.fog.density !== 'number' || !Number.isFinite(value.fog.density) || value.fog.density < 0) {
+        return `fog.density must be 0 or more, got ${show(value.fog.density)}`
+      }
+    } else if (value.fog.kind === undefined || value.fog.kind === 'linear') {
+      if (typeof value.fog.near !== 'number' || !Number.isFinite(value.fog.near) || typeof value.fog.far !== 'number' || !Number.isFinite(value.fog.far) || value.fog.far <= value.fog.near) {
+        return `fog needs finite near and far with far > near, got ${show(value.fog)}`
+      }
+    } else {
+      return `fog.kind must be "linear" or "exp2", got ${show(value.fog.kind)}`
+    }
   }
   return undefined
 }

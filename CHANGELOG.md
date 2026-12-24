@@ -11,7 +11,11 @@ Every release of [`threejam`](https://www.npmjs.com/package/threejam), newest fi
 
 ### Added
 
-- A 3D world with perspective and orthographic cameras, boxes, spheres, cylinders, cones, lights, shadows, and a HUD, all declared in `game.ts`. `look`, `forward`, and `ray` handle aiming and pointer input. The starter and existing examples use the orthographic setup, and [Skyhop](games/skyhop) is a 3D platformer with a following camera.
+- A 3D world with perspective and orthographic cameras, boxes, spheres, cylinders, cones, lights (including spot lights), fog, PBR material fields, shadows, and a HUD, all declared in `game.ts`. `look`, `forward`, `ray`, and `worldToScreen` handle aiming, camera rays, and screen projection.
+- Opt-in deterministic 3D rigid body physics (`rigidbody`, `collider` for box, sphere, capsule, and cylinder, `trigger`, `mass`, `bounce`, `friction`, drag, axis locks, and collision layers), contact and trigger events, and overlap, sweep, slide, raycast, and screen-point `ctx.pick` queries.
+- Self-contained GLB (glTF 2.0 binary) models with deterministic engine-driven node and skeletal animations, sandboxed without external URIs, validated by `check`, and supported in `sim`, `shot`, `run`, and `export`.
+- First-person mouse-look controls (`pointerLock: true`, `ctx.input.pointerDelta`, `--look`, and driver support) recorded by `run --record` and replayed identically in `sim`, `shot`, and drivers.
+- [Skyhop](games/skyhop) rewritten on engine physics with an animated GLB character, and a new first-person 3D starter game, [Beacon](games/beacon). Existing 2D examples keep their exact appearance.
 
 ## [0.0.7](https://github.com/aksheyd/threejam/compare/v0.0.6...v0.0.7) - 2026-10-08
 

@@ -1,4 +1,4 @@
-import { SOUNDS, type SoundEntry } from '../types.ts'
+import { SOUNDS, type Eye, type SoundEntry } from '../types.ts'
 import { loadSounds, type Assets } from './assets.ts'
 
 type Wave = OscillatorType | 'noise'
@@ -44,7 +44,16 @@ export class Speaker {
     if (this.#context.state === 'suspended') void this.#context.resume()
   }
 
-  play({ name, volume, pitch }: SoundEntry): void {
+  play({ name, volume: baseVolume, pitch, at, range = 20 }: SoundEntry, listener?: Eye): void {
+    let volume = baseVolume
+    if (at !== undefined && listener !== undefined) {
+      const dx = at.x - listener.x
+      const dy = at.y - listener.y
+      const dz = at.z - listener.z
+      const dist = Math.sqrt(dx * dx + dy * dy + dz * dz)
+      const atten = Math.max(0, 1 - dist / range)
+      volume *= atten * atten
+    }
     if (this.#context.state !== 'running' || volume === 0) return
     const now = this.#context.currentTime
     const file = this.#files.get(name)

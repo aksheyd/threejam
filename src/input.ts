@@ -6,6 +6,7 @@ const KEY_LIST = 'A-Z, 0-9, Space, Enter, Tab, Backspace, Shift, Ctrl, Alt, Up, 
 const SCREEN = 'x from -2 to 2 and y from -1.5 to 1.5'
 
 export const CENTER: Point = Object.freeze({ x: 0, y: 0 })
+export const ZERO: Point = Object.freeze({ x: 0, y: 0 })
 
 export function keyNamed(name: unknown): Key {
   const key = typeof name === 'string' ? BY_LOWER.get(name.toLowerCase()) : undefined
@@ -22,25 +23,44 @@ export function pointAt(value: unknown): Point {
   return Object.freeze({ x, y })
 }
 
-// What drivers and Session.step hand the engine: a list of keys, or { keys, pointer }.
-export function controlsOf(value: unknown): { readonly keys: Key[]; readonly pointer: Point | undefined } {
+export function deltaAt(value: unknown): Point {
+  const x = typeof value === 'object' && value !== null && 'x' in value ? value.x : undefined
+  const y = typeof value === 'object' && value !== null && 'y' in value ? value.y : undefined
+  if (typeof x !== 'number' || typeof y !== 'number' || !Number.isFinite(x) || !Number.isFinite(y)) {
+    throw new GameError(`pointerDelta must be { x, y } of finite numbers, got ${show(value)}`)
+  }
+  return Object.freeze({ x, y })
+}
+
+// What drivers and Session.step hand the engine: a list of keys, or { keys, pointer, pointerDelta }.
+export function controlsOf(value: unknown): { readonly keys: Key[]; readonly pointer: Point | undefined; readonly pointerDelta: Point | undefined } {
   if (typeof value === 'string') throw new GameError(`the keys must be a list, like ["Space"], not the string ${show(value)}`)
-  if (isIterable(value)) return { keys: Array.from(value, keyNamed), pointer: undefined }
+  if (isIterable(value)) return { keys: Array.from(value, keyNamed), pointer: undefined, pointerDelta: undefined }
   if (typeof value !== 'object' || value === null) throw new GameError(`expected the keys, like ["Space"], or { keys, pointer }, got ${show(value)}`)
   const keys = 'keys' in value ? value.keys : undefined
   const pointer = 'pointer' in value ? value.pointer : undefined
+  const pointerDelta = 'pointerDelta' in value ? value.pointerDelta : undefined
   if (typeof keys === 'string' || (keys !== undefined && !isIterable(keys))) throw new GameError(`keys must be a list, like ["Space"], got ${show(keys)}`)
-  return { keys: keys === undefined ? [] : Array.from(keys, keyNamed), pointer: pointer === undefined ? undefined : pointAt(pointer) }
+  return {
+    keys: keys === undefined ? [] : Array.from(keys, keyNamed),
+    pointer: pointer === undefined ? undefined : pointAt(pointer),
+    pointerDelta: pointerDelta === undefined ? undefined : deltaAt(pointerDelta),
+  }
 }
 
 export class InputState implements Input {
   #now: ReadonlySet<Key> = new Set()
   #before: ReadonlySet<Key> = new Set()
   #pointer = CENTER
+  #pointerDelta = ZERO
   readonly #asked = new Set<Key>()
 
   get pointer(): Point {
     return this.#pointer
+  }
+
+  get pointerDelta(): Point {
+    return this.#pointerDelta
   }
 
   // Every key game code has asked about.
@@ -48,10 +68,17 @@ export class InputState implements Input {
     return this.#asked
   }
 
-  advance(held: Iterable<Key>, pointer: Point | undefined): void {
+  advance(held: Iterable<Key>, pointer: Point | undefined, pointerDelta?: Point): void {
     this.#before = this.#now
     this.#now = new Set(held)
+    const prev = this.#pointer
     if (pointer !== undefined) this.#pointer = pointer
+    if (pointerDelta !== undefined) this.#pointerDelta = pointerDelta
+    else if (pointer !== undefined && (!Object.is(pointer.x, prev.x) || !Object.is(pointer.y, prev.y))) {
+      this.#pointerDelta = Object.freeze({ x: pointer.x - prev.x, y: pointer.y - prev.y })
+    } else {
+      this.#pointerDelta = ZERO
+    }
   }
 
   held(key: Key): boolean {
@@ -213,6 +240,44 @@ export function pointerMoves({ pointer, ticks, clip }: PointerOptions): (tick: n
     const tick = match[3] === undefined ? 1 : tickIn('--pointer', value, match[3], limit)
     if (moves.has(tick)) throw new UsageError(`--pointer ${quote(value)}: another --pointer already moves it on tick ${tick}`)
     moves.set(tick, Object.freeze({ x, y }))
+  }
+  return (tick) => moves.get(tick)
+}
+
+export interface LookOptions {
+  readonly look: readonly string[]
+  readonly ticks: number
+  readonly clip: boolean
+}
+
+// Each --look applies a relative pointerDelta (DX,DY in screen units) on a tick or span of ticks, like 0.1,0@1-10.
+export function lookMoves({ look, ticks, clip }: LookOptions): (tick: number) => Point | undefined {
+  const limit = clip ? Number.MAX_SAFE_INTEGER : ticks
+  const moves = new Map<number, Point>()
+  for (const value of look) {
+    const match = POINTER.exec(value.trim())
+    if (!match) throw new UsageError(`--look ${quote(value)} should look like DX,DY@T or DX,DY@T1-T2 in screen units, like 0.1,0@1-10`)
+    const [x, y] = [Number(match[1]), Number(match[2])]
+    if (!Number.isFinite(x) || !Number.isFinite(y)) throw new UsageError(`--look ${quote(value)}: DX and DY must be finite numbers`)
+    const at = match[3]
+    const delta = Object.freeze({ x, y })
+    if (at === undefined) {
+      if (moves.has(1)) throw new UsageError(`--look ${quote(value)}: another --look already applies on tick 1`)
+      moves.set(1, delta)
+      continue
+    }
+    for (const part of at.split(',')) {
+      const span = /^(\d+)(-(\d*))?$/.exec(part.trim())
+      if (!span) throw new UsageError(`--look ${quote(value)}: "${part}" should be a tick like 1, a span like 1-10, or an open span like 1-`)
+      const first = tickIn('--look', value, span[1], limit)
+      const last = span[2] === undefined ? first : span[3] === '' ? ticks : Number(span[3])
+      if (last < first) throw new UsageError(`--look ${quote(value)}: span ${part} ends before it starts`)
+      const cap = Math.min(last, ticks)
+      for (let tick = first; tick <= cap; tick++) {
+        if (moves.has(tick)) throw new UsageError(`--look ${quote(value)}: another --look already applies on tick ${tick}`)
+        moves.set(tick, delta)
+      }
+    }
   }
   return (tick) => moves.get(tick)
 }

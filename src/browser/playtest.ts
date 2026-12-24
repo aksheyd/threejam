@@ -45,12 +45,21 @@ export class Recorder {
   }
 
   // The input of the session's next tick, recorded before the tick runs, so that a tick that fails is in the playtest too.
-  add(tick: number, held: Iterable<Key>, pointer: Point): void {
+  add(tick: number, held: Iterable<Key>, pointer: Point, pointerDelta?: Point): void {
     if (this.#session === undefined) return
     const down = new Set(held)
     const keys = KEYS.filter((key) => down.has(key))
     const moved = !Object.is(pointer.x, this.#pointer.x) || !Object.is(pointer.y, this.#pointer.y)
-    if (moved || keys.length !== this.#keys.length || keys.some((key, i) => key !== this.#keys[i])) this.#changes.push(moved ? [tick, keys, pointer] : [tick, keys])
+    const hasDelta = pointerDelta !== undefined && (pointerDelta.x !== 0 || pointerDelta.y !== 0)
+    const defaultDx = moved ? pointer.x - this.#pointer.x : 0
+    const defaultDy = moved ? pointer.y - this.#pointer.y : 0
+    const explicitDelta =
+      pointerDelta !== undefined &&
+      ((hasDelta && (!moved || !Object.is(pointerDelta.x, defaultDx) || !Object.is(pointerDelta.y, defaultDy))) || (moved && !hasDelta))
+    if (moved || hasDelta || keys.length !== this.#keys.length || keys.some((key, i) => key !== this.#keys[i])) {
+      if (explicitDelta && pointerDelta !== undefined) this.#changes.push([tick, keys, moved ? pointer : null, pointerDelta])
+      else this.#changes.push(moved ? [tick, keys, pointer] : [tick, keys])
+    }
     this.#keys = keys
     this.#pointer = pointer
     this.#ticks = tick

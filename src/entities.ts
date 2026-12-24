@@ -1,7 +1,8 @@
-import { imageProblem, type Images } from './assets.ts'
+import { imageProblem, modelProblem, type Images } from './assets.ts'
 import { isColor } from './colors.ts'
 import { GameError, show } from './errors.ts'
 import { undrawable } from './font.ts'
+import { findAnimation } from './glb.ts'
 import { attach } from './space.ts'
 import {
   CHOICE,
@@ -15,6 +16,7 @@ import {
   type Align,
   type CameraFields,
   type Choice,
+  type ColliderKind,
   type Common,
   type Drawable,
   type EngineFields,
@@ -26,13 +28,15 @@ import {
   type Light,
   type LightFields,
   type LightKind,
+  type Point3,
   type ReadonlyDeep,
+  type RigidbodyKind,
   type Shape,
   type Value,
   type World,
 } from './types.ts'
 
-type Kind = 'shape' | 'text' | 'camera' | 'light' | 'data'
+export type Kind = 'shape' | 'text' | 'camera' | 'light' | 'model' | 'data'
 type Fields = Record<string, Value>
 type Engine = EngineFields & CameraFields & LightFields
 type EngineField = keyof Engine
@@ -55,20 +59,80 @@ const ANY: Container = { kind: 'any' }
 
 const PLACE = ['x', 'y', 'z', 'angle', 'yaw', 'pitch', 'visible'] as const
 const FIELDS_OF: Readonly<Record<Kind, ReadonlySet<EngineField>>> = {
-  shape: new Set([...PLACE, 'w', 'h', 'd', 'shape', 'color', 'opacity', 'image', 'hud']),
+  shape: new Set([...PLACE, 'w', 'h', 'd', 'shape', 'color', 'opacity', 'image', 'roughness', 'metalness', 'emissive', 'emissiveIntensity', 'wireframe', 'castShadow', 'receiveShadow', 'hud']),
   text: new Set([...PLACE, 'text', 'size', 'align', 'color', 'opacity', 'hud']),
-  camera: new Set([...PLACE, 'lens', 'fov', 'zoom']),
-  light: new Set([...PLACE, 'light', 'color', 'power', 'range']),
+  camera: new Set([...PLACE, 'lens', 'fov', 'zoom', 'near', 'far']),
+  light: new Set([...PLACE, 'light', 'color', 'power', 'range', 'cone']),
+  model: new Set([...PLACE, 'model', 'w', 'h', 'd', 'color', 'opacity', 'animation', 'animSpeed', 'animLoop', 'animTime', 'castShadow', 'receiveShadow', 'hud']),
   data: new Set([...PLACE, 'hud']),
 }
+const PHYSICS_FIELDS: ReadonlySet<EngineField> = new Set([
+  'rigidbody',
+  'collider',
+  'trigger',
+  'colliderSize',
+  'colliderOffset',
+  'layer',
+  'mask',
+  'vx',
+  'vy',
+  'vz',
+  'vYaw',
+  'vPitch',
+  'vAngle',
+  'mass',
+  'bounce',
+  'friction',
+  'linearDrag',
+  'angularDrag',
+  'gravityScale',
+  'lockPositionX',
+  'lockPositionY',
+  'lockPositionZ',
+  'lockRotation',
+  'lockRotationX',
+  'lockRotationY',
+  'lockRotationZ',
+  'grounded',
+  'groundedOn',
+])
 const ENGINE_FIELDS: ReadonlySet<string> = new Set(Object.values(FIELDS_OF).flatMap((fields) => [...fields]))
-// Words a game may well want for fields of its own, so only cameras and lights give them a meaning.
-const OWN_FIELDS: ReadonlySet<string> = new Set<EngineField>(['fov', 'zoom', 'power', 'range'])
-const KIND_NOTE: Readonly<Record<Kind, string>> = { shape: 'is a shape', text: 'is text', camera: 'is a camera', light: 'is a light', data: 'has no shape or text' }
+// Words a game may well want for fields of its own, so only specific entity kinds give them a meaning.
+const OWN_FIELDS: ReadonlySet<string> = new Set<EngineField>([
+  'fov',
+  'zoom',
+  'near',
+  'far',
+  'power',
+  'range',
+  'cone',
+  'roughness',
+  'metalness',
+  'emissive',
+  'emissiveIntensity',
+  'wireframe',
+  'castShadow',
+  'receiveShadow',
+  'animation',
+  'animSpeed',
+  'animLoop',
+  'animTime',
+])
+const KIND_NOTE: Readonly<Record<Kind, string>> = {
+  shape: 'is a shape',
+  text: 'is text',
+  camera: 'is a camera',
+  light: 'is a light',
+  model: 'is a model',
+  data: 'has no shape, text, or model',
+}
 const SHAPES: Readonly<Record<Shape, true>> = { square: true, circle: true, triangle: true, box: true, sphere: true, cylinder: true, cone: true }
+const RIGIDBODIES: Readonly<Record<RigidbodyKind, true>> = { none: true, dynamic: true, kinematic: true, static: true }
+const COLLIDERS: Readonly<Record<ColliderKind, true>> = { none: true, box: true, sphere: true, capsule: true, cylinder: true }
 // What state shows for every entity drawn or holding parts, whatever it declares.
 const PLACED = ['x', 'y', 'visible'] as const
 const SHAPE_FIELDS = ['w', 'h', 'd', 'shape', 'color', 'opacity', 'image']
+const ZERO3: Point3 = Object.freeze({ x: 0, y: 0, z: 0 })
 const DEFAULTS: Readonly<Engine> = {
   x: 0,
   y: 0,
@@ -84,25 +148,69 @@ const DEFAULTS: Readonly<Engine> = {
   color: '#ffffff',
   opacity: 1,
   image: '',
+  roughness: 0.75,
+  metalness: 0,
+  emissive: '#000000',
+  emissiveIntensity: 1,
+  wireframe: false,
+  castShadow: true,
+  receiveShadow: true,
   text: '',
   size: 0.14,
   align: 'center',
+  model: '',
+  animation: '',
+  animSpeed: 1,
+  animLoop: true,
+  animTime: 0,
   hud: false,
   lens: 'orthographic',
   fov: 1,
   zoom: 1,
+  near: 0.05,
+  far: 1000,
   light: 'sun',
   power: 1,
   range: 10,
+  cone: 0.6,
+  rigidbody: 'none',
+  collider: 'none',
+  trigger: false,
+  colliderSize: null,
+  colliderOffset: ZERO3,
+  layer: 1,
+  mask: 0xffffffff,
+  vx: 0,
+  vy: 0,
+  vz: 0,
+  vYaw: 0,
+  vPitch: 0,
+  vAngle: 0,
+  mass: 1,
+  bounce: 0,
+  friction: 0.5,
+  linearDrag: 0,
+  angularDrag: 0.05,
+  gravityScale: 1,
+  lockPositionX: false,
+  lockPositionY: false,
+  lockPositionZ: false,
+  lockRotation: false,
+  lockRotationX: false,
+  lockRotationY: false,
+  lockRotationZ: false,
+  grounded: false,
+  groundedOn: '',
 }
 // The camera of a game that declares none, or hides every one it has: flat, showing x from -2 to 2 and y from -1.5 to 1.5.
-const DEFAULT_EYE: Eye = { name: '', x: 0, y: 0, z: 0, angle: 0, yaw: 0, pitch: 0, lens: 'orthographic', fov: DEFAULTS.fov, zoom: DEFAULTS.zoom }
+const DEFAULT_EYE: Eye = { name: '', x: 0, y: 0, z: 0, angle: 0, yaw: 0, pitch: 0, lens: 'orthographic', fov: DEFAULTS.fov, zoom: DEFAULTS.zoom, near: -1000, far: 1000 }
 // Names that inspection, JSON, and promises probe; reading them must not throw.
 const PROBED: ReadonlySet<string> = new Set(['toJSON', 'then', 'constructor', 'valueOf', 'toString', 'inspect', 'nodeType', 'asymmetricMatch'])
 
 interface Base {
   readonly name: string
   readonly kind: Kind
+  readonly hasPhysics: boolean
   // A part's entity, which it draws relative to.
   readonly owner: Base | undefined
   readonly order: number
@@ -114,6 +222,7 @@ interface Base {
   // The files in the game's folder, when the game came from one, and the game's sprites, which image may name.
   readonly images: Images
   readonly gate: Gate
+  readonly anim: { explicitTime: boolean }
 }
 
 // Open only while start, update, or --set runs, so code that runs between ticks, like a promise's callback, can't change the game.
@@ -132,6 +241,10 @@ export interface Stored extends Base {
 // Each entity's proxies lead back to it, so spawn can reset the member it's handed.
 const STORED = new WeakMap<object, Stored>()
 
+export function storedOf(entity: object): Stored | undefined {
+  return STORED.get(entity)
+}
+
 interface Parts {
   readonly all: readonly Stored[]
   readonly live: object
@@ -145,6 +258,7 @@ type Layout =
 
 export interface Store<E extends Entities> {
   readonly all: readonly Stored[]
+  readonly byName: ReadonlyMap<string, Stored>
   readonly live: World<E>
   readonly frozen: ReadonlyDeep<World<E>>
   // Runs change with the live world taking writes, which it refuses at any other time.
@@ -153,10 +267,13 @@ export interface Store<E extends Entities> {
 
 export function createStore<E extends Entities>(entities: E, images: Images): Store<E> {
   const all: Stored[] = []
+  const byName = new Map<string, Stored>()
   const gate: Gate = { open: false }
   const add = (name: string, init: unknown): Stored => {
     const entity = createEntity(name, all.length, init, { owner: undefined, images, gate })
     all.push(entity, ...(entity.parts ?? []))
+    byName.set(entity.name, entity)
+    for (const part of entity.parts ?? []) byName.set(part.name, part)
     return entity
   }
   const layouts = new Map<string, Layout>()
@@ -175,17 +292,44 @@ export function createStore<E extends Entities>(entities: E, images: Images): St
     }
   }
   // Both worlds are built from these entities, so they have exactly the shape World<E> describes.
-  return { all, live: worldOf(layouts, (e) => e.live) as World<E>, frozen: worldOf(layouts, (e) => e.frozen) as ReadonlyDeep<World<E>>, edit }
+  return { all, byName, live: worldOf(layouts, (e) => e.live) as World<E>, frozen: worldOf(layouts, (e) => e.frozen) as ReadonlyDeep<World<E>>, edit }
 }
 
 export function stateOf(entity: Stored): EntityState {
   const state: { name: string; [field: string]: Value } = { name: entity.name }
-  if (entity.kind !== 'data' || entity.parts !== undefined) for (const field of PLACED) state[field] = entity.engine[field]
+  if (entity.kind !== 'data' || entity.parts !== undefined || entity.hasPhysics) for (const field of PLACED) state[field] = toValue(entity.engine[field])
   for (const field of entity.declared) if (!(field in state)) state[field] = read(entity, field)
   for (const field of FIELDS_OF[entity.kind]) {
-    if (!(field in state) && entity.engine[field] !== DEFAULTS[field]) state[field] = entity.engine[field]
+    if (!(field in state) && differs(field, entity.engine[field], defaultFor(entity.kind, field))) state[field] = toValue(entity.engine[field])
+  }
+  if (entity.hasPhysics) {
+    for (const field of PHYSICS_FIELDS) {
+      if (!(field in state) && differs(field, entity.engine[field], DEFAULTS[field])) state[field] = toValue(entity.engine[field])
+    }
   }
   return state
+}
+
+function defaultFor(kind: Kind, field: EngineField): Value | Point3 | null {
+  if (kind === 'camera' && field === 'near') return 0.05
+  return DEFAULTS[field]
+}
+
+function differs(field: EngineField, value: Value | Point3 | null, fallback: Value | Point3 | null): boolean {
+  if (field === 'colliderSize' || field === 'colliderOffset') {
+    if (value === null || fallback === null) return value !== fallback
+    const a = value as Point3
+    const b = fallback as Point3
+    return a.x !== b.x || a.y !== b.y || a.z !== b.z
+  }
+  return value !== fallback
+}
+
+function toValue(value: Value | Point3 | null): Value {
+  if (value !== null && typeof value === 'object' && 'x' in value && 'y' in value && 'z' in value) {
+    return { x: value.x, y: value.y, z: value.z }
+  }
+  return value as Value
 }
 
 export function settle(all: readonly Stored[]): void {
@@ -198,16 +342,18 @@ export function settle(all: readonly Stored[]): void {
 // A part sits at its offset turned as its entity is, using the portable sin and cos so every page places it where sim does.
 export function drawableOf(entity: Stored): Drawable | undefined {
   const { name, order } = entity
-  const { color, opacity, w, h, d, shape, image, text, size, align } = entity.engine
+  const { color, opacity, w, h, d, shape, image, roughness, metalness, emissive, emissiveIntensity, wireframe, castShadow, receiveShadow, text, size, align, model, animation, animSpeed, animLoop, animTime } = entity.engine
   const owner = entity.owner?.engine
   const { x, y, z, angle, yaw, pitch } = owner === undefined ? entity.engine : attach(owner, entity.engine)
   const visible = entity.engine.visible && (owner?.visible ?? true)
   const placed = { name, order, x, y, z, angle, yaw, pitch, hud: (owner ?? entity.engine).hud, visible, color, opacity }
   switch (entity.kind) {
     case 'shape':
-      return { kind: 'shape', ...placed, w, h, d, shape, image }
+      return { kind: 'shape', ...placed, w, h, d, shape, image, roughness, metalness, emissive, emissiveIntensity, wireframe, castShadow, receiveShadow }
     case 'text':
       return { kind: 'text', ...placed, text, size, align }
+    case 'model':
+      return { kind: 'model', ...placed, model, w, h, d, animation, animSpeed, animLoop, animTime, castShadow, receiveShadow }
     case 'camera':
     case 'light':
     case 'data':
@@ -223,15 +369,15 @@ export function drawableOf(entity: Stored): Drawable | undefined {
 export function eyeOf(all: readonly Stored[]): Eye {
   const entity = all.find(({ kind, engine }) => kind === 'camera' && engine.visible)
   if (entity === undefined) return DEFAULT_EYE
-  const { x, y, z, angle, yaw, pitch, lens, fov, zoom } = entity.engine
-  return { name: entity.name, x, y, z, angle, yaw, pitch, lens, fov, zoom }
+  const { x, y, z, angle, yaw, pitch, lens, fov, zoom, near, far } = entity.engine
+  return { name: entity.name, x, y, z, angle, yaw, pitch, lens, fov, zoom, near: lens === 'orthographic' && near === 0.05 ? -1000 : near, far }
 }
 
 export function lightsOf(all: readonly Stored[]): Light[] {
   return all.flatMap(({ name, kind, engine }) => {
     if (kind !== 'light') return []
-    const { x, y, z, angle, yaw, pitch, visible, light, color, power, range } = engine
-    return [{ name, x, y, z, angle, yaw, pitch, visible, light, color, power, range }]
+    const { x, y, z, angle, yaw, pitch, visible, light, color, power, range, cone } = engine
+    return [{ name, x, y, z, angle, yaw, pitch, visible, light, color, power, range, cone }]
   })
 }
 
@@ -246,6 +392,7 @@ export function spawn<T extends Common>(group: readonly T[], fields: Spawn<T> = 
     if (stored.live !== member || !stored.gate.open) throw new GameError(`entity "${stored.name}" is read-only here; only start and update change the game`)
     for (const entity of [stored, ...(stored.parts ?? [])]) {
       Object.assign(entity.engine, entity.starting.engine)
+      entity.anim.explicitTime = false
       for (const [field, value] of Object.entries(entity.starting.custom)) entity.custom[field] = copy(value)
     }
     for (const [field, value] of Object.entries(fields)) Reflect.set(member, field, value)
@@ -256,29 +403,46 @@ export function spawn<T extends Common>(group: readonly T[], fields: Spawn<T> = 
 }
 
 // The fields spawn can set on a member: any of its own but its name and parts.
-export type Spawn<T> = { -readonly [F in keyof T as F extends 'name' | 'parts' ? never : F]?: T[F] }
+export type Spawn<T> = { -readonly [F in keyof T as F extends 'name' | 'parts' | 'grounded' | 'groundedOn' ? never : F]?: T[F] }
+
+function defaultColliderFor(kind: Kind, shape: Shape): ColliderKind {
+  if (kind === 'shape') {
+    if (shape === 'sphere') return 'sphere'
+    if (shape === 'cylinder') return 'cylinder'
+  }
+  return 'box'
+}
 
 function createEntity(name: string, order: number, init: unknown, { owner, images, gate }: { owner: Base | undefined; images: Images; gate: Gate }): Stored {
   const where = `entity "${name}"`
   if (!isPlain(init)) throw new GameError(`${where} must be an object of fields, got ${show(init)}`)
   if ('name' in init) throw new GameError(`${where}: name is set by the engine, so it can't be declared`)
-  const kind: Kind = 'text' in init ? 'text' : 'lens' in init ? 'camera' : 'light' in init ? 'light' : SHAPE_FIELDS.some((field) => field in init) ? 'shape' : 'data'
+  const kind: Kind = 'text' in init ? 'text' : 'lens' in init ? 'camera' : 'light' in init ? 'light' : 'model' in init ? 'model' : SHAPE_FIELDS.some((field) => field in init) ? 'shape' : 'data'
   if (owner !== undefined && kind === 'data') {
-    throw new GameError(`${where} has no shape or text; give a part w, h, d, shape, color, opacity, or image to be a shape, or text to be text`)
+    throw new GameError(`${where} has no shape, text, or model; give a part w, h, d, shape, color, opacity, image, text, or model`)
   }
-  if (owner !== undefined && (kind === 'camera' || kind === 'light')) throw new GameError(`${where} ${KIND_NOTE[kind]}, and a part must be a shape or text; declare it as an entity, and move it in update`)
+  if (owner !== undefined && (kind === 'camera' || kind === 'light')) throw new GameError(`${where} ${KIND_NOTE[kind]}, and a part must be a shape, text, or model; declare it as an entity, and move it in update`)
+  const hasPhysics = 'rigidbody' in init || 'collider' in init
+  if (hasPhysics && owner !== undefined) throw new GameError(`${where}: parts can't have rigidbody or collider; put physics on "${owner.name}"`)
+  if (hasPhysics && (kind === 'camera' || kind === 'light')) throw new GameError(`${where} ${KIND_NOTE[kind]}, so it can't have rigidbody or collider`)
   const fields = Object.entries(init).filter(([field]) => field !== 'parts')
   const custom: Fields = {}
   const initial: Fields = {}
   const schemas = new Map<string, Schema>()
-  const base: Base = { name, kind, owner, order, engine: { ...DEFAULTS }, custom, declared: fields.map(([field]) => field), initial, schemas, images, gate }
-  for (const [field, raw] of fields) {
+  const base: Base = { name, kind, hasPhysics, owner, order, engine: { ...DEFAULTS }, custom, declared: fields.map(([field]) => field), initial, schemas, images, gate, anim: { explicitTime: false } }
+  // Assign model and shape first so dependent defaults (animation validation, default collider) see them.
+  const ordered = fields.toSorted(([a], [b]) => (a === 'model' || a === 'shape' ? -1 : b === 'model' || b === 'shape' ? 1 : 0))
+  for (const [field, raw] of ordered) {
     if (raw === undefined) throw new GameError(`${where}: ${field} is undefined; give it a starting value`)
     const schema = declaredSchema(where, field, raw)
     if (schema !== undefined) schemas.set(field, schema)
     assign(base, field, isChoice(raw) ? chosen(where, field, raw) : isList(raw) ? raw.items : isMaybe(raw) ? null : raw)
-    if (!isEngineField(kind, field)) initial[field] = custom[field]
+    if (!isEngineField(base, field)) initial[field] = custom[field]
   }
+  if (hasPhysics && !('collider' in init) && base.engine.rigidbody !== 'none') {
+    base.engine.collider = defaultColliderFor(kind, base.engine.shape)
+  }
+  base.anim.explicitTime = false
   if (owner !== undefined && 'parts' in init) throw new GameError(`${where}: parts can't have parts`)
   const parts = 'parts' in init ? createParts(base, init.parts) : undefined
   const live = entityProxy(base, true, parts?.live)
@@ -342,13 +506,38 @@ function exampleSchema(where: string, field: string, path: string, example: unkn
 
 function assign(entity: Base, field: string, value: unknown): void {
   const schema = entity.schemas.get(field)
-  if (isEngineField(entity.kind, field)) setEngine(entity, field, schema === undefined ? value : conform(`entity "${entity.name}"`, field, schema, value))
+  if (isEngineField(entity, field)) setEngine(entity, field, schema === undefined ? value : conform(`entity "${entity.name}"`, field, schema, value))
   else entity.custom[field] = schema === undefined ? customValue(entity, field, value) : conform(`entity "${entity.name}"`, field, schema, value)
+}
+
+function hasEngineField(entity: Base, field: EngineField): boolean {
+  return FIELDS_OF[entity.kind].has(field) || (entity.hasPhysics && PHYSICS_FIELDS.has(field))
+}
+
+function point3Value(where: string, field: string, value: unknown, positiveOnly: boolean): Point3 {
+  if (!isPlain(value) || typeof value.x !== 'number' || !Number.isFinite(value.x) || typeof value.y !== 'number' || !Number.isFinite(value.y) || typeof value.z !== 'number' || !Number.isFinite(value.z)) {
+    throw new GameError(`${where}: ${field} must be { x, y, z } of finite numbers, got ${show(value)}`)
+  }
+  if (positiveOnly && (value.x <= 0 || value.y <= 0 || value.z <= 0)) {
+    throw new GameError(`${where}: ${field} dimensions must be greater than 0, got ${show(value)}`)
+  }
+  return Object.freeze({ x: value.x, y: value.y, z: value.z })
+}
+
+function checkAnimation(entity: Base, model: string, animation: string): void {
+  if (model === '' || animation === '') return
+  const info = entity.images.models?.[model]
+  if (info === undefined) return
+  if (findAnimation(info, animation) === undefined) {
+    const names = info.animations.map((a) => show(a.name))
+    const detail = names.length === 0 ? 'which has no animations' : `which has ${names.join(', ')}`
+    throw new GameError(`entity "${entity.name}": no animation ${show(animation)} in model ${show(model)}, ${detail}`)
+  }
 }
 
 function setEngine(entity: Base, field: EngineField, value: unknown): void {
   const where = `entity "${entity.name}"`
-  if (!FIELDS_OF[entity.kind].has(field)) throw new GameError(`${where} ${KIND_NOTE[entity.kind]}, so it can't have ${field}`)
+  if (!hasEngineField(entity, field)) throw new GameError(`${where} ${KIND_NOTE[entity.kind]}, so it can't have ${field}`)
   const fields = entity.engine
   switch (field) {
     case 'x':
@@ -357,7 +546,19 @@ function setEngine(entity: Base, field: EngineField, value: unknown): void {
     case 'angle':
     case 'yaw':
     case 'pitch':
+    case 'vx':
+    case 'vy':
+    case 'vz':
+    case 'vYaw':
+    case 'vPitch':
+    case 'vAngle':
+    case 'gravityScale':
+    case 'animSpeed':
       fields[field] = finite(where, field, value)
+      return
+    case 'animTime':
+      fields.animTime = finite(where, field, value)
+      entity.anim.explicitTime = true
       return
     case 'w':
     case 'h':
@@ -365,12 +566,46 @@ function setEngine(entity: Base, field: EngineField, value: unknown): void {
     case 'size':
     case 'zoom':
     case 'range':
+    case 'mass':
+    case 'far':
       fields[field] = positive(where, field, value)
       return
-    case 'opacity': {
-      const opacity = finite(where, field, value)
-      if (opacity < 0 || opacity > 1) throw new GameError(`${where}: opacity must be from 0 to 1, got ${show(value)}`)
-      fields.opacity = opacity
+    case 'near': {
+      const near = finite(where, field, value)
+      if (fields.lens === 'perspective' && near <= 0) throw new GameError(`${where}: near must be greater than 0 for a perspective camera, got ${show(value)}`)
+      fields.near = near
+      return
+    }
+    case 'cone': {
+      const cone = finite(where, field, value)
+      if (cone <= 0 || cone >= Math.PI / 2) throw new GameError(`${where}: cone must be between 0 and pi/2, since it's in radians, got ${show(value)}`)
+      fields.cone = cone
+      return
+    }
+    case 'opacity':
+    case 'roughness':
+    case 'metalness':
+    case 'bounce': {
+      const ratio = finite(where, field, value)
+      if (ratio < 0 || ratio > 1) throw new GameError(`${where}: ${field} must be from 0 to 1, got ${show(value)}`)
+      fields[field] = ratio
+      return
+    }
+    case 'emissiveIntensity':
+    case 'friction':
+    case 'linearDrag':
+    case 'angularDrag':
+    case 'power': {
+      const nonNeg = finite(where, field, value)
+      if (nonNeg < 0) throw new GameError(`${where}: ${field} must be 0 or more, got ${show(value)}`)
+      fields[field] = nonNeg
+      return
+    }
+    case 'layer':
+    case 'mask': {
+      const bits = finite(where, field, value)
+      if (!Number.isInteger(bits) || bits < 0 || bits > 0xffffffff) throw new GameError(`${where}: ${field} must be a 32-bit unsigned integer, got ${show(value)}`)
+      fields[field] = bits >>> 0
       return
     }
     case 'fov': {
@@ -379,45 +614,87 @@ function setEngine(entity: Base, field: EngineField, value: unknown): void {
       fields.fov = fov
       return
     }
-    case 'power': {
-      const power = finite(where, field, value)
-      if (power < 0) throw new GameError(`${where}: power must be 0 or more, got ${show(value)}`)
-      fields.power = power
-      return
-    }
     case 'visible':
-    case 'hud':
-      if (field === 'hud' && entity.owner !== undefined) throw new GameError(`${where}: a part is on the screen or in the world with its entity, so set hud on "${entity.owner.name}"`)
+    case 'wireframe':
+    case 'castShadow':
+    case 'receiveShadow':
+    case 'animLoop':
+    case 'trigger':
+    case 'lockPositionX':
+    case 'lockPositionY':
+    case 'lockPositionZ':
+    case 'lockRotation':
+    case 'lockRotationX':
+    case 'lockRotationY':
+    case 'lockRotationZ':
       if (typeof value !== 'boolean') throw new GameError(`${where}: ${field} must be true or false, got ${show(value)}`)
       fields[field] = value
       return
+    case 'hud':
+      if (entity.owner !== undefined) throw new GameError(`${where}: a part is on the screen or in the world with its entity, so set hud on "${entity.owner.name}"`)
+      if (typeof value !== 'boolean') throw new GameError(`${where}: hud must be true or false, got ${show(value)}`)
+      fields.hud = value
+      return
+    case 'grounded':
+    case 'groundedOn':
+      throw new GameError(`${where}: ${field} is updated by the physics engine and cannot be assigned`)
     case 'lens':
       if (!isLens(value)) throw new GameError(`${where}: lens must be "orthographic" or "perspective", got ${show(value)}`)
       fields.lens = value
       return
     case 'light':
-      if (!isLight(value)) throw new GameError(`${where}: light must be "sun", "point", or "ambient", got ${show(value)}`)
+      if (!isLight(value)) throw new GameError(`${where}: light must be "sun", "point", "spot", or "ambient", got ${show(value)}`)
       fields.light = value
       return
     case 'shape':
       if (!isShape(value)) throw new GameError(`${where}: shape must be "square", "circle", "triangle", "box", "sphere", "cylinder", or "cone", got ${show(value)}`)
       fields.shape = value
       return
+    case 'rigidbody':
+      if (!isRigidbody(value)) throw new GameError(`${where}: rigidbody must be "none", "dynamic", "kinematic", or "static", got ${show(value)}`)
+      fields.rigidbody = value
+      return
+    case 'collider':
+      if (!isCollider(value)) throw new GameError(`${where}: collider must be "none", "box", "sphere", "capsule", or "cylinder", got ${show(value)}`)
+      fields.collider = value
+      return
+    case 'colliderSize':
+      fields.colliderSize = value === null ? null : point3Value(where, 'colliderSize', value, true)
+      return
+    case 'colliderOffset':
+      fields.colliderOffset = point3Value(where, 'colliderOffset', value, false)
+      return
     case 'align':
       if (!isAlign(value)) throw new GameError(`${where}: align must be "left", "center", or "right", got ${show(value)}`)
       fields.align = value
       return
     case 'color':
+    case 'emissive':
       if (typeof value !== 'string' || !isColor(value)) {
-        throw new GameError(`${where}: color must be a CSS color like "#ff8800" or "orange", got ${show(value)}`)
+        throw new GameError(`${where}: ${field} must be a CSS color like "#ff8800" or "orange", got ${show(value)}`)
       }
-      fields.color = value
+      fields[field] = value
       return
     case 'image': {
       if (typeof value !== 'string') throw new GameError(`${where}: image must be the name of an image file, like "rock.png", or of a sprite, like "rock", or "" for none, got ${show(value)}`)
       const problem = value === '' ? undefined : imageProblem(value, entity.images)
       if (problem !== undefined) throw new GameError(`${where}: ${problem}`)
       fields.image = value
+      return
+    }
+    case 'model': {
+      if (typeof value !== 'string') throw new GameError(`${where}: model must be the name of a GLB file, like "hero.glb", or "" for none, got ${show(value)}`)
+      const problem = value === '' ? undefined : modelProblem(value, entity.images)
+      if (problem !== undefined) throw new GameError(`${where}: ${problem}`)
+      fields.model = value
+      if (fields.animation !== '') checkAnimation(entity, value, fields.animation)
+      return
+    }
+    case 'animation': {
+      if (typeof value !== 'string') throw new GameError(`${where}: animation must be an animation name or index string, or "" for none, got ${show(value)}`)
+      checkAnimation(entity, fields.model, value)
+      if (value !== fields.animation && !entity.anim.explicitTime) fields.animTime = 0
+      fields.animation = value
       return
     }
     case 'text': {
@@ -477,12 +754,12 @@ function entityProxy(entity: Base, live: boolean, parts: object | undefined): En
   const has = (field: string) =>
     field === 'name' ||
     (field === 'parts' && parts !== undefined) ||
-    (isEngineField(entity.kind, field) ? FIELDS_OF[entity.kind].has(field) : Object.hasOwn(entity.custom, field))
+    (isEngineField(entity, field) ? hasEngineField(entity, field) : Object.hasOwn(entity.custom, field))
   const get = (field: string): unknown => {
     if (field === 'name') return entity.name
     if (field === 'hud' && entity.owner !== undefined) return entity.owner.engine.hud
-    if (isEngineField(entity.kind, field)) {
-      if (!FIELDS_OF[entity.kind].has(field)) throw new GameError(`${where} ${KIND_NOTE[entity.kind]}, so it has no ${field}`)
+    if (isEngineField(entity, field)) {
+      if (!hasEngineField(entity, field)) throw new GameError(`${where} ${KIND_NOTE[entity.kind]}, so it has no ${field}`)
       return entity.engine[field]
     }
     if (!Object.hasOwn(entity.custom, field)) {
@@ -500,17 +777,22 @@ function entityProxy(entity: Base, live: boolean, parts: object | undefined): En
       if (!live || !entity.gate.open) throw readOnly()
       if (typeof prop === 'symbol' || prop === 'name') throw new GameError(`${where}: ${String(prop)} is set by the engine`)
       if (prop === 'parts' && parts !== undefined) throw new GameError(`${where}: parts can't be replaced; change the fields of each part instead`)
-      if (!isEngineField(entity.kind, prop) && !Object.hasOwn(entity.custom, prop)) {
+      if (!isEngineField(entity, prop) && !Object.hasOwn(entity.custom, prop)) {
         throw new GameError(`${where} has no field "${prop}"; declare it in entities`)
       }
       assign(entity, prop, value)
       return true
     },
     has: (_, prop) => typeof prop === 'string' && has(prop),
-    ownKeys: () => ['name', ...FIELDS_OF[entity.kind], ...Object.keys(entity.custom), ...(parts === undefined ? [] : ['parts'])],
+    ownKeys: () => ['name', ...FIELDS_OF[entity.kind], ...(entity.hasPhysics ? PHYSICS_FIELDS : []), ...Object.keys(entity.custom), ...(parts === undefined ? [] : ['parts'])],
     getOwnPropertyDescriptor(_, prop) {
       if (typeof prop === 'symbol' || !has(prop)) return undefined
-      return { value: get(prop), writable: live && prop !== 'name' && prop !== 'parts' && !(prop === 'hud' && entity.owner), enumerable: true, configurable: true }
+      return {
+        value: get(prop),
+        writable: live && prop !== 'name' && prop !== 'parts' && prop !== 'grounded' && prop !== 'groundedOn' && !(prop === 'hud' && entity.owner),
+        enumerable: true,
+        configurable: true,
+      }
     },
     deleteProperty(_, prop) {
       throw new GameError(`can't delete ${String(prop)} from ${where}; set it to another value`)
@@ -576,12 +858,13 @@ function arrange(layout: Layout, pick: (entity: Stored) => Entity): unknown {
 }
 
 function read(entity: Base, field: string): Value {
-  return isEngineField(entity.kind, field) ? entity.engine[field] : copy(entity.custom[field])
+  return isEngineField(entity, field) ? toValue(entity.engine[field]) : copy(entity.custom[field])
 }
 
-function isEngineField(kind: Kind, field: string): field is EngineField {
+function isEngineField(entity: Base, field: string): field is EngineField {
+  if (entity.hasPhysics && PHYSICS_FIELDS.has(field as EngineField)) return true
   if (!ENGINE_FIELDS.has(field)) return false
-  const fields: ReadonlySet<string> = FIELDS_OF[kind]
+  const fields: ReadonlySet<string> = FIELDS_OF[entity.kind]
   return fields.has(field) || !OWN_FIELDS.has(field)
 }
 
@@ -594,7 +877,15 @@ function isLens(value: unknown): value is Lens {
 }
 
 function isLight(value: unknown): value is LightKind {
-  return value === 'sun' || value === 'point' || value === 'ambient'
+  return value === 'sun' || value === 'point' || value === 'spot' || value === 'ambient'
+}
+
+function isRigidbody(value: unknown): value is RigidbodyKind {
+  return typeof value === 'string' && Object.hasOwn(RIGIDBODIES, value)
+}
+
+function isCollider(value: unknown): value is ColliderKind {
+  return typeof value === 'string' && Object.hasOwn(COLLIDERS, value)
 }
 
 function isAlign(value: unknown): value is Align {
@@ -698,8 +989,10 @@ function change(where: string, path: string, schema: Container, target: object, 
   }
 }
 
-function within(schema: Container, prop: string): Schema {
+function within(schema: Schema, prop: string): Schema {
   switch (schema.kind) {
+    case 'maybe':
+      return within(schema.value, prop)
     case 'any':
       return ANY
     case 'list':
@@ -708,6 +1001,11 @@ function within(schema: Container, prop: string): Schema {
       return schema.items[Number(prop)] ?? ANY
     case 'record':
       return schema.fields.get(prop) ?? ANY
+    case 'number':
+    case 'string':
+    case 'boolean':
+    case 'choice':
+      return ANY
     default: {
       const _exhaustive: never = schema
       return _exhaustive
@@ -782,7 +1080,7 @@ function describe(schema: Schema): string {
       return union ? `(${describe(schema.item)})[]` : `${describe(schema.item)}[]`
     }
     case 'maybe':
-      return `${describe(schema.value)} | null`
+      return `${expected(schema.value)} | null`
     default: {
       const _exhaustive: never = schema
       return _exhaustive

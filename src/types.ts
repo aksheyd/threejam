@@ -1,12 +1,15 @@
 import { GameError } from './errors.ts'
+import type { ModelInfo } from './glb.ts'
 
 export type Value = number | string | boolean | null | Value[] | { [key: string]: Value }
 
 // The first three are flat, and the rest are solid, lit by the game's lights.
 export type Shape = 'square' | 'circle' | 'triangle' | 'box' | 'sphere' | 'cylinder' | 'cone'
 export type Lens = 'orthographic' | 'perspective'
-export type LightKind = 'sun' | 'point' | 'ambient'
+export type LightKind = 'sun' | 'point' | 'spot' | 'ambient'
 export type Align = 'left' | 'center' | 'right'
+export type RigidbodyKind = 'none' | 'dynamic' | 'kinematic' | 'static'
+export type ColliderKind = 'none' | 'box' | 'sphere' | 'capsule' | 'cylinder'
 
 export const KEYS = [
   ...['A', 'B', 'C', 'D', 'E', 'F', 'G', 'H', 'I', 'J', 'K', 'L', 'M'],
@@ -23,6 +26,15 @@ export const SOUNDS = ['blip', 'coin', 'explode', 'hit', 'jump', 'lose', 'score'
 // A built-in sound, or a sound file next to game.ts named with its extension.
 export type Sound = (typeof SOUNDS)[number] | `${string}.${'wav' | 'mp3' | 'ogg' | 'WAV' | 'MP3' | 'OGG'}`
 
+export interface Point {
+  readonly x: number
+  readonly y: number
+}
+
+export interface Point3 extends Point {
+  readonly z: number
+}
+
 export type Common = { x: number; y: number; z: number; angle: number; yaw: number; pitch: number; visible: boolean }
 
 export type Visuals = {
@@ -33,16 +45,69 @@ export type Visuals = {
   color: string
   opacity: number
   image: string
+  roughness: number
+  metalness: number
+  emissive: string
+  emissiveIntensity: number
+  wireframe: boolean
+  castShadow: boolean
+  receiveShadow: boolean
   text: string
   size: number
   align: Align
 }
 
-// Fields only a camera or only a light has; any other entity may use their names for fields of its own.
-export type CameraFields = { lens: Lens; fov: number; zoom: number }
-export type LightFields = { light: LightKind; color: string; power: number; range: number }
+export type ModelFields = {
+  model: string
+  w: number
+  h: number
+  d: number
+  color: string
+  opacity: number
+  animation: string
+  animSpeed: number
+  animLoop: boolean
+  animTime: number
+  castShadow: boolean
+  receiveShadow: boolean
+}
 
-export type EngineFields = Common & Visuals & { hud: boolean; lens: Lens; light: LightKind }
+export type PhysicsFields = {
+  rigidbody: RigidbodyKind
+  collider: ColliderKind
+  trigger: boolean
+  colliderSize: Point3 | null
+  colliderOffset: Point3
+  layer: number
+  mask: number
+  vx: number
+  vy: number
+  vz: number
+  vYaw: number
+  vPitch: number
+  vAngle: number
+  mass: number
+  bounce: number
+  friction: number
+  linearDrag: number
+  angularDrag: number
+  gravityScale: number
+  lockPositionX: boolean
+  lockPositionY: boolean
+  lockPositionZ: boolean
+  lockRotation: boolean
+  lockRotationX: boolean
+  lockRotationY: boolean
+  lockRotationZ: boolean
+  grounded: boolean
+  groundedOn: string
+}
+
+// Fields only a camera or only a light has; any other entity may use their names for fields of its own.
+export type CameraFields = { lens: Lens; fov: number; zoom: number; near: number; far: number }
+export type LightFields = { light: LightKind; color: string; power: number; range: number; cone: number }
+
+export type EngineFields = Common & Visuals & ModelFields & PhysicsFields & { hud: boolean; lens: Lens; light: LightKind }
 
 // Symbol.for keeps these markers recognizable across separately bundled copies of this module.
 export const CHOICE: unique symbol = Symbol.for('threejam.choice')
@@ -76,7 +141,16 @@ export interface Maybe<T extends Example> {
 
 export type FieldValue = Value | Choice<string> | ListOf<Example> | Maybe<Example>
 
-export type PartInit = Partial<EngineFields> & { readonly parts?: never; readonly lens?: never; readonly light?: never; readonly hud?: never; readonly [field: string]: FieldValue | undefined }
+export type PartInit = Partial<EngineFields> & {
+  readonly parts?: never
+  readonly lens?: never
+  readonly light?: never
+  readonly hud?: never
+  readonly rigidbody?: never
+  readonly collider?: never
+  readonly trigger?: never
+  readonly [field: string]: FieldValue | undefined
+}
 
 export type PartsInit = { readonly [name: string]: PartInit } | readonly PartInit[]
 
@@ -102,6 +176,10 @@ export interface Sprite {
 
 // The sprites a game draws, by the names an entity's image gives them.
 export type Sprites = { readonly [name: string]: Sprite }
+
+export type Fog =
+  | { readonly kind?: 'linear'; readonly color?: string; readonly near: number; readonly far: number }
+  | { readonly kind: 'exp2'; readonly color?: string; readonly density: number }
 
 // Inference instantiates this with all of Example before it knows T, which would otherwise recurse forever.
 type Shaped<T> = [Example] extends [T] ? Value : ShapedEach<T>
@@ -133,11 +211,63 @@ type Widen<T> = T extends Choice<string> | ListOf<Example> | Maybe<Example>
 // The fields I declares; in an array literal, TypeScript gives each object the others' keys as optional undefined.
 type Given<I> = { [F in keyof I]-?: [Exclude<I[F], undefined>] extends [never] ? never : F }[keyof I]
 
-type Declared<I extends EntityInit> = {
-  [F in Exclude<Given<I>, 'parts'>]: F extends keyof EngineFields ? EngineFields[F] : Widen<Exclude<I[F], undefined>>
-}
+type ShapeField = 'w' | 'h' | 'd' | 'shape' | 'color' | 'opacity' | 'image' | 'roughness' | 'metalness' | 'emissive' | 'emissiveIntensity' | 'wireframe' | 'castShadow' | 'receiveShadow'
+type ModelField = 'model' | 'w' | 'h' | 'd' | 'color' | 'opacity' | 'animation' | 'animSpeed' | 'animLoop' | 'animTime' | 'castShadow' | 'receiveShadow'
+type PhysicsField =
+  | 'rigidbody'
+  | 'collider'
+  | 'trigger'
+  | 'colliderSize'
+  | 'colliderOffset'
+  | 'layer'
+  | 'mask'
+  | 'vx'
+  | 'vy'
+  | 'vz'
+  | 'vYaw'
+  | 'vPitch'
+  | 'vAngle'
+  | 'mass'
+  | 'bounce'
+  | 'friction'
+  | 'linearDrag'
+  | 'angularDrag'
+  | 'gravityScale'
+  | 'lockPositionX'
+  | 'lockPositionY'
+  | 'lockPositionZ'
+  | 'lockRotation'
+  | 'lockRotationX'
+  | 'lockRotationY'
+  | 'lockRotationZ'
+  | 'grounded'
+  | 'groundedOn'
 
-type ShapeField = 'w' | 'h' | 'd' | 'shape' | 'color' | 'opacity' | 'image'
+type HasPhysics<I> = [Extract<Given<I>, 'rigidbody' | 'collider'>] extends [never] ? false : true
+
+type ActiveEngineField<I> =
+  | keyof Common
+  | 'hud'
+  | ('text' extends Given<I>
+      ? 'text' | 'size' | 'align' | 'color' | 'opacity'
+      : 'lens' extends Given<I>
+        ? keyof CameraFields
+        : 'light' extends Given<I>
+          ? keyof LightFields
+          : 'model' extends Given<I>
+            ? ModelField
+            : [Extract<Given<I>, 'w' | 'h' | 'd' | 'shape' | 'color' | 'opacity' | 'image'>] extends [never]
+              ? never
+              : ShapeField)
+  | (HasPhysics<I> extends true ? PhysicsField : never)
+
+type Declared<I extends EntityInit> = {
+  [F in Exclude<Given<I>, 'parts'>]: F extends ActiveEngineField<I>
+    ? F extends keyof EngineFields
+      ? EngineFields[F]
+      : Widen<Exclude<I[F], undefined>>
+    : Widen<Exclude<I[F], undefined>>
+}
 
 type KindFields<I extends EntityInit> = 'text' extends Given<I>
   ? Pick<EngineFields, 'text' | 'size' | 'align' | 'color' | 'opacity' | 'hud'>
@@ -145,9 +275,13 @@ type KindFields<I extends EntityInit> = 'text' extends Given<I>
     ? CameraFields
     : 'light' extends Given<I>
       ? LightFields
-      : [Extract<Given<I>, ShapeField>] extends [never]
-        ? Pick<EngineFields, 'hud'>
-        : Pick<EngineFields, ShapeField | 'hud'>
+      : 'model' extends Given<I>
+        ? Pick<EngineFields, ModelField | 'hud'>
+        : [Extract<Given<I>, 'w' | 'h' | 'd' | 'shape' | 'color' | 'opacity' | 'image'>] extends [never]
+          ? Pick<EngineFields, 'hud'>
+          : Pick<EngineFields, ShapeField | 'hud'>
+
+type OptPhysicsFields<I> = HasPhysics<I> extends true ? Omit<PhysicsFields, 'grounded' | 'groundedOn'> & { readonly grounded: boolean; readonly groundedOn: string } : unknown
 
 type Part<I> = I extends EntityInit ? Omit<Entity<I>, 'hud'> & { readonly hud: boolean } : never
 
@@ -158,7 +292,7 @@ type PartsOf<I extends EntityInit> = I extends { readonly parts: infer P }
 // Not Value: parts aren't values, and relating typed lists to Value recurses past TypeScript's depth limit.
 export type Entity<I extends EntityInit = EntityInit> = Common & { readonly name: string } & (string extends keyof I
     ? { [field: string]: unknown }
-    : KindFields<I> & Declared<I> & PartsOf<I>)
+    : KindFields<I> & OptPhysicsFields<I> & Declared<I> & PartsOf<I>)
 
 type Member<T> =
   T extends Group<infer I>
@@ -173,35 +307,159 @@ export type World<E extends Entities> = { readonly [K in keyof E]: Member<E[K]> 
 
 export type ReadonlyDeep<T> = T extends object ? { readonly [K in keyof T]: ReadonlyDeep<T[K]> } : T
 
-export interface Point {
-  readonly x: number
-  readonly y: number
-}
-
-export interface Point3 extends Point {
-  readonly z: number
-}
-
 export interface Input {
   held(key: Key): boolean
   pressed(key: Key): boolean
   released(key: Key): boolean
   // Where the mouse is in screen units, the same for the whole tick.
   readonly pointer: Point
+  // Relative mouse movement during this tick, in screen units (+x right, +y up).
+  readonly pointerDelta: Point
+}
+
+export type ContactPhase = 'enter' | 'stay' | 'exit'
+
+export interface ContactEvent {
+  readonly phase: ContactPhase
+  readonly a: string
+  readonly b: string
+  readonly normal: Point3
+  readonly point: Point3
+  readonly depth: number
+}
+
+export interface TriggerEvent {
+  readonly phase: ContactPhase
+  readonly trigger: string
+  readonly other: string
+}
+
+export type QueryShape =
+  | {
+      readonly shape: 'box'
+      readonly x: number
+      readonly y: number
+      readonly z: number
+      readonly w: number
+      readonly h: number
+      readonly d: number
+      readonly angle?: number
+      readonly yaw?: number
+      readonly pitch?: number
+    }
+  | { readonly shape: 'sphere'; readonly x: number; readonly y: number; readonly z: number; readonly radius: number }
+  | {
+      readonly shape: 'capsule'
+      readonly x: number
+      readonly y: number
+      readonly z: number
+      readonly radius: number
+      readonly height: number
+      readonly angle?: number
+      readonly yaw?: number
+      readonly pitch?: number
+    }
+  | {
+      readonly shape: 'cylinder'
+      readonly x: number
+      readonly y: number
+      readonly z: number
+      readonly radius: number
+      readonly height: number
+      readonly angle?: number
+      readonly yaw?: number
+      readonly pitch?: number
+    }
+
+export type EntityRef = string | { readonly name: string }
+
+export interface QueryOptions {
+  readonly mask?: number
+  readonly includeTriggers?: boolean
+  readonly ignore?: EntityRef | readonly EntityRef[]
+  readonly filter?: (name: string) => boolean
+}
+
+export interface RaycastOptions extends QueryOptions {
+  readonly maxDistance?: number
+}
+
+export interface PickOptions extends RaycastOptions {
+  readonly camera?: EntityRef | Omit<Eye, 'name'>
+  readonly includeNonColliders?: boolean
+}
+
+export interface OverlapHit {
+  readonly entity: string
+  readonly normal: Point3
+  readonly point: Point3
+  readonly depth: number
+  readonly trigger: boolean
+}
+
+export interface RaycastHit {
+  readonly entity: string
+  readonly point: Point3
+  readonly normal: Point3
+  readonly distance: number
+  readonly trigger: boolean
+}
+
+export interface SweepHit {
+  readonly entity: string
+  readonly point: Point3
+  readonly normal: Point3
+  readonly distance: number
+  readonly fraction: number
+  readonly trigger: boolean
+}
+
+export interface SlideOptions extends QueryOptions {
+  readonly skinWidth?: number
+  readonly maxIterations?: number
+}
+
+export interface SlideResult {
+  readonly position: Point3
+  readonly moved: Point3
+  readonly hits: readonly SweepHit[]
+  readonly grounded: boolean
+}
+
+export interface SoundOptions {
+  readonly volume?: number
+  readonly pitch?: number
+  readonly at?: Point3
+  readonly range?: number
 }
 
 export interface Context {
   readonly tick: number
   readonly dt: number
   readonly input: Input
+  readonly contacts: readonly ContactEvent[]
+  readonly triggers: readonly TriggerEvent[]
   random(): number
   print(...values: unknown[]): void
-  play(sound: Sound, options?: { readonly volume?: number; readonly pitch?: number }): void
+  play(sound: Sound, options?: SoundOptions): void
+  applyForce(entity: EntityRef, force: Point3): void
+  applyImpulse(entity: EntityRef, impulse: Point3): void
+  overlap(shape: QueryShape, options?: QueryOptions): readonly OverlapHit[]
+  raycast(origin: Point3, direction: Point3, options?: RaycastOptions): RaycastHit | null
+  raycastAll(origin: Point3, direction: Point3, options?: RaycastOptions): readonly RaycastHit[]
+  sweep(shape: QueryShape, displacement: Point3, options?: QueryOptions): SweepHit | null
+  slide(shape: QueryShape, displacement: Point3, options?: SlideOptions): SlideResult
+  moveAndSlide(entity: EntityRef, displacement: Point3, options?: SlideOptions): SlideResult
+  pick(point?: Point, options?: PickOptions): RaycastHit | null
+  modelInfo(name: string): ModelInfo
 }
 
 export interface Game<E extends Entities = Entities> {
   title?: string
   background?: string
+  gravity?: number | Point3
+  pointerLock?: boolean
+  fog?: Fog
   sprites?: Sprites
   entities: E
   start?(world: World<E>, ctx: Context): void
@@ -215,13 +473,15 @@ export interface DriverFrame<E extends Entities> {
   readonly tick: number
   readonly keys: readonly Key[]
   readonly pointer: Point
+  readonly pointerDelta: Point
   random(): number
 }
 
-// The input for one tick: the keys held during it, and where the pointer moves, if it moves.
+// The input for one tick: the keys held during it, where the pointer moves (if it moves), and relative mouse-look delta for this tick.
 export interface Controls {
   readonly keys?: Iterable<Key>
   readonly pointer?: Point
+  readonly pointerDelta?: Point
 }
 
 export type Driver<E extends Entities = Entities> = (frame: DriverFrame<E>) => Iterable<Key> | Controls
@@ -256,6 +516,8 @@ export interface SoundEntry {
   readonly name: string
   readonly volume: number
   readonly pitch: number
+  readonly at?: Point3
+  readonly range?: number
 }
 
 export type EntityState = { readonly name: string } & { readonly [field: string]: Value }
@@ -282,8 +544,35 @@ type Placed = {
 }
 
 export type Drawable =
-  | (Placed & { readonly kind: 'shape'; readonly w: number; readonly h: number; readonly d: number; readonly shape: Shape; readonly image: string })
+  | (Placed & {
+      readonly kind: 'shape'
+      readonly w: number
+      readonly h: number
+      readonly d: number
+      readonly shape: Shape
+      readonly image: string
+      readonly roughness: number
+      readonly metalness: number
+      readonly emissive: string
+      readonly emissiveIntensity: number
+      readonly wireframe: boolean
+      readonly castShadow: boolean
+      readonly receiveShadow: boolean
+    })
   | (Placed & { readonly kind: 'text'; readonly text: string; readonly size: number; readonly align: Align })
+  | (Placed & {
+      readonly kind: 'model'
+      readonly model: string
+      readonly w: number
+      readonly h: number
+      readonly d: number
+      readonly animation: string
+      readonly animSpeed: number
+      readonly animLoop: boolean
+      readonly animTime: number
+      readonly castShadow: boolean
+      readonly receiveShadow: boolean
+    })
 
 // The camera a frame is drawn through.
 export type Eye = Readonly<Omit<Common, 'visible'> & CameraFields & { name: string }>

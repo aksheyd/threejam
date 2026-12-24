@@ -2,14 +2,14 @@
 import { accessSync, closeSync, constants, existsSync, fstatSync, lstatSync, openSync, readSync, statSync } from 'node:fs'
 import { dirname, resolve } from 'node:path'
 import { IoError, UsageError, quote, shellWord } from './errors.ts'
-import { keyNamed, pointAt } from './input.ts'
+import { deltaAt, keyNamed, pointAt } from './input.ts'
 import { named, reasonOf } from './load.ts'
 import { makeFolder, replaceFile } from './output.ts'
 import { createRandom } from './random.ts'
 import { KEYS, type Key, type Point } from './types.ts'
 
-// From its tick on, the keys held, and on that tick where the pointer moves, if it moves.
-export type Change = readonly [tick: number, keys: readonly Key[], pointer?: Point]
+// From its tick on, the keys held, and on that tick where the pointer moves (if it moves) and any pointerDelta.
+export type Change = readonly [tick: number, keys: readonly Key[], pointer?: Point | null, pointerDelta?: Point | null]
 
 // What every playtest run saves starts with, which marks a file that --record may replace.
 const HEADER = '// A playtest that threejam run recorded'
@@ -87,13 +87,17 @@ function whole(text: string | null, pattern: RegExp): number | undefined {
 
 // Every key a known one, kept in the order KEYS has them, and the pointer on the screen, so the file run writes holds nothing else of what the page sent.
 function changeOf(value: unknown): Change | undefined {
-  if (!Array.isArray(value) || value.length < 2 || value.length > 3) return undefined
-  const [tick, keys, pointer]: unknown[] = value
+  if (!Array.isArray(value) || value.length < 2 || value.length > 4) return undefined
+  const [tick, keys, pointer, pointerDelta]: unknown[] = value
   if (typeof tick !== 'number' || !Number.isSafeInteger(tick) || !Array.isArray(keys)) return undefined
   try {
     const held = new Set(keys.map((key: unknown) => keyNamed(key)))
     const sorted = KEYS.filter((key) => held.has(key))
-    return value.length === 2 ? [tick, sorted] : [tick, sorted, pointAt(pointer)]
+    if (value.length === 2) return [tick, sorted]
+    if (value.length === 3) return [tick, sorted, pointAt(pointer)]
+    const parsedPointer = pointer === null || pointer === undefined ? null : pointAt(pointer)
+    const parsedDelta = pointerDelta === null || pointerDelta === undefined ? null : deltaAt(pointerDelta)
+    return [tick, sorted, parsedPointer, parsedDelta]
   } catch {
     return undefined
   }
@@ -172,7 +176,7 @@ export function playtestSource({ seed, ticks, changes }: Pick<Session, 'seed' | 
     `${HEADER}: ${ticksOf(ticks)} with seed ${seed}. sim and shot replay it with --driver and --seed ${seed}, and simulate with drive and seed: ${seed}.`,
     "import type { Driver, Key, Point } from 'threejam'",
     '',
-    'type Change = readonly [tick: number, keys: readonly Key[], pointer?: Point]',
+    'type Change = readonly [tick: number, keys: readonly Key[], pointer?: Point | null, pointerDelta?: Point | null]',
     '',
     '// From the tick of each change on, its keys are held, and on that tick the pointer moves to its place, if it has one.',
     'const at = (...change: Change): Change => change',
@@ -190,8 +194,9 @@ export function playtestSource({ seed, ticks, changes }: Pick<Session, 'seed' | 
     `  if (tick > ${ticks}) return []`,
     '  const change = byTick.get(tick)',
     '  if (change === undefined) return keys',
-    '  const [, held, pointer] = change',
-    '  return pointer === undefined ? held : { keys: held, pointer }',
+    '  const [, held, pointer, pointerDelta] = change',
+    '  if (pointerDelta !== undefined && pointerDelta !== null) return pointer !== undefined && pointer !== null ? { keys: held, pointer, pointerDelta } : { keys: held, pointerDelta }',
+    '  return pointer === undefined || pointer === null ? held : { keys: held, pointer }',
     '}',
     '',
     'export default playtest',
@@ -199,9 +204,14 @@ export function playtestSource({ seed, ticks, changes }: Pick<Session, 'seed' | 
   ].join('\n')
 }
 
-function line([tick, keys, pointer]: Change): string {
-  const moves = pointer === undefined ? '' : `, { x: ${number(pointer.x)}, y: ${number(pointer.y)} }`
-  return `  at(${tick}, [${keys.map((key) => `'${key}'`).join(', ')}]${moves}),`
+function line([tick, keys, pointer, pointerDelta]: Change): string {
+  const keyList = `[${keys.map((key) => `'${key}'`).join(', ')}]`
+  if (pointerDelta !== undefined && pointerDelta !== null) {
+    const p = pointer === undefined || pointer === null ? 'null' : `{ x: ${number(pointer.x)}, y: ${number(pointer.y)} }`
+    return `  at(${tick}, ${keyList}, ${p}, { x: ${number(pointerDelta.x)}, y: ${number(pointerDelta.y)} }),`
+  }
+  const moves = pointer === undefined || pointer === null ? '' : `, { x: ${number(pointer.x)}, y: ${number(pointer.y)} }`
+  return `  at(${tick}, ${keyList}${moves}),`
 }
 
 // What JavaScript reads back as the same number, down to the sign of a zero.

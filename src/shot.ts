@@ -20,6 +20,7 @@ export interface ShotOptions {
   readonly press?: readonly string[]
   readonly hold?: readonly string[]
   readonly pointer?: readonly string[]
+  readonly look?: readonly string[]
   readonly driver?: string
   readonly set?: readonly string[]
   // Seconds the page may spend running the game and its view.ts, DEFAULT_TIMEOUT unless given.
@@ -135,7 +136,7 @@ export function shoot(options: ShotOptions): Promise<string[]> {
   return interruptible((killer) => drawFrames(options, killer))
 }
 
-async function drawFrames({ dir, at, out, seed, press, hold, pointer, driver, set, timeout: given }: ShotOptions, killer: AbortController): Promise<string[]> {
+async function drawFrames({ dir, at, out, seed, press, hold, pointer, look, driver, set, timeout: given }: ShotOptions, killer: AbortController): Promise<string[]> {
   const timeout = timeLimit(given)
   const paths = framePaths(out, at)
   const chrome = findChrome()
@@ -185,7 +186,7 @@ async function drawFrames({ dir, at, out, seed, press, hold, pointer, driver, se
       )
     await limited('as it loaded', openPage(tab, server.url, { timeout: 0 }))
     await limited('as it loaded', tab.waitForFunction('window.engine !== undefined', { timeout: 0 }))
-    const reset: ResetOptions = { seed: seed ?? 0, ticks: Math.max(...at), press, hold, pointer, set, drive: driver !== undefined }
+    const reset: ResetOptions = { seed: seed ?? 0, ticks: Math.max(...at), press, hold, pointer, look, set, drive: driver !== undefined }
     await inPage('drawing tick 0', tab.evaluate((options) => window.engine.reset(options), reset))
     for (const path of paths) makeFolder(dirname(path))
     for (const [i, tick] of at.entries()) {

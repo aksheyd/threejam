@@ -79,12 +79,12 @@ test('cameras, lights, and the fields of 3D are checked where they are set, and 
   assert.throws(failing({ eye: { lens: 'perspective', fov: 60 } }), /entity "eye": fov must be between 0 and pi, since it's in radians, got 60/)
   assert.throws(failing({ eye: { lens: 'orthographic', zoom: 0 } }), /entity "eye": zoom must be greater than 0/)
   assert.throws(failing({ eye: { lens: 'orthographic', hud: true } }), /entity "eye" is a camera, so it can't have hud/)
-  // @ts-expect-error a light is one of three
-  assert.throws(failing({ lamp: { light: 'spot' } }), /entity "lamp": light must be "sun", "point", or "ambient", got "spot"/)
+  // @ts-expect-error a light is one of four
+  assert.throws(failing({ lamp: { light: 'area' } }), /entity "lamp": light must be "sun", "point", "spot", or "ambient", got "area"/)
   assert.throws(failing({ lamp: { light: 'point', power: -1 } }), /entity "lamp": power must be 0 or more, got -1/)
   assert.throws(failing({ crate: { shape: 'box', d: 0 } }), /entity "crate": d must be greater than 0/)
   // @ts-expect-error cameras cannot be parts
-  assert.throws(failing({ ship: { parts: { eye: { lens: 'perspective' } } } }), /entity "ship\.parts\.eye" is a camera, and a part must be a shape or text/)
+  assert.throws(failing({ ship: { parts: { eye: { lens: 'perspective' } } } }), /entity "ship\.parts\.eye" is a camera, and a part must be a shape, text, or model/)
   // @ts-expect-error parts inherit hud
   assert.throws(failing({ ship: { parts: { label: { text: 'A', hud: true } } } }), /entity "ship\.parts\.label": a part is on the screen or in the world with its entity, so set hud on "ship"/)
   const { world } = simulate(defineGame({ entities: { gun: { w: 1, power: 3, range: -2, zoom: 'x2', fov: false } }, update: ({ gun }) => void (gun.power += 1) }), { ticks: 1 })

@@ -70,11 +70,15 @@ const inputs = {
     .array(z.string())
     .optional()
     .describe('Move the pointer to X,Y in screen units on a tick, like 0.5,-0.2@30, where it stays until the next move; X,Y alone starts it there; repeatable'),
+  look: z
+    .array(z.string())
+    .optional()
+    .describe('Apply relative mouse-look delta DX,DY in screen units on a tick or span, like 0.1,0@1-10; repeatable'),
   driver: z
     .string()
     .optional()
     .describe(
-      'A file whose default export picks the input before each tick: ({ world, tick, keys, pointer, random }) => keys or { keys, pointer }, ' +
+      'A file whose default export picks the input before each tick: ({ world, tick, keys, pointer, pointerDelta, random }) => keys or { keys, pointer, pointerDelta }, ' +
         `where keys and pointer are the tick before; ${PATHS}`,
     ),
   set: z
@@ -179,6 +183,7 @@ interface Inputs {
   readonly press?: readonly string[]
   readonly hold?: readonly string[]
   readonly pointer?: readonly string[]
+  readonly look?: readonly string[]
   readonly driver?: string
   readonly set?: readonly string[]
   readonly seed?: number
@@ -188,7 +193,7 @@ interface Inputs {
 function inputFlags(inputs: Inputs): string {
   const flag = (name: string, values: readonly string[] | undefined) => (values ?? []).map((value) => ` --${name} ${shellWord(value)}`).join('')
   const driver = inputs.driver === undefined ? '' : ` --driver ${shellWord(inputs.driver)}`
-  return `${flag('press', inputs.press)}${flag('hold', inputs.hold)}${flag('pointer', inputs.pointer)}${driver}${flag('set', inputs.set)}`
+  return `${flag('press', inputs.press)}${flag('hold', inputs.hold)}${flag('pointer', inputs.pointer)}${flag('look', inputs.look)}${driver}${flag('set', inputs.set)}`
 }
 
 function shotCommand({ dir, ticks, inputs }: { dir: string; ticks: number; inputs: Inputs }): string {
@@ -428,17 +433,17 @@ const cli = Cli.create('threejam', {
     mcp: { annotations: runsGame },
     async run(c) {
       try {
-        const { ticks, press, hold, pointer, driver, set, seed, seeds, every, only, fields, exact = false, until, timeout } = c.options
+        const { ticks, press, hold, pointer, look, driver, set, seed, seeds, every, only, fields, exact = false, until, timeout } = c.options
         if (seeds !== undefined) {
           refuseWithSeeds({ seed, only, fields, every, exact })
-          const { reply, again } = await acrossSeeds(seeds, { dir: c.args.dir, ticks, inputs: { press, hold, pointer, driver, set }, until, timeout })
+          const { reply, again } = await acrossSeeds(seeds, { dir: c.args.dir, ticks, inputs: { press, hold, pointer, look, driver, set }, until, timeout })
           return c.ok(reply, { cta: { commands: [again] } })
         }
-        const run = await runGame(c.args.dir, { ticks, press, hold, pointer, driver, set, seed, every, until, only, timeout })
+        const run = await runGame(c.args.dir, { ticks, press, hold, pointer, look, driver, set, seed, every, until, only, timeout })
         const printed = run.snapshots.map((snapshot) => ({ tick: snapshot.tick, entities: shown(snapshot.entities, { fields, exact }) }))
         const data = every ? { snapshots: printed } : printed[0]
         const result = until === undefined ? data : { tick: run.tick, reached: run.reached, ...data }
-        const again = shotCommand({ dir: c.args.dir, ticks: run.tick, inputs: { press, hold, pointer, driver, set, seed } })
+        const again = shotCommand({ dir: c.args.dir, ticks: run.tick, inputs: { press, hold, pointer, look, driver, set, seed } })
         const log = run.logs.length > 0 ? { log: run.logs } : {}
         const sounds = run.sounds.length > 0 ? { sounds: run.sounds } : {}
         const reply = { ...result, ...log, ...sounds }
@@ -468,10 +473,10 @@ const cli = Cli.create('threejam', {
     async run(c) {
       try {
         const at = parseTicks(c.options.at ?? '1')
-        const { press, hold, pointer, driver, set, seed, timeout, out } = c.options
+        const { press, hold, pointer, look, driver, set, seed, timeout, out } = c.options
         framePaths(out, at)
-        await runGame(c.args.dir, { ticks: Math.max(...at), press, hold, pointer, driver, set, seed, clip: true, timeout })
-        return { files: await shoot({ dir: c.args.dir, at, out, press, hold, pointer, driver, set, seed, timeout }) }
+        await runGame(c.args.dir, { ticks: Math.max(...at), press, hold, pointer, look, driver, set, seed, clip: true, timeout })
+        return { files: await shoot({ dir: c.args.dir, at, out, press, hold, pointer, look, driver, set, seed, timeout }) }
       } catch (error) {
         return c.error(failure(error))
       }
