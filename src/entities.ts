@@ -2,7 +2,7 @@ import { imageProblem, type Images } from './assets.ts'
 import { isColor } from './colors.ts'
 import { GameError, show } from './errors.ts'
 import { undrawable } from './font.ts'
-import { cos, sin } from './math.ts'
+import { attach } from './space.ts'
 import {
   CHOICE,
   GROUP,
@@ -13,6 +13,7 @@ import {
   isList,
   isMaybe,
   type Align,
+  type CameraFields,
   type Choice,
   type Common,
   type Drawable,
@@ -20,15 +21,21 @@ import {
   type Entities,
   type Entity,
   type EntityState,
+  type Eye,
+  type Lens,
+  type Light,
+  type LightFields,
+  type LightKind,
   type ReadonlyDeep,
   type Shape,
   type Value,
   type World,
 } from './types.ts'
 
-type Kind = 'shape' | 'text' | 'data'
+type Kind = 'shape' | 'text' | 'camera' | 'light' | 'data'
 type Fields = Record<string, Value>
-type EngineField = keyof EngineFields
+type Engine = EngineFields & CameraFields & LightFields
+type EngineField = keyof Engine
 
 // What a value may hold. Fields declared with oneOf, listOf, or maybe have one; plain fields hold any data.
 type Schema =
@@ -46,23 +53,33 @@ type Container = Extract<Schema, { readonly kind: 'any' | 'tuple' | 'record' | '
 
 const ANY: Container = { kind: 'any' }
 
-const ENGINE_FIELDS: ReadonlySet<string> = new Set<EngineField>(['x', 'y', 'angle', 'visible', 'w', 'h', 'shape', 'color', 'opacity', 'image', 'text', 'size', 'align'])
+const PLACE = ['x', 'y', 'z', 'angle', 'yaw', 'pitch', 'visible'] as const
 const FIELDS_OF: Readonly<Record<Kind, ReadonlySet<EngineField>>> = {
-  shape: new Set(['x', 'y', 'angle', 'visible', 'w', 'h', 'shape', 'color', 'opacity', 'image']),
-  text: new Set(['x', 'y', 'angle', 'visible', 'text', 'size', 'align', 'color', 'opacity']),
-  data: new Set(['x', 'y', 'angle', 'visible']),
+  shape: new Set([...PLACE, 'w', 'h', 'd', 'shape', 'color', 'opacity', 'image', 'hud']),
+  text: new Set([...PLACE, 'text', 'size', 'align', 'color', 'opacity', 'hud']),
+  camera: new Set([...PLACE, 'lens', 'fov', 'zoom']),
+  light: new Set([...PLACE, 'light', 'color', 'power', 'range']),
+  data: new Set([...PLACE, 'hud']),
 }
-const KIND_NOTE: Readonly<Record<Kind, string>> = { shape: 'is a shape', text: 'is text', data: 'has no shape or text' }
+const ENGINE_FIELDS: ReadonlySet<string> = new Set(Object.values(FIELDS_OF).flatMap((fields) => [...fields]))
+// Words a game may well want for fields of its own, so only cameras and lights give them a meaning.
+const OWN_FIELDS: ReadonlySet<string> = new Set<EngineField>(['fov', 'zoom', 'power', 'range'])
+const KIND_NOTE: Readonly<Record<Kind, string>> = { shape: 'is a shape', text: 'is text', camera: 'is a camera', light: 'is a light', data: 'has no shape or text' }
+const SHAPES: Readonly<Record<Shape, true>> = { square: true, circle: true, triangle: true, box: true, sphere: true, cylinder: true, cone: true }
 // What state shows for every entity drawn or holding parts, whatever it declares.
 const PLACED = ['x', 'y', 'visible'] as const
-const SHAPE_FIELDS = ['w', 'h', 'shape', 'color', 'opacity', 'image']
-const DEFAULTS: Readonly<EngineFields> = {
+const SHAPE_FIELDS = ['w', 'h', 'd', 'shape', 'color', 'opacity', 'image']
+const DEFAULTS: Readonly<Engine> = {
   x: 0,
   y: 0,
+  z: 0,
   angle: 0,
+  yaw: 0,
+  pitch: 0,
   visible: true,
   w: 1,
   h: 1,
+  d: 1,
   shape: 'square',
   color: '#ffffff',
   opacity: 1,
@@ -70,7 +87,16 @@ const DEFAULTS: Readonly<EngineFields> = {
   text: '',
   size: 0.14,
   align: 'center',
+  hud: false,
+  lens: 'orthographic',
+  fov: 1,
+  zoom: 1,
+  light: 'sun',
+  power: 1,
+  range: 10,
 }
+// The camera of a game that declares none, or hides every one it has: flat, showing x from -2 to 2 and y from -1.5 to 1.5.
+const DEFAULT_EYE: Eye = { name: '', x: 0, y: 0, z: 0, angle: 0, yaw: 0, pitch: 0, lens: 'orthographic', fov: DEFAULTS.fov, zoom: DEFAULTS.zoom }
 // Names that inspection, JSON, and promises probe; reading them must not throw.
 const PROBED: ReadonlySet<string> = new Set(['toJSON', 'then', 'constructor', 'valueOf', 'toString', 'inspect', 'nodeType', 'asymmetricMatch'])
 
@@ -78,7 +104,7 @@ interface Base {
   readonly name: string
   readonly kind: Kind
   readonly order: number
-  readonly engine: EngineFields
+  readonly engine: Engine
   readonly custom: Fields
   readonly declared: readonly string[]
   readonly initial: Readonly<Fields>
@@ -100,7 +126,7 @@ export interface Stored extends Base {
   readonly live: Entity
   readonly frozen: Entity
   // The values spawn puts back, which settle records once --set has applied and before start runs.
-  readonly starting: { readonly engine: EngineFields; readonly custom: Fields }
+  readonly starting: { readonly engine: Engine; readonly custom: Fields }
 }
 
 // Each entity's proxies lead back to it, so spawn can reset the member it's handed.
@@ -169,32 +195,21 @@ export function settle(all: readonly Stored[]): void {
   }
 }
 
-// A part sits at its offset turned by its entity's angle, using the portable sin and cos so every page places it where sim does.
+// A part sits at its offset turned as its entity is, using the portable sin and cos so every page places it where sim does.
 export function drawableOf(entity: Stored): Drawable | undefined {
   const { name, order } = entity
-  const { color, opacity, w, h, shape, image, text, size, align } = entity.engine
-  const at = entity.owner?.engine
-  let { x, y, angle } = entity.engine
-  let visible = entity.engine.visible
-  if (at !== undefined) {
-    if (at.angle === 0) {
-      x += at.x
-      y += at.y
-    } else {
-      const c = cos(at.angle)
-      const s = sin(at.angle)
-      const dx = x
-      x = at.x + c * dx - s * y
-      y = at.y + s * dx + c * y
-      angle += at.angle
-    }
-    visible &&= at.visible
-  }
+  const { color, opacity, w, h, d, shape, image, text, size, align } = entity.engine
+  const owner = entity.owner?.engine
+  const { x, y, z, angle, yaw, pitch } = owner === undefined ? entity.engine : attach(owner, entity.engine)
+  const visible = entity.engine.visible && (owner?.visible ?? true)
+  const placed = { name, order, x, y, z, angle, yaw, pitch, hud: (owner ?? entity.engine).hud, visible, color, opacity }
   switch (entity.kind) {
     case 'shape':
-      return { kind: 'shape', name, order, x, y, angle, visible, color, opacity, w, h, shape, image }
+      return { kind: 'shape', ...placed, w, h, d, shape, image }
     case 'text':
-      return { kind: 'text', name, order, x, y, angle, visible, color, opacity, text, size, align }
+      return { kind: 'text', ...placed, text, size, align }
+    case 'camera':
+    case 'light':
     case 'data':
       return undefined
     default: {
@@ -202,6 +217,22 @@ export function drawableOf(entity: Stored): Drawable | undefined {
       return _exhaustive
     }
   }
+}
+
+// The first visible camera draws the frame, so a game switches cameras with visible.
+export function eyeOf(all: readonly Stored[]): Eye {
+  const entity = all.find(({ kind, engine }) => kind === 'camera' && engine.visible)
+  if (entity === undefined) return DEFAULT_EYE
+  const { x, y, z, angle, yaw, pitch, lens, fov, zoom } = entity.engine
+  return { name: entity.name, x, y, z, angle, yaw, pitch, lens, fov, zoom }
+}
+
+export function lightsOf(all: readonly Stored[]): Light[] {
+  return all.flatMap(({ name, kind, engine }) => {
+    if (kind !== 'light' || !engine.visible) return []
+    const { x, y, z, angle, yaw, pitch, light, color, power, range } = engine
+    return [{ name, x, y, z, angle, yaw, pitch, light, color, power, range }]
+  })
 }
 
 // Resets the first hidden member of a group to its starting values, parts too, then applies fields and shows it.
@@ -231,10 +262,12 @@ function createEntity(name: string, order: number, init: unknown, { owner, image
   const where = `entity "${name}"`
   if (!isPlain(init)) throw new GameError(`${where} must be an object of fields, got ${show(init)}`)
   if ('name' in init) throw new GameError(`${where}: name is set by the engine, so it can't be declared`)
-  const kind: Kind = 'text' in init ? 'text' : SHAPE_FIELDS.some((field) => field in init) ? 'shape' : 'data'
+  const kind: Kind = 'text' in init ? 'text' : 'lens' in init ? 'camera' : 'light' in init ? 'light' : SHAPE_FIELDS.some((field) => field in init) ? 'shape' : 'data'
   if (owner !== undefined && kind === 'data') {
     throw new GameError(`${where} has no shape or text; give a part w, h, shape, color, opacity, or image to be a shape, or text to be text`)
   }
+  if (owner !== undefined && (kind === 'camera' || kind === 'light')) throw new GameError(`${where} ${KIND_NOTE[kind]}, and a part must be a shape or text; declare it as an entity, and move it in update`)
+  if (owner !== undefined && 'hud' in init) throw new GameError(`${where}: a part is on the screen or in the world with its entity, so set hud on "${owner.name}"`)
   const fields = Object.entries(init).filter(([field]) => field !== 'parts')
   const custom: Fields = {}
   const initial: Fields = {}
@@ -245,7 +278,7 @@ function createEntity(name: string, order: number, init: unknown, { owner, image
     const schema = declaredSchema(where, field, raw)
     if (schema !== undefined) schemas.set(field, schema)
     assign(base, field, isChoice(raw) ? chosen(where, field, raw) : isList(raw) ? raw.items : isMaybe(raw) ? null : raw)
-    if (!isEngineField(field)) initial[field] = custom[field]
+    if (!isEngineField(kind, field)) initial[field] = custom[field]
   }
   if (owner !== undefined && 'parts' in init) throw new GameError(`${where}: parts can't have parts`)
   const parts = 'parts' in init ? createParts(base, init.parts) : undefined
@@ -310,7 +343,7 @@ function exampleSchema(where: string, field: string, path: string, example: unkn
 
 function assign(entity: Base, field: string, value: unknown): void {
   const schema = entity.schemas.get(field)
-  if (isEngineField(field)) setEngine(entity, field, schema === undefined ? value : conform(`entity "${entity.name}"`, field, schema, value))
+  if (isEngineField(entity.kind, field)) setEngine(entity, field, schema === undefined ? value : conform(`entity "${entity.name}"`, field, schema, value))
   else entity.custom[field] = schema === undefined ? customValue(entity, field, value) : conform(`entity "${entity.name}"`, field, schema, value)
 }
 
@@ -321,12 +354,18 @@ function setEngine(entity: Base, field: EngineField, value: unknown): void {
   switch (field) {
     case 'x':
     case 'y':
+    case 'z':
     case 'angle':
+    case 'yaw':
+    case 'pitch':
       fields[field] = finite(where, field, value)
       return
     case 'w':
     case 'h':
+    case 'd':
     case 'size':
+    case 'zoom':
+    case 'range':
       fields[field] = positive(where, field, value)
       return
     case 'opacity': {
@@ -335,12 +374,33 @@ function setEngine(entity: Base, field: EngineField, value: unknown): void {
       fields.opacity = opacity
       return
     }
+    case 'fov': {
+      const fov = finite(where, field, value)
+      if (fov <= 0 || fov >= Math.PI) throw new GameError(`${where}: fov must be between 0 and pi, since it's in radians, got ${show(value)}`)
+      fields.fov = fov
+      return
+    }
+    case 'power': {
+      const power = finite(where, field, value)
+      if (power < 0) throw new GameError(`${where}: power must be 0 or more, got ${show(value)}`)
+      fields.power = power
+      return
+    }
     case 'visible':
-      if (typeof value !== 'boolean') throw new GameError(`${where}: visible must be true or false, got ${show(value)}`)
-      fields.visible = value
+    case 'hud':
+      if (typeof value !== 'boolean') throw new GameError(`${where}: ${field} must be true or false, got ${show(value)}`)
+      fields[field] = value
+      return
+    case 'lens':
+      if (!isLens(value)) throw new GameError(`${where}: lens must be "orthographic" or "perspective", got ${show(value)}`)
+      fields.lens = value
+      return
+    case 'light':
+      if (!isLight(value)) throw new GameError(`${where}: light must be "sun", "point", or "ambient", got ${show(value)}`)
+      fields.light = value
       return
     case 'shape':
-      if (!isShape(value)) throw new GameError(`${where}: shape must be "square", "circle", or "triangle", got ${show(value)}`)
+      if (!isShape(value)) throw new GameError(`${where}: shape must be "square", "circle", "triangle", "box", "sphere", "cylinder", or "cone", got ${show(value)}`)
       fields.shape = value
       return
     case 'align':
@@ -417,10 +477,10 @@ function entityProxy(entity: Base, live: boolean, parts: object | undefined): En
   const has = (field: string) =>
     field === 'name' ||
     (field === 'parts' && parts !== undefined) ||
-    (isEngineField(field) ? FIELDS_OF[entity.kind].has(field) : Object.hasOwn(entity.custom, field))
+    (isEngineField(entity.kind, field) ? FIELDS_OF[entity.kind].has(field) : Object.hasOwn(entity.custom, field))
   const get = (field: string): unknown => {
     if (field === 'name') return entity.name
-    if (isEngineField(field)) {
+    if (isEngineField(entity.kind, field)) {
       if (!FIELDS_OF[entity.kind].has(field)) throw new GameError(`${where} ${KIND_NOTE[entity.kind]}, so it has no ${field}`)
       return entity.engine[field]
     }
@@ -439,7 +499,7 @@ function entityProxy(entity: Base, live: boolean, parts: object | undefined): En
       if (!live || !entity.gate.open) throw readOnly()
       if (typeof prop === 'symbol' || prop === 'name') throw new GameError(`${where}: ${String(prop)} is set by the engine`)
       if (prop === 'parts' && parts !== undefined) throw new GameError(`${where}: parts can't be replaced; change the fields of each part instead`)
-      if (!isEngineField(prop) && !Object.hasOwn(entity.custom, prop)) {
+      if (!isEngineField(entity.kind, prop) && !Object.hasOwn(entity.custom, prop)) {
         throw new GameError(`${where} has no field "${prop}"; declare it in entities`)
       }
       assign(entity, prop, value)
@@ -515,15 +575,25 @@ function arrange(layout: Layout, pick: (entity: Stored) => Entity): unknown {
 }
 
 function read(entity: Base, field: string): Value {
-  return isEngineField(field) ? entity.engine[field] : copy(entity.custom[field])
+  return isEngineField(entity.kind, field) ? entity.engine[field] : copy(entity.custom[field])
 }
 
-function isEngineField(field: string): field is EngineField {
-  return ENGINE_FIELDS.has(field)
+function isEngineField(kind: Kind, field: string): field is EngineField {
+  if (!ENGINE_FIELDS.has(field)) return false
+  const fields: ReadonlySet<string> = FIELDS_OF[kind]
+  return fields.has(field) || !OWN_FIELDS.has(field)
 }
 
 function isShape(value: unknown): value is Shape {
-  return value === 'square' || value === 'circle' || value === 'triangle'
+  return typeof value === 'string' && Object.hasOwn(SHAPES, value)
+}
+
+function isLens(value: unknown): value is Lens {
+  return value === 'orthographic' || value === 'perspective'
+}
+
+function isLight(value: unknown): value is LightKind {
+  return value === 'sun' || value === 'point' || value === 'ambient'
 }
 
 function isAlign(value: unknown): value is Align {

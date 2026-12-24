@@ -152,7 +152,7 @@ test('AGENTS.md gives the lowest and highest pitch a sound may play at', () => {
 })
 
 // A Record over a type fails the typecheck once the type gains or loses a member, so these lists change with the code.
-const SHAPES = Object.keys({ square: 0, circle: 0, triangle: 0 } satisfies Record<Shape, 0>)
+const SHAPES = Object.keys({ square: 0, circle: 0, triangle: 0, box: 0, sphere: 0, cylinder: 0, cone: 0 } satisfies Record<Shape, 0>)
 const ALIGNS = Object.keys({ left: 0, center: 0, right: 0 } satisfies Record<Align, 0>)
 const CODES = Object.keys({ USAGE: 0, BUILD_ERROR: 0, TYPE_ERROR: 0, GAME_ERROR: 0, TIMEOUT: 0, OUTPUT_TOO_LARGE: 0, BROWSER_ERROR: 0, IO_ERROR: 0, INTERNAL_ERROR: 0 } satisfies Record<Code, 0>)
 

@@ -1,6 +1,6 @@
 import { parseSprites, soundEntry } from './assets.ts'
 import { isColor } from './colors.ts'
-import { createStore, drawableOf, settle, stateOf, type Store } from './entities.ts'
+import { createStore, drawableOf, eyeOf, lightsOf, settle, stateOf, type Store } from './entities.ts'
 import { GameError, RunError, UsageError, quote, show } from './errors.ts'
 import { guarded, newRun, throughout } from './guard.ts'
 import { InputState, controlsOf, pointerMoves, schedule } from './input.ts'
@@ -15,8 +15,10 @@ import {
   type Driver,
   type Entities,
   type EntityState,
+  type Eye,
   type Game,
   type Key,
+  type Light,
   type LogEntry,
   type ReadonlyDeep,
   type Snapshot,
@@ -125,6 +127,15 @@ export class Session<E extends Entities = Entities> {
 
   drawables(): Drawable[] {
     return this.#store.all.flatMap((entity) => drawableOf(entity) ?? [])
+  }
+
+  // The camera the frame is drawn through, and the lights it's drawn with.
+  eye(): Eye {
+    return eyeOf(this.#store.all)
+  }
+
+  lights(): Light[] {
+    return lightsOf(this.#store.all)
   }
 
   #run(phase: 'start' | 'update' | 'driver', tick: number, fn: () => void): void {

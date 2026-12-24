@@ -152,7 +152,7 @@ export async function play(page: PageModules & { assets: unknown; config: unknow
   }
   const draw = () => {
     const s = current()
-    view.draw({ drawables: s.drawables(), world: s.world, tick: s.tick })
+    view.draw({ drawables: s.drawables(), eye: s.eye(), lights: s.lights(), world: s.world, tick: s.tick })
   }
   // Runs of ticks happen in a bared page with the guard held up throughout, since doing either on each tick costs more than the tick.
   const ticking = (run: () => void) => bare(() => throughout(run))

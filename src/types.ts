@@ -2,7 +2,10 @@ import { GameError } from './errors.ts'
 
 export type Value = number | string | boolean | null | Value[] | { [key: string]: Value }
 
-export type Shape = 'square' | 'circle' | 'triangle'
+// The first three are flat, and the rest are solid, lit by the game's lights.
+export type Shape = 'square' | 'circle' | 'triangle' | 'box' | 'sphere' | 'cylinder' | 'cone'
+export type Lens = 'orthographic' | 'perspective'
+export type LightKind = 'sun' | 'point' | 'ambient'
 export type Align = 'left' | 'center' | 'right'
 
 export const KEYS = [
@@ -20,11 +23,12 @@ export const SOUNDS = ['blip', 'coin', 'explode', 'hit', 'jump', 'lose', 'score'
 // A built-in sound, or a sound file next to game.ts named with its extension.
 export type Sound = (typeof SOUNDS)[number] | `${string}.${'wav' | 'mp3' | 'ogg' | 'WAV' | 'MP3' | 'OGG'}`
 
-export type Common = { x: number; y: number; angle: number; visible: boolean }
+export type Common = { x: number; y: number; z: number; angle: number; yaw: number; pitch: number; visible: boolean }
 
 export type Visuals = {
   w: number
   h: number
+  d: number
   shape: Shape
   color: string
   opacity: number
@@ -34,7 +38,11 @@ export type Visuals = {
   align: Align
 }
 
-export type EngineFields = Common & Visuals
+// Fields only a camera or only a light has; any other entity may use their names for fields of its own.
+export type CameraFields = { lens: Lens; fov: number; zoom: number }
+export type LightFields = { light: LightKind; color: string; power: number; range: number }
+
+export type EngineFields = Common & Visuals & { hud: boolean; lens: Lens; light: LightKind }
 
 // Symbol.for keeps these markers recognizable across separately bundled copies of this module.
 export const CHOICE: unique symbol = Symbol.for('threejam.choice')
@@ -129,13 +137,17 @@ type Declared<I extends EntityInit> = {
   [F in Exclude<Given<I>, 'parts'>]: F extends keyof EngineFields ? EngineFields[F] : Widen<Exclude<I[F], undefined>>
 }
 
-type ShapeField = 'w' | 'h' | 'shape' | 'color' | 'opacity' | 'image'
+type ShapeField = 'w' | 'h' | 'd' | 'shape' | 'color' | 'opacity' | 'image'
 
 type KindFields<I extends EntityInit> = 'text' extends Given<I>
-  ? Pick<Visuals, 'text' | 'size' | 'align' | 'color' | 'opacity'>
-  : [Extract<Given<I>, ShapeField>] extends [never]
-    ? unknown
-    : Pick<Visuals, ShapeField>
+  ? Pick<EngineFields, 'text' | 'size' | 'align' | 'color' | 'opacity' | 'hud'>
+  : 'lens' extends Given<I>
+    ? CameraFields
+    : 'light' extends Given<I>
+      ? LightFields
+      : [Extract<Given<I>, ShapeField>] extends [never]
+        ? unknown
+        : Pick<EngineFields, ShapeField | 'hud'>
 
 type Part<I> = I extends EntityInit ? Entity<I> : never
 
@@ -164,6 +176,10 @@ export type ReadonlyDeep<T> = T extends object ? { readonly [K in keyof T]: Read
 export interface Point {
   readonly x: number
   readonly y: number
+}
+
+export interface Point3 extends Point {
+  readonly z: number
 }
 
 export interface Input {
@@ -249,21 +265,30 @@ export interface Snapshot {
   readonly entities: readonly EntityState[]
 }
 
-// Where an entity or part is on the screen: a part's place and angle already include its entity's.
+// Where an entity or part is in the world, or on the screen when hud is true: a part's place and turn already include its entity's.
 type Placed = {
   readonly name: string
   readonly order: number
   readonly x: number
   readonly y: number
+  readonly z: number
   readonly angle: number
+  readonly yaw: number
+  readonly pitch: number
+  readonly hud: boolean
   readonly visible: boolean
   readonly color: string
   readonly opacity: number
 }
 
 export type Drawable =
-  | (Placed & { readonly kind: 'shape'; readonly w: number; readonly h: number; readonly shape: Shape; readonly image: string })
+  | (Placed & { readonly kind: 'shape'; readonly w: number; readonly h: number; readonly d: number; readonly shape: Shape; readonly image: string })
   | (Placed & { readonly kind: 'text'; readonly text: string; readonly size: number; readonly align: Align })
+
+// The camera a frame is drawn through.
+export type Eye = Readonly<Omit<Common, 'visible'> & CameraFields & { name: string }>
+
+export type Light = Readonly<Omit<Common, 'visible'> & LightFields & { name: string }>
 
 export function defineGame<E extends Entities>(game: Game<E>): Game<E> {
   return game
