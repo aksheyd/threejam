@@ -17,7 +17,7 @@ import { CLI, spawnCli, threejam, threejamWith } from './children.ts'
 import { TMP, folder, game, made } from './games.ts'
 
 test('check passes Pong, and sim prints exact state as JSON with the chosen fields', () => {
-  assert.deepEqual(threejam('check', 'games/pong'), { code: 0, out: 'ok: true\nentities: 10\n' })
+  assert.deepEqual(threejam('check', 'games/pong'), { code: 0, out: 'ok: true\nentities: 11\n' })
   const args = ['--ticks', '60', '--press', 'Space@1', '--hold', 'W@1-30', '--only', 'left_paddle', '--fields', 'y', '--format', 'json']
   const { code, out } = threejam('sim', 'games/pong', ...args)
   assert.equal(code, 0, out)
@@ -364,7 +364,7 @@ test('new writes a starter game that passes check and its own test, and only the
   const created = threejam('new', dir, '--format', 'json')
   assert.equal(created.code, 0, created.out)
   assert.deepEqual(JSON.parse(created.out).files, ['game.ts', 'game.test.ts'])
-  assert.deepEqual(threejam('check', dir), { code: 0, out: 'ok: true\nentities: 6\n' })
+  assert.deepEqual(threejam('check', dir), { code: 0, out: 'ok: true\nentities: 7\n' })
   const own = spawnSync(process.execPath, ['--test', dir], { cwd: ROOT, encoding: 'utf8' })
   assert.equal(own.status, 0, own.stdout + own.stderr)
 })

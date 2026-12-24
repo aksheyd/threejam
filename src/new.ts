@@ -61,11 +61,13 @@ function starterGame(name: string): string {
 import { defineGame, oneOf, type Context, type Entities, type World } from '${NAME}'
 
 const entities = {
+  // Seen flat, x is from -2 to 2 and y from -1.5 to 1.5. Try { lens: 'perspective', z: 3 } to see depth.
+  camera: { lens: 'orthographic' },
   paddle: { x: 0, y: -1.3, w: 0.6, h: 0.08, color: 'deepskyblue', speed: 3 },
   ball: { x: 0, y: 1.2, w: 0.12, h: 0.12, shape: 'circle', color: 'orange', visible: false, speed: 1.5 },
-  score: { x: -1.9, y: 1.38, text: 'SCORE 0', align: 'left' },
-  missed: { x: 1.9, y: 1.38, text: 'MISSES 0', align: 'right' },
-  message: { x: 0, y: 0.2, text: 'PRESS SPACE TO START' },
+  score: { x: -1.9, y: 1.38, text: 'SCORE 0', align: 'left', hud: true },
+  missed: { x: 1.9, y: 1.38, text: 'MISSES 0', align: 'right', hud: true },
+  message: { x: 0, y: 0.2, text: 'PRESS SPACE TO START', hud: true },
   game: { state: oneOf(['ready', 'play', 'over']), points: 0, misses: 0, most_misses: 3 },
 } satisfies Entities
 

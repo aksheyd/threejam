@@ -24,14 +24,15 @@ const entities = {
     pair_gap: 0.7, pairs: 0.6, lane: 1, coin_chance: 0.25, brake: 2.5, slide_speed: 2.4, slide_turn: 3, verge: 1.3,
   },
   // The heads-up display comes last, so it draws over everything above.
-  hud: { y: 1.37, w: 4, h: 0.26, color: '#000000', opacity: 0.35 },
-  panel: { y: 0.4, w: 3.1, h: 0.82, color: '#000000', opacity: 0.4 },
-  time: { x: -1.9, y: 1.37, text: 'TIME 60', size: 0.1, align: 'left', color: WHITE },
-  distance_left: { y: 1.37, text: '3.2 KM TO GO', size: 0.1, color: WHITE },
-  speedometer: { x: 1.9, y: 1.37, text: '0 KM/H', size: 0.1, align: 'right', color: WHITE },
-  message: { y: 0.62, text: 'RACER', size: 0.32, color: WHITE },
-  detail: { y: 0.3, text: 'PRESS SPACE TO START', size: 0.1, color: WHITE },
-  prompt: { y: 0.12, text: 'LEFT AND RIGHT STEER; EACH COIN ADDS A SECOND', size: 0.065, color: GREY },
+  hud: { y: 1.37, w: 4, h: 0.26, color: '#000000', opacity: 0.35, hud: true },
+  panel: { y: 0.4, w: 3.1, h: 0.82, color: '#000000', opacity: 0.4, hud: true },
+  time: { x: -1.9, y: 1.37, text: 'TIME 60', size: 0.1, align: 'left', color: WHITE, hud: true },
+  distance_left: { y: 1.37, text: '3.2 KM TO GO', size: 0.1, color: WHITE, hud: true },
+  speedometer: { x: 1.9, y: 1.37, text: '0 KM/H', size: 0.1, align: 'right', color: WHITE, hud: true },
+  message: { y: 0.62, text: 'RACER', size: 0.32, color: WHITE, hud: true },
+  detail: { y: 0.3, text: 'PRESS SPACE TO START', size: 0.1, color: WHITE, hud: true },
+  prompt: { y: 0.12, text: 'LEFT AND RIGHT STEER; EACH COIN ADDS A SECOND', size: 0.065, color: GREY, hud: true },
+  camera: { lens: 'orthographic' },
 } satisfies Entities
 
 type Racer = World<typeof entities>

@@ -29,14 +29,15 @@ const entities = {
     state: oneOf(['ready', 'play', 'over']), vy: 0, score: 0, age: 0, landed: false, over_ticks: 0, can_restart: false, home_y: 0,
     parts: { beak: { x: 0.102, y: -0.036, w: 0.126, h: 0.084, color: OUTLINE } },
   },
-  score_shadow: { x: 0.02, y: 1.18, text: '0', size: 0.28, color: OUTLINE },
-  score: { x: 0, y: 1.2, text: '0', size: 0.28, color: WHITE },
-  title_shadow: { x: 0.015, y: 0.635, text: 'GET READY', size: 0.21, color: OUTLINE },
-  title: { x: 0, y: 0.65, text: 'GET READY', size: 0.21, color: WHITE },
-  prompt_shadow: { x: 0.01, y: 0.34, text: 'PRESS SPACE', size: 0.14, color: OUTLINE },
-  prompt: { x: 0, y: 0.35, text: 'PRESS SPACE', size: 0.14, color: WHITE },
+  score_shadow: { x: 0.02, y: 1.18, text: '0', size: 0.28, color: OUTLINE, hud: true },
+  score: { x: 0, y: 1.2, text: '0', size: 0.28, color: WHITE, hud: true },
+  title_shadow: { x: 0.015, y: 0.635, text: 'GET READY', size: 0.21, color: OUTLINE, hud: true },
+  title: { x: 0, y: 0.65, text: 'GET READY', size: 0.21, color: WHITE, hud: true },
+  prompt_shadow: { x: 0.01, y: 0.34, text: 'PRESS SPACE', size: 0.14, color: OUTLINE, hud: true },
+  prompt: { x: 0, y: 0.35, text: 'PRESS SPACE', size: 0.14, color: WHITE, hud: true },
   // ticks is how long the flash fades after a crash, and peak its opacity on the crash tick.
-  flash: { w: 4, h: 3, color: WHITE, opacity: 0, ticks: 20, peak: 0.85, left: 0 },
+  flash: { w: 4, h: 3, color: WHITE, opacity: 0, ticks: 20, peak: 0.85, left: 0, hud: true },
+  camera: { lens: 'orthographic' },
 } satisfies Entities
 
 type Flappy = World<typeof entities>
