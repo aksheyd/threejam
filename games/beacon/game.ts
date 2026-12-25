@@ -159,6 +159,9 @@ function resetArena(world: Beacon): void {
     c.yaw = 0
     c.pitch = 0
     c.angle = 0
+    c.vYaw = 0
+    c.vPitch = 0
+    c.vAngle = 0
   }
   for (const d of drones) {
     d.visible = true

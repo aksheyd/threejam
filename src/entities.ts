@@ -223,6 +223,8 @@ interface Base {
   readonly images: Images
   readonly gate: Gate
   readonly anim: { explicitTime: boolean }
+  // How many times spawn has reset it, so physics can drop what it kept for the last life.
+  readonly spawns: { count: number }
 }
 
 // Open only while start, update, or --set runs, so code that runs between ticks, like a promise's callback, can't change the game.
@@ -243,6 +245,11 @@ const STORED = new WeakMap<object, Stored>()
 
 export function storedOf(entity: object): Stored | undefined {
   return STORED.get(entity)
+}
+
+// Whether start, update, or --set is running, so the game may change.
+export function isOpen(entity: Stored): boolean {
+  return entity.gate.open
 }
 
 interface Parts {
@@ -396,6 +403,7 @@ export function spawn<T extends Common>(group: readonly T[], fields: Spawn<T> = 
       for (const [field, value] of Object.entries(entity.starting.custom)) entity.custom[field] = copy(value)
     }
     for (const [field, value] of Object.entries(fields)) Reflect.set(member, field, value)
+    stored.spawns.count += 1
     member.visible = true
     return member
   }
@@ -429,7 +437,7 @@ function createEntity(name: string, order: number, init: unknown, { owner, image
   const custom: Fields = {}
   const initial: Fields = {}
   const schemas = new Map<string, Schema>()
-  const base: Base = { name, kind, hasPhysics, owner, order, engine: { ...DEFAULTS }, custom, declared: fields.map(([field]) => field), initial, schemas, images, gate, anim: { explicitTime: false } }
+  const base: Base = { name, kind, hasPhysics, owner, order, engine: { ...DEFAULTS }, custom, declared: fields.map(([field]) => field), initial, schemas, images, gate, anim: { explicitTime: false }, spawns: { count: 0 } }
   // Assign model and shape first so dependent defaults (animation validation, default collider) see them.
   const ordered = fields.toSorted(([a], [b]) => (a === 'model' || a === 'shape' ? -1 : b === 'model' || b === 'shape' ? 1 : 0))
   for (const [field, raw] of ordered) {

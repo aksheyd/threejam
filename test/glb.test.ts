@@ -1,9 +1,13 @@
 import assert from 'node:assert/strict'
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { after, test } from 'node:test'
+import { pathToFileURL } from 'node:url'
 import { Session, defineGame, modelInfoOf, parseGlb, simulate } from '../src/index.ts'
-import { checkAssets } from '../src/load.ts'
+import { UsageError } from '../src/errors.ts'
+import { readAccessor } from '../src/glb.ts'
+import { checkAssets, runGame } from '../src/load.ts'
+import { Session as NodeSession, simulate as nodeSimulate } from '../src/node.ts'
 import { ROOT } from '../src/package.ts'
 
 const TMP = join(ROOT, 'test', '.tmp')
@@ -91,4 +95,159 @@ test('engine advances model animations deterministically, loops or clamps, and v
     { ticks: 2, assets: ['hero.glb'], models },
   ).world.hero
   assert.ok(Math.abs(manual.animTime - (0.35 + 1 / 60)) < 1e-6, `explicit animTime=${manual.animTime}`)
+})
+
+// A GLB with one triangle mesh whose accessor data is given.
+function meshGlb(json: Record<string, unknown>, bin: Uint8Array): Uint8Array {
+  return fakeGlb({ asset: { version: '2.0' }, scene: 0, scenes: [{ nodes: [0] }], ...json }, new Uint8Array(bin))
+}
+
+function f32(values: readonly number[]): Uint8Array {
+  return new Uint8Array(new Float32Array(values).buffer)
+}
+
+test('a default model collider is centered on the model bounds and moved by colliderOffset', () => {
+  const heroBytes = readFileSync(join(ROOT, 'games', 'skyhop', 'hero.glb'))
+  const info = modelInfoOf('hero.glb', heroBytes)
+  const models = { 'hero.glb': info }
+  const mid = { x: (info.bounds.min.x + info.bounds.max.x) / 2, y: (info.bounds.min.y + info.bounds.max.y) / 2, z: (info.bounds.min.z + info.bounds.max.z) / 2 }
+  const game = defineGame({
+    entities: {
+      hero: { model: 'hero.glb', x: 0, y: 0, z: 0, rigidbody: 'static', collider: 'box', w: 2, h: 2, d: 2 },
+      nudged: { model: 'hero.glb', x: 5, y: 0, z: 0, rigidbody: 'static', collider: 'box', colliderOffset: { x: 0.1, y: 0.2, z: 0 } },
+      out: { x: 0, y: 0, z: 0, data: '' },
+    },
+    update(w, ctx) {
+      const top = ctx.raycast({ x: 0, y: 5, z: 0 }, { x: 0, y: -1, z: 0 }, { filter: (n) => n === 'hero' })
+      const nudge = ctx.raycast({ x: 5.1 + mid.x, y: 5, z: mid.z }, { x: 0, y: -1, z: 0 }, { filter: (n) => n === 'nudged' })
+      w.out.data = JSON.stringify([top?.point.y, nudge?.point.y])
+    },
+  })
+  const [top, nudge] = JSON.parse(simulate(game, { ticks: 1, assets: ['hero.glb'], models }).world.out.data) as [number, number]
+  assert.ok(Math.abs(top - 2 * info.bounds.max.y) < 1e-9, `top ${top}`)
+  assert.ok(Math.abs(nudge - (0.2 + info.bounds.max.y)) < 1e-9, `nudge ${nudge}`)
+})
+
+test("simulate without models reads the folder of the file that called defineGame, as sim does", async () => {
+  for (const name of ['ragdoll', 'skyhop']) {
+    const dir = join(ROOT, 'games', name)
+    const game = Reflect.get(await import(pathToFileURL(join(dir, 'game.ts')).href), 'default') as Parameters<typeof nodeSimulate>[0]
+    const cli = (await runGame(dir, { ticks: 120 })).snapshots[0].entities
+    assert.deepEqual(nodeSimulate(game, { ticks: 120 }).snapshots[0].entities, cli, name)
+  }
+})
+
+test('an explicit folder or models wins over discovery, and a game that needs models with no folder fails', async () => {
+  const dir = tempDir({})
+  copyFileSync(join(ROOT, 'games', 'skyhop', 'hero.glb'), join(dir, 'hero.glb'))
+  const info = modelInfoOf('hero.glb', readFileSync(join(dir, 'hero.glb')))
+  const bare = { entities: { hero: { model: 'hero.glb', rigidbody: 'dynamic' as const, collider: 'box' as const } }, update() {} }
+  assert.throws(() => new NodeSession(bare), (e: unknown) => e instanceof UsageError && /no folder was found/.test(e.message))
+  const found = new NodeSession(bare, { folder: dir })
+  found.start()
+  found.step([])
+  assert.ok(Number.isFinite(found.world.hero.y))
+  const cli = (await runGame(join(ROOT, 'games', 'ragdoll'), { ticks: 1 })).snapshots[0].entities
+  const ragdoll = Reflect.get(await import(pathToFileURL(join(ROOT, 'games', 'ragdoll', 'game.ts')).href), 'default') as Parameters<typeof nodeSimulate>[0]
+  const other = { ...info, bounds: { min: { x: -1, y: -1, z: -1 }, max: { x: 1, y: 1, z: 1 }, size: { x: 2, y: 2, z: 2 } } }
+  const explicit = nodeSimulate(ragdoll, { ticks: 1, models: { 'hero.glb': other }, assets: ['hero.glb'] }).snapshots[0].entities
+  assert.notDeepEqual(explicit, cli)
+  // A model without a default collider is fine until a pick reads its bounds.
+  const shown = defineGame({
+    entities: { hero: { model: 'hero.glb' } },
+    update(_, ctx) {
+      ctx.pick({ x: 0, y: 0 }, { includeNonColliders: true })
+    },
+  })
+  assert.throws(() => nodeSimulate(shown, { ticks: 1 }), /no folder was found/)
+  assert.throws(() => new NodeSession(bare, { folder: join(dir, 'nowhere') }), /isn't a folder/)
+})
+
+test('sparse accessors decode, quantized bounds scale, skinned bounds follow joints, and CUBICSPLINE counts are checked', () => {
+  // Three vertices; the third is stored sparse.
+  const bin = new Uint8Array(48)
+  bin.set(f32([0, 0, 0, 1, 0, 0]), 0)
+  bin.set(new Uint8Array([2, 0, 0, 0]), 24)
+  bin.set(f32([0, 1, 0]), 28)
+  const sparse = meshGlb(
+    {
+      buffers: [{ byteLength: bin.byteLength }],
+      bufferViews: [
+        { buffer: 0, byteOffset: 0, byteLength: 24 },
+        { buffer: 0, byteOffset: 24, byteLength: 1 },
+        { buffer: 0, byteOffset: 28, byteLength: 12 },
+      ],
+      accessors: [
+        { componentType: 5126, count: 3, type: 'VEC3', min: [0, 0, 0], max: [1, 1, 0], sparse: { count: 1, indices: { bufferView: 1, componentType: 5121 }, values: { bufferView: 2 } } },
+      ],
+      meshes: [{ primitives: [{ attributes: { POSITION: 0 } }] }],
+      nodes: [{ mesh: 0 }],
+    },
+    bin,
+  )
+  const parsed = parseGlb('s.glb', sparse)
+  assert.deepEqual(parsed.info.bounds.max, { x: 1, y: 1, z: 0 })
+  assert.deepEqual(Array.from(readAccessor(parsed.json, new DataView(new Uint8Array(parsed.bin).buffer), 0) ?? []), [0, 0, 0, 0, 0, 0, 0, 1, 0])
+
+  const qbin = new Uint8Array(new Uint16Array([0, 0, 0, 65535, 32768, 0, 0, 65535, 0]).buffer)
+  const quant = meshGlb(
+    {
+      extensionsUsed: ['KHR_mesh_quantization'],
+      extensionsRequired: ['KHR_mesh_quantization'],
+      buffers: [{ byteLength: qbin.byteLength }],
+      bufferViews: [{ buffer: 0, byteLength: qbin.byteLength }],
+      accessors: [{ bufferView: 0, componentType: 5123, normalized: true, count: 3, type: 'VEC3', min: [0, 0, 0], max: [65535, 65535, 0] }],
+      meshes: [{ primitives: [{ attributes: { POSITION: 0 } }] }],
+      nodes: [{ mesh: 0 }],
+    },
+    qbin,
+  )
+  assert.deepEqual(parseGlb('q.glb', quant).info.bounds.max, { x: 1, y: 1, z: 0 })
+
+  // A skinned mesh whose node is moved far away but whose joint stays put.
+  const sbin = new Uint8Array(36 + 12 + 12)
+  sbin.set(f32([0, 0, 0, 1, 0, 0, 0, 1, 0]), 0)
+  sbin.set(new Uint8Array(12), 36)
+  sbin.set(f32([1, 1, 1]), 48)
+  const skinned = meshGlb(
+    {
+      scene: 0,
+      scenes: [{ nodes: [0, 1] }],
+      buffers: [{ byteLength: sbin.byteLength }],
+      bufferViews: [
+        { buffer: 0, byteOffset: 0, byteLength: 36 },
+        { buffer: 0, byteOffset: 36, byteLength: 12 },
+        { buffer: 0, byteOffset: 48, byteLength: 12 },
+      ],
+      accessors: [
+        { bufferView: 0, componentType: 5126, count: 3, type: 'VEC3', min: [0, 0, 0], max: [1, 1, 0] },
+        { bufferView: 1, componentType: 5121, count: 3, type: 'VEC4' },
+        { bufferView: 2, componentType: 5126, count: 3, type: 'SCALAR' },
+      ],
+      meshes: [{ primitives: [{ attributes: { POSITION: 0, JOINTS_0: 1, WEIGHTS_0: 2 } }] }],
+      nodes: [{ mesh: 0, skin: 0, translation: [10, 10, 10] }, { translation: [0, 2, 0] }],
+      skins: [{ joints: [1] }],
+    },
+    sbin,
+  )
+  assert.deepEqual(parseGlb('k.glb', skinned).info.bounds.min, { x: 0, y: 2, z: 0 })
+
+  const cbin = f32([0, 1, 0, 0, 0, 0, 0, 0, 1, 1, 1])
+  const cubic = meshGlb(
+    {
+      buffers: [{ byteLength: cbin.byteLength }],
+      bufferViews: [
+        { buffer: 0, byteOffset: 0, byteLength: 8 },
+        { buffer: 0, byteOffset: 8, byteLength: 36 },
+      ],
+      accessors: [
+        { bufferView: 0, componentType: 5126, count: 2, type: 'SCALAR', min: [0], max: [1] },
+        { bufferView: 1, componentType: 5126, count: 3, type: 'VEC3' },
+      ],
+      nodes: [{}],
+      animations: [{ samplers: [{ input: 0, output: 1, interpolation: 'CUBICSPLINE' }], channels: [{ sampler: 0, target: { node: 0, path: 'translation' } }] }],
+    },
+    cbin,
+  )
+  assert.throws(() => parseGlb('c.glb', cubic), /CUBICSPLINE/)
 })

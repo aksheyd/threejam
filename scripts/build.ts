@@ -56,7 +56,7 @@ const manifest = {
   keywords: root.keywords,
   type: 'module',
   bin: { threejam: 'lib/cli.js' },
-  exports: { '.': { types: './lib/index.d.ts', default: './lib/index.js' } },
+  exports: { '.': { types: './lib/index.d.ts', node: './lib/node.js', default: './lib/index.js' } },
   files: ['lib', 'AGENTS.md', 'skills'],
   engines: root.engines,
   dependencies: root.dependencies,

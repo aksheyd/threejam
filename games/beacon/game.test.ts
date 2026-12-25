@@ -21,3 +21,15 @@ test('firing at a crate applies a physics impulse that knocks it back', () => {
   const { world } = simulate(beacon, { ticks: 25, press: ['Space@1', 'F@10'], look: ['0,-0.25@2-4'], set: ['crates[1].y=1.0', 'crates[1].z=2.0'] })
   assert.ok(world.crates[1].z < 2.0 || world.crates[1].vz !== 0 || world.game.lastHit.startsWith('crates['), `lastHit=${world.game.lastHit}`)
 })
+
+test('a crate knocked over spins, and a new round puts every crate back at rest', () => {
+  const won = simulate(beacon, { ticks: 900, drive: autopilot, until: ({ world }) => world.game.state === 'won' })
+  const again = simulate(beacon, {
+    ticks: won.tick + 2,
+    drive: (frame) => (frame.tick <= won.tick ? autopilot(frame) : frame.tick === won.tick + 2 ? ['Space'] : []),
+  }).world
+  assert.equal(again.game.state, 'play')
+  for (const c of again.crates) {
+    assert.deepEqual([c.yaw, c.pitch, c.angle, c.vYaw, c.vPitch, c.vAngle], [0, 0, 0, 0, 0, 0], c.name)
+  }
+})

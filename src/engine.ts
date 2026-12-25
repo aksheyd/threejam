@@ -5,6 +5,7 @@ import { GameError, RunError, UsageError, quote, show } from './errors.ts'
 import { type ModelInfo, type Models } from './glb.ts'
 import { guarded, newRun, throughout } from './guard.ts'
 import { InputState, controlsOf, lookMoves, pointerMoves, schedule } from './input.ts'
+import { MAX_JOINTS, jointProblem } from './joints.ts'
 import { PhysicsWorld } from './physics.ts'
 import { checkSeed, createRandom } from './random.ts'
 import {
@@ -46,7 +47,12 @@ export interface SessionOptions {
   readonly assets?: readonly string[]
   // Parsed GLB metadata for deterministic animation timing and modelInfo queries.
   readonly models?: Models
+  // The folder of the game's files, which the Node entry reads models and assets from; the page ignores it.
+  readonly folder?: string
 }
+
+// Set by the Node entry when a game has models and no folder was found to read them from.
+export const MODELS_MISSING: unique symbol = Symbol.for('threejam.modelsMissing')
 
 export class Session<E extends Entities = Entities> {
   readonly game: Game<E>
@@ -75,7 +81,9 @@ export class Session<E extends Entities = Entities> {
     })
     settle(this.#store.all)
     const gravity = gravityOf(game.gravity)
-    this.#physics = new PhysicsWorld(this.#store.all, this.#store.byName, gravity, options.models)
+    this.#physics = new PhysicsWorld(this.#store.all, this.#store.byName, gravity, options.models, game.joints, game.physics?.jointBias ?? 0.2)
+    const missing: unknown = Reflect.get(options, MODELS_MISSING)
+    if (typeof missing === 'string') this.#physics.modelsMissing(missing)
     this.#driverRandom = createRandom({ seed: this.seed, stream: 1 })
     const session = this
     const input = this.#input
@@ -110,8 +118,10 @@ export class Session<E extends Entities = Entities> {
       play: (sound: unknown, options?: unknown) => {
         this.sounds.push(soundEntry({ tick: this.#tick, sound, options, files }))
       },
-      applyForce: (entity: EntityRef, force: Point3) => physics.applyForce(entity, force),
-      applyImpulse: (entity: EntityRef, impulse: Point3) => physics.applyImpulse(entity, impulse),
+      applyForce: (entity: EntityRef, force: Point3, at?: Point3) => physics.applyForce(entity, force, at),
+      applyImpulse: (entity: EntityRef, impulse: Point3, at?: Point3) => physics.applyImpulse(entity, impulse, at),
+      applyTorque: (entity: EntityRef, torque: Point3) => physics.applyTorque(entity, torque),
+      joints: physics.joints,
       overlap: (shape: QueryShape, opts?: QueryOptions) => physics.overlap(shape, opts),
       raycast: (origin: Point3, direction: Point3, opts?: RaycastOptions) => physics.raycast(origin, direction, opts),
       raycastAll: (origin: Point3, direction: Point3, opts?: RaycastOptions) => physics.raycastAll(origin, direction, opts),
@@ -139,6 +149,7 @@ export class Session<E extends Entities = Entities> {
   start(): void {
     for (const entity of this.#store.all) entity.anim.explicitTime = false
     this.#run('start', this.#tick, () => this.game.start?.(this.#store.live, this.#ctx))
+    this.#physics.link()
   }
 
   // A pointer stays where the last step that moved it left it.
@@ -327,6 +338,20 @@ function gameProblem(value: unknown): string | undefined {
     } else {
       return `gravity must be a finite number or { x, y, z }, got ${show(value.gravity)}`
     }
+  }
+  if (value.joints !== undefined) {
+    if (!isRecord(value.joints)) return `joints must be an object that maps names to joints, got ${show(value.joints)}`
+    const names = Object.keys(value.joints)
+    if (names.length > MAX_JOINTS) return `a game has at most ${MAX_JOINTS} joints, and this one has ${names.length}`
+    for (const name of names) {
+      const problem = jointProblem(name, value.joints[name])
+      if (problem !== undefined) return problem
+    }
+  }
+  if (value.physics !== undefined) {
+    if (!isRecord(value.physics)) return `physics must be { jointBias }, got ${show(value.physics)}`
+    const bias = value.physics.jointBias
+    if (bias !== undefined && (typeof bias !== 'number' || !Number.isFinite(bias) || bias < 0 || bias > 1)) return `physics.jointBias must be from 0 to 1, got ${show(bias)}`
   }
   if (value.fog !== undefined) {
     if (!isRecord(value.fog)) return `fog must be { near, far } or { kind: 'exp2', density }, got ${show(value.fog)}`

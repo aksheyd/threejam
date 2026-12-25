@@ -433,6 +433,73 @@ export interface SoundOptions {
   readonly range?: number
 }
 
+type JointCommon = {
+  // The entity the joint holds; group members by their full name, like 'parts[2]'.
+  readonly a: string
+  // The entity a is joined to; omitted, a is joined to the world.
+  readonly b?: string
+  // The world point the joint holds at the start, like where a Joint3D would sit.
+  readonly anchor?: Point3
+  // Offsets in each body's own frame from its entity's origin, in place of anchor.
+  readonly anchorA?: Point3
+  readonly anchorB?: Point3
+  // Whether the linked bodies collide with each other; false unless set.
+  readonly collide?: boolean
+  readonly enabled?: boolean
+}
+
+export type JointInit =
+  | (JointCommon & { readonly kind: 'fixed' })
+  | (JointCommon & {
+      readonly kind: 'hinge'
+      // The hinge's axis in the world at the start.
+      readonly axis?: Point3
+      // The least and most the hinge turns, in radians from its start pose.
+      readonly limit?: readonly [min: number, max: number]
+      readonly motor?: { readonly speed: number; readonly maxTorque: number }
+    })
+  | (JointCommon & {
+      readonly kind: 'ball'
+      // The axis of swing and twist in the world at the start.
+      readonly axis?: Point3
+      // The cone half-angle the axis may swing by, in radians.
+      readonly swing?: number
+      // The least and most twist about the axis, in radians from the start.
+      readonly twist?: readonly [min: number, max: number]
+    })
+  | (JointCommon & {
+      readonly kind: 'distance'
+      readonly length?: number
+      readonly min?: number
+      readonly max?: number
+      readonly stiffness?: number
+    })
+
+export type Joints = { readonly [name: string]: JointInit }
+
+export interface JointState {
+  readonly kind: JointInit['kind']
+  enabled: boolean
+  // A hinge motor's speed in rad/s and its most torque.
+  motorSpeed: number
+  motorTorque: number
+  // A hinge's angle from its start, or a ball's swing and twist.
+  readonly angle: number
+  readonly swing: number
+  readonly twist: number
+  // The force the joint last held its bodies with, on a.
+  readonly reaction: Point3
+  // Takes the bodies' current poses as the joint's rest pose.
+  relink(): void
+}
+
+export type JointStates = { readonly [name: string]: JointState }
+
+export interface PhysicsOptions {
+  // How much of a joint's drift each position pass removes, from 0 to 1.
+  readonly jointBias?: number
+}
+
 export interface Context {
   readonly tick: number
   readonly dt: number
@@ -442,8 +509,11 @@ export interface Context {
   random(): number
   print(...values: unknown[]): void
   play(sound: Sound, options?: SoundOptions): void
-  applyForce(entity: EntityRef, force: Point3): void
-  applyImpulse(entity: EntityRef, impulse: Point3): void
+  // at is a world point; off center, the force also turns the body.
+  applyForce(entity: EntityRef, force: Point3, at?: Point3): void
+  applyImpulse(entity: EntityRef, impulse: Point3, at?: Point3): void
+  applyTorque(entity: EntityRef, torque: Point3): void
+  readonly joints: JointStates
   overlap(shape: QueryShape, options?: QueryOptions): readonly OverlapHit[]
   raycast(origin: Point3, direction: Point3, options?: RaycastOptions): RaycastHit | null
   raycastAll(origin: Point3, direction: Point3, options?: RaycastOptions): readonly RaycastHit[]
@@ -461,6 +531,8 @@ export interface Game<E extends Entities = Entities> {
   pointerLock?: boolean
   fog?: Fog
   sprites?: Sprites
+  joints?: Joints
+  physics?: PhysicsOptions
   entities: E
   start?(world: World<E>, ctx: Context): void
   update(world: World<E>, ctx: Context): void

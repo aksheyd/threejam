@@ -1,12 +1,20 @@
 // Deterministic 3D rigid body physics, collision detection, raycasting, sweep, slide, and screen picking.
-import { eyeOf, storedOf, type Stored } from './entities.ts'
-import { GameError, show } from './errors.ts'
+import { applyImpulse, effective, mulM3, pointVelocity, worldInertia, type Body } from './body.ts'
+import { eyeOf, isOpen, storedOf, type Stored } from './entities.ts'
+import { MAX_JOINTS, capture, jointProblem, measure, moveBy, newJoint, prepare, solvePosition, solveVelocity, warmStart, type Joint } from './joints.ts'
+import { manifoldOf, type ContactPoint, type Manifold as ManifoldShape } from './manifold.ts'
+import { asin, atan2, cos, sin } from './math.ts'
+import { GameError, UsageError, show } from './errors.ts'
 import type { Models } from './glb.ts'
-import { matrixOf, ray, type Mat3 } from './space.ts'
+import { convexHit, type Aabb, type BoxShape, type CapsuleShape, type CylinderShape, type SphereShape, type WorldShape } from './gjk.ts'
+import { matrixOf, matrixOfQuat, quatOf, ray, type Mat3 } from './space.ts'
 import type {
   ContactEvent,
   EntityRef,
   Eye,
+  JointState,
+  JointStates,
+  Joints,
   OverlapHit,
   PickOptions,
   Point,
@@ -30,65 +38,6 @@ const EPSILON = 1e-9
 const ZERO3: Point3 = Object.freeze({ x: 0, y: 0, z: 0 })
 const pt = (x: number, y: number, z: number): Point3 => Object.freeze({ x, y, z })
 
-interface Aabb {
-  readonly minX: number
-  readonly minY: number
-  readonly minZ: number
-  readonly maxX: number
-  readonly maxY: number
-  readonly maxZ: number
-}
-
-interface BoxShape {
-  readonly kind: 'box'
-  readonly cx: number
-  readonly cy: number
-  readonly cz: number
-  readonly hx: number
-  readonly hy: number
-  readonly hz: number
-  readonly rot: Mat3
-  readonly aabb: Aabb
-}
-
-interface SphereShape {
-  readonly kind: 'sphere'
-  readonly cx: number
-  readonly cy: number
-  readonly cz: number
-  readonly r: number
-  readonly aabb: Aabb
-}
-
-interface CapsuleShape {
-  readonly kind: 'capsule'
-  readonly cx: number
-  readonly cy: number
-  readonly cz: number
-  readonly r: number
-  readonly halfSeg: number
-  readonly ax: number
-  readonly ay: number
-  readonly az: number
-  readonly aabb: Aabb
-}
-
-interface CylinderShape {
-  readonly kind: 'cylinder'
-  readonly cx: number
-  readonly cy: number
-  readonly cz: number
-  readonly r: number
-  readonly halfH: number
-  readonly ax: number
-  readonly ay: number
-  readonly az: number
-  readonly rot: Mat3
-  readonly aabb: Aabb
-}
-
-type WorldShape = BoxShape | SphereShape | CapsuleShape | CylinderShape
-
 interface Manifold {
   readonly nx: number
   readonly ny: number
@@ -111,6 +60,362 @@ interface BodySnapshot {
   readonly shape: WorldShape
 }
 
+const RIGID_ITERATIONS = 12
+const POSITION_PASSES = 16
+const POSITION_BIAS = 0.8
+const MAX_CORRECTION = 0.2
+const MAX_SPIN = 50
+const KINEMATIC_SPEED = 50
+const KINEMATIC_SPIN = 20
+const SLEEP_SPEED = 0.02
+const SLEEP_SPIN = 0.05
+const SLEEP_TICKS = 30
+const TAU = 2 * Math.PI
+
+type Vec3 = [number, number, number]
+type WarmCache = Map<number, number[]>
+
+interface Written {
+  x: number
+  y: number
+  z: number
+  yaw: number
+  pitch: number
+  angle: number
+  vYaw: number
+  vPitch: number
+  vAngle: number
+  vx: number
+  vy: number
+  vz: number
+}
+
+interface BodyState extends Body {
+  synced: boolean
+  seen: boolean
+  solid: boolean
+  spawns: number
+  key: string
+  wxw: Written
+  locked: readonly (readonly [number, number, number])[]
+  asleep: boolean
+  still: number
+  island: BodyState
+  touching: Set<number>
+  kprev: { readonly x: number; readonly y: number; readonly z: number; readonly cx: number; readonly cy: number; readonly cz: number; readonly q: [number, number, number, number] } | undefined
+}
+
+const UNSET = Object.create(null) as BodyState
+
+function newBody(entity: Stored): BodyState {
+  const e = entity.engine
+  const b: BodyState = {
+    entity,
+    cx: 0, cy: 0, cz: 0, vx: 0, vy: 0, vz: 0, wx: 0, wy: 0, wz: 0,
+    q: [0, 0, 0, 1],
+    rot: matrixOf(e),
+    ox: 0, oy: 0, oz: 0,
+    invMass: 0, imx: 0, imy: 0, imz: 0,
+    invILocal: [0, 0, 0],
+    invI: [0, 0, 0, 0, 0, 0, 0, 0, 0],
+    dynamic: false, turns: false, lx: false, ly: false, lz: false,
+    kvx: 0, kvy: 0, kvz: 0, kwx: 0, kwy: 0, kwz: 0,
+    synced: false, seen: e.visible, solid: false, spawns: entity.spawns.count, key: '',
+    wxw: { x: 0, y: 0, z: 0, yaw: 0, pitch: 0, angle: 0, vYaw: 0, vPitch: 0, vAngle: 0, vx: 0, vy: 0, vz: 0 },
+    locked: [], asleep: false, still: 0, island: UNSET, touching: new Set(), kprev: undefined,
+  }
+  b.island = b
+  return b
+}
+
+interface SolvePoint {
+  readonly rA: Vec3
+  readonly rB: Vec3
+  readonly lA: Vec3
+  readonly lB: Vec3
+  readonly depth: number
+  readonly mN: number
+  readonly m1: number
+  readonly m2: number
+  readonly bias: number
+  readonly imp: number[]
+}
+
+interface Pair {
+  readonly key: string
+  readonly a: BodyState
+  readonly b: BodyState
+  readonly manifold: ManifoldShape
+  readonly cache: WarmCache
+  readonly points: readonly SolvePoint[]
+  solved: boolean
+  readonly nx: number
+  readonly ny: number
+  readonly nz: number
+  readonly mu: number
+  readonly t1?: Vec3
+  readonly t2?: Vec3
+  readonly kinematic?: boolean
+}
+
+// Inverse of the body's moments about its collider's center, in its own frame.
+function inverseInertia(s: WorldShape, m: number): [number, number, number] {
+  let ix: number
+  let iy: number
+  let iz: number
+  switch (s.kind) {
+    case 'box': {
+      const w = 2 * s.hx
+      const h = 2 * s.hy
+      const d = 2 * s.hz
+      ix = (m / 12) * (h * h + d * d)
+      iy = (m / 12) * (w * w + d * d)
+      iz = (m / 12) * (w * w + h * h)
+      break
+    }
+    case 'sphere':
+      ix = iy = iz = 0.4 * m * s.r * s.r
+      break
+    case 'cylinder': {
+      const H = 2 * s.halfH
+      iy = 0.5 * m * s.r * s.r
+      ix = iz = (m / 12) * (3 * s.r * s.r + H * H)
+      break
+    }
+    case 'capsule': {
+      const r = s.r
+      const len = 2 * s.halfSeg
+      const vc = Math.PI * r * r * len
+      const vs = (4 / 3) * Math.PI * r * r * r
+      const mc = vc + vs > 0 ? (m * vc) / (vc + vs) : 0
+      const ms = m - mc
+      iy = (mc * r * r) / 2 + 0.4 * ms * r * r
+      ix = iz = mc * ((r * r) / 4 + (len * len) / 12) + ms * (0.4 * r * r + (len * len) / 4 + (3 * r * len) / 8)
+      break
+    }
+  }
+  const least = 1e-6 * m
+  return [1 / Math.max(ix, least), 1 / Math.max(iy, least), 1 / Math.max(iz, least)]
+}
+
+// The world angular velocity of the Euler rates: vYaw about y, vPitch about the yawed x, vAngle about the yawed and pitched z.
+function ratesToWorld(e: { readonly yaw: number; readonly pitch: number; readonly vYaw: number; readonly vPitch: number; readonly vAngle: number }): Vec3 {
+  const cy = cos(e.yaw)
+  const sy = sin(e.yaw)
+  const cp = cos(e.pitch)
+  const sp = sin(e.pitch)
+  return [
+    e.vPitch * cy + e.vAngle * sy * cp,
+    e.vYaw - e.vAngle * sp,
+    0 - e.vPitch * sy + e.vAngle * cy * cp,
+  ]
+}
+
+// The Euler rates of a world angular velocity, the inverse of ratesToWorld.
+function worldToRates(e: { readonly yaw: number; readonly pitch: number }, wx: number, wy: number, wz: number): Vec3 {
+  const cy = cos(e.yaw)
+  const sy = sin(e.yaw)
+  const cp = cos(e.pitch)
+  const sp = sin(e.pitch)
+  // In the yawed frame, y is vYaw, x is vPitch, and the rest is vAngle.
+  const lx = wx * cy - wz * sy
+  const lz = wx * sy + wz * cy
+  if (Math.abs(cp) < GIMBAL) return [wy, lx, 0]
+  const va = lz / cp
+  return [wy + va * sp, lx, va]
+}
+
+// Below this cosine of the pitch, yaw and angle turn about nearly the same line.
+const GIMBAL = 1e-3
+
+// The yaw, pitch, and angle of a rotation, with yaw and angle kept nearest the previous ones.
+function physicsTurn(m: Mat3, prev: { readonly yaw: number; readonly pitch: number; readonly angle: number }): { readonly yaw: number; readonly pitch: number; readonly angle: number } {
+  const pitch = asin(Math.max(-1, Math.min(1, 0 - m[5])))
+  let yaw: number
+  let angle: number
+  if (1 - m[5] * m[5] < GIMBAL * GIMBAL) {
+    yaw = atan2(0 - m[6], m[0])
+    angle = 0
+  } else {
+    yaw = atan2(m[2], m[8])
+    angle = atan2(m[3], m[4])
+  }
+  yaw += TAU * Math.round((prev.yaw - yaw) / TAU)
+  angle += TAU * Math.round((prev.angle - angle) / TAU)
+  return { yaw, pitch, angle }
+}
+
+function tangents(nx: number, ny: number, nz: number): [Vec3, Vec3] {
+  const ax = Math.abs(nx)
+  const ay = Math.abs(ny)
+  const az = Math.abs(nz)
+  let t: Vec3
+  if (ax <= ay && ax <= az) t = [0, nz, 0 - ny]
+  else if (ay <= az) t = [0 - nz, 0, nx]
+  else t = [ny, 0 - nx, 0]
+  const len = Math.sqrt(t[0] * t[0] + t[1] * t[1] + t[2] * t[2])
+  const t1: Vec3 = [t[0] / len, t[1] / len, t[2] / len]
+  const t2: Vec3 = [ny * t1[2] - nz * t1[1], nz * t1[0] - nx * t1[2], nx * t1[1] - ny * t1[0]]
+  return [t1, t2]
+}
+
+function toLocal(m: Mat3, v: Vec3): Vec3 {
+  return [m[0] * v[0] + m[3] * v[1] + m[6] * v[2], m[1] * v[0] + m[4] * v[1] + m[7] * v[2], m[2] * v[0] + m[5] * v[1] + m[8] * v[2]]
+}
+
+function toWorld(m: Mat3, v: Vec3): Vec3 {
+  return [m[0] * v[0] + m[1] * v[1] + m[2] * v[2], m[3] * v[0] + m[4] * v[1] + m[5] * v[2], m[6] * v[0] + m[7] * v[1] + m[8] * v[2]]
+}
+
+function deepest(m: ManifoldShape): ContactPoint {
+  let best = m.points[0]
+  for (const p of m.points) if (p.depth > best.depth) best = p
+  return best
+}
+
+function warmContacts(p: Pair): void {
+  const t1 = p.t1
+  const t2 = p.t2
+  if (t1 === undefined || t2 === undefined) return
+  for (const c of p.points) {
+    const [jn, j1, j2] = c.imp
+    if (jn === 0 && j1 === 0 && j2 === 0) continue
+    const jx = p.nx * jn + t1[0] * j1 + t2[0] * j2
+    const jy = p.ny * jn + t1[1] * j1 + t2[1] * j2
+    const jz = p.nz * jn + t1[2] * j1 + t2[2] * j2
+    applyImpulse(p.a, jx, jy, jz, c.rA[0], c.rA[1], c.rA[2])
+    applyImpulse(p.b, 0 - jx, 0 - jy, 0 - jz, c.rB[0], c.rB[1], c.rB[2])
+  }
+}
+
+const va = [0, 0, 0]
+const vb = [0, 0, 0]
+
+function relative(p: Pair, c: SolvePoint): void {
+  const k = p.kinematic === true
+  pointVelocity(p.a, c.rA[0], c.rA[1], c.rA[2], va, k)
+  pointVelocity(p.b, c.rB[0], c.rB[1], c.rB[2], vb, k)
+}
+
+function push(p: Pair, c: SolvePoint, jx: number, jy: number, jz: number): void {
+  applyImpulse(p.a, jx, jy, jz, c.rA[0], c.rA[1], c.rA[2])
+  applyImpulse(p.b, 0 - jx, 0 - jy, 0 - jz, c.rB[0], c.rB[1], c.rB[2])
+}
+
+// Solves a pair's two normal impulses together when the points are apart enough, as Box2D's block solver does.
+function blockNormals(p: Pair, i: number, j: number): void {
+  const c1 = p.points[i]
+  const c2 = p.points[j]
+  const nx = p.nx
+  const ny = p.ny
+  const nz = p.nz
+  relative(p, c1)
+  const v1 = (va[0] - vb[0]) * nx + (va[1] - vb[1]) * ny + (va[2] - vb[2]) * nz - c1.bias
+  relative(p, c2)
+  const v2 = (va[0] - vb[0]) * nx + (va[1] - vb[1]) * ny + (va[2] - vb[2]) * nz - c2.bias
+  const a11 = c1.mN > 0 ? 1 / c1.mN : 0
+  const a22 = c2.mN > 0 ? 1 / c2.mN : 0
+  const a12 = coupling(p.a, nx, ny, nz, c1.rA, c2.rA) + coupling(p.b, nx, ny, nz, c1.rB, c2.rB)
+  const a = c1.imp[0]
+  const b = c2.imp[0]
+  // The velocities without the current impulses.
+  const b1 = v1 - (a11 * a + a12 * b)
+  const b2 = v2 - (a12 * a + a22 * b)
+  const det = a11 * a22 - a12 * a12
+  let x1 = 0
+  let x2 = 0
+  const both = det > 1e-12 * a11 * a22
+  if (both) {
+    x1 = (a12 * b2 - a22 * b1) / det
+    x2 = (a12 * b1 - a11 * b2) / det
+  }
+  if (both && x1 >= 0 && x2 >= 0) {
+    // Both push.
+  } else if (a11 > 0 && 0 - b1 / a11 >= 0 && b2 + a12 * (0 - b1 / a11) >= 0) {
+    x1 = 0 - b1 / a11
+    x2 = 0
+  } else if (a22 > 0 && 0 - b2 / a22 >= 0 && b1 + a12 * (0 - b2 / a22) >= 0) {
+    x1 = 0
+    x2 = 0 - b2 / a22
+  } else {
+    x1 = 0
+    x2 = 0
+  }
+  c1.imp[0] = x1
+  c2.imp[0] = x2
+  push(p, c1, nx * (x1 - a), ny * (x1 - a), nz * (x1 - a))
+  push(p, c2, nx * (x2 - b), ny * (x2 - b), nz * (x2 - b))
+}
+
+// How much an impulse at r1 changes the velocity along n at r2.
+function coupling(body: BodyState, nx: number, ny: number, nz: number, r1: Vec3, r2: Vec3): number {
+  let k = nx * nx * body.imx + ny * ny * body.imy + nz * nz * body.imz
+  if (!body.turns) return k
+  const m = body.invI
+  const tx = r1[1] * nz - r1[2] * ny
+  const ty = r1[2] * nx - r1[0] * nz
+  const tz = r1[0] * ny - r1[1] * nx
+  const ux = m[0] * tx + m[1] * ty + m[2] * tz
+  const uy = m[3] * tx + m[4] * ty + m[5] * tz
+  const uz = m[6] * tx + m[7] * ty + m[8] * tz
+  k += (uy * r2[2] - uz * r2[1]) * nx + (uz * r2[0] - ux * r2[2]) * ny + (ux * r2[1] - uy * r2[0]) * nz
+  return k
+}
+
+function solveContactVelocity(p: Pair, friction: boolean): void {
+  if (friction) {
+    solveContactFriction(p)
+    return
+  }
+  const nx = p.nx
+  const ny = p.ny
+  const nz = p.nz
+  const points = p.points
+  const apart = !friction && points.length === 2 && (points[0].rA[0] - points[1].rA[0]) * (points[0].rA[0] - points[1].rA[0]) + (points[0].rA[1] - points[1].rA[1]) * (points[0].rA[1] - points[1].rA[1]) + (points[0].rA[2] - points[1].rA[2]) * (points[0].rA[2] - points[1].rA[2]) > 1e-8
+  if (apart && points[0].mN > 0 && points[1].mN > 0) blockNormals(p, 0, 1)
+  else if (!friction && points.length === 4 && points.every((c) => c.mN > 0)) {
+    blockNormals(p, 0, 2)
+    blockNormals(p, 1, 3)
+  } else {
+    for (const c of points) {
+      relative(p, c)
+      const vn = (va[0] - vb[0]) * nx + (va[1] - vb[1]) * ny + (va[2] - vb[2]) * nz - c.bias
+      const old = c.imp[0]
+      const next = Math.max(0, old - c.mN * vn)
+      c.imp[0] = next
+      const d = next - old
+      push(p, c, nx * d, ny * d, nz * d)
+    }
+  }
+}
+
+function solveContactFriction(p: Pair): void {
+  const t1 = p.t1
+  const t2 = p.t2
+  if (t1 === undefined || t2 === undefined || p.mu <= 0) return
+  for (const c of p.points) {
+    relative(p, c)
+    const v1 = (va[0] - vb[0]) * t1[0] + (va[1] - vb[1]) * t1[1] + (va[2] - vb[2]) * t1[2]
+    const v2 = (va[0] - vb[0]) * t2[0] + (va[1] - vb[1]) * t2[1] + (va[2] - vb[2]) * t2[2]
+    const o1 = c.imp[1]
+    const o2 = c.imp[2]
+    let n1 = o1 - c.m1 * v1
+    let n2 = o2 - c.m2 * v2
+    const most = p.mu * c.imp[0]
+    const len = Math.sqrt(n1 * n1 + n2 * n2)
+    if (len > most) {
+      const s = len > 0 ? most / len : 0
+      n1 *= s
+      n2 *= s
+    }
+    c.imp[1] = n1
+    c.imp[2] = n2
+    const d1 = n1 - o1
+    const d2 = n2 - o2
+    push(p, c, t1[0] * d1 + t2[0] * d2, t1[1] * d1 + t2[1] * d2, t1[2] * d1 + t2[2] * d2)
+  }
+}
+
 export class PhysicsWorld {
   readonly #all: readonly Stored[]
   readonly #byName: ReadonlyMap<string, Stored>
@@ -124,12 +429,41 @@ export class PhysicsWorld {
   #triggers: readonly TriggerEvent[] = Object.freeze([])
   readonly #hasPhysics: boolean
 
-  constructor(all: readonly Stored[], byName: ReadonlyMap<string, Stored>, gravity: Point3, models: Models | undefined) {
+  readonly #bodies = new Map<Stored, BodyState>()
+  readonly #warm = new Map<string, WarmCache>()
+  #slept = new Map<string, ContactEvent>()
+  readonly #torques = new Map<Stored, [number, number, number]>()
+  readonly #jointList: Joint<BodyState>[]
+  readonly #jointStates: JointStates
+  readonly #jointBias: number
+  #linked = false
+  #missing: string | undefined
+  #excluded = new Set<string>()
+
+  constructor(all: readonly Stored[], byName: ReadonlyMap<string, Stored>, gravity: Point3, models: Models | undefined, joints?: Joints, jointBias = 0.2) {
     this.#all = all
     this.#byName = byName
     this.#gravity = gravity
     this.#models = models
     this.#hasPhysics = all.some((entity) => entity.owner === undefined && entity.hasPhysics)
+    this.#jointBias = jointBias
+    this.#jointList = []
+    const states: { [name: string]: JointState } = {}
+    if (joints !== undefined) {
+      const names = Object.keys(joints)
+      if (names.length > MAX_JOINTS) throw new GameError(`a game has at most ${MAX_JOINTS} joints, and this one has ${names.length}`)
+      for (const name of names) {
+        const init = joints[name]
+        const problem = jointProblem(name, init)
+        if (problem !== undefined) throw new GameError(problem)
+        const a = this.#jointBody(name, init.a)
+        const b = init.b === undefined ? undefined : this.#jointBody(name, init.b)
+        const joint = newJoint(name, init, this.#bodyOf(a), b === undefined ? undefined : this.#bodyOf(b))
+        this.#jointList.push(joint)
+        states[name] = this.#jointState(joint)
+      }
+    }
+    this.#jointStates = Object.freeze(states)
   }
 
   get contacts(): readonly ContactEvent[] {
@@ -140,9 +474,132 @@ export class PhysicsWorld {
     return this.#triggers
   }
 
-  applyForce(ref: EntityRef, force: Point3): void {
+  get joints(): JointStates {
+    return this.#jointStates
+  }
+
+  // Fails when a model's bounds are needed and none could be read.
+  modelsMissing(message: string): void {
+    this.#missing = message
+  }
+
+  #checkModels(pickAll: boolean): void {
+    const message = this.#missing
+    if (message === undefined) return
+    for (const entity of this.#all) {
+      if (entity.owner !== undefined || entity.kind !== 'model' || !entity.engine.visible) continue
+      const e = entity.engine
+      const reads = entity.hasPhysics && e.collider !== 'none' && e.colliderSize === null
+      if (reads || (pickAll && e.colliderSize === null)) throw new UsageError(message)
+    }
+  }
+
+  #jointBody(joint: string, name: string): Stored {
+    const entity = this.#byName.get(name)
+    if (entity === undefined) throw new GameError(`joint "${joint}": no entity "${name}"`)
+    if (entity.owner !== undefined) throw new GameError(`joint "${joint}": "${name}" is a part; join the entity it belongs to`)
+    if (entity.kind === 'camera' || entity.kind === 'light' || entity.kind === 'text') throw new GameError(`joint "${joint}": "${name}" is a ${entity.kind}, which can't be joined`)
+    if (!entity.hasPhysics) throw new GameError(`joint "${joint}": entity "${name}" has no rigidbody or collider`)
+    return entity
+  }
+
+  #bodyOf(entity: Stored): BodyState {
+    let body = this.#bodies.get(entity)
+    if (body === undefined) {
+      body = newBody(entity)
+      this.#bodies.set(entity, body)
+    }
+    return body
+  }
+
+  // Takes the bodies' poses as each joint's rest pose, once start has run.
+  link(): void {
+    if (this.#linked) return
+    this.#linked = true
+    for (const joint of this.#jointList) this.#syncJoint(joint)
+    for (const joint of this.#jointList) capture(joint)
+  }
+
+  #syncJoint(joint: Joint<BodyState>): void {
+    this.#sync(joint.a, true)
+    if (joint.b !== undefined) this.#sync(joint.b, true)
+  }
+
+  #jointState(joint: Joint<BodyState>): JointState {
+    const world = this
+    const check = (what: string) => {
+      if (!isOpen(joint.a.entity)) throw new GameError(`joint "${joint.name}" is read-only here; only start and update change ${what}`)
+    }
+    const number = (value: unknown, what: string): number => {
+      if (typeof value !== 'number' || !Number.isFinite(value)) throw new GameError(`joint "${joint.name}": ${what} must be a finite number, got ${show(value)}`)
+      return value
+    }
+    return Object.freeze({
+      kind: joint.init.kind,
+      get enabled() {
+        return joint.enabled
+      },
+      set enabled(value: boolean) {
+        check('it')
+        if (typeof value !== 'boolean') throw new GameError(`joint "${joint.name}": enabled must be true or false, got ${show(value)}`)
+        if (value === joint.enabled) return
+        joint.enabled = value
+        joint.cache.fill(0)
+        world.#wakeJoint(joint)
+      },
+      get motorSpeed() {
+        return joint.motorSpeed
+      },
+      set motorSpeed(value: number) {
+        check('its motor')
+        if (joint.init.kind !== 'hinge') throw new GameError(`joint "${joint.name}" is a ${joint.init.kind} joint; only a hinge has a motor`)
+        joint.motorSpeed = number(value, 'motorSpeed')
+        world.#wakeJoint(joint)
+      },
+      get motorTorque() {
+        return joint.motorTorque
+      },
+      set motorTorque(value: number) {
+        check('its motor')
+        if (joint.init.kind !== 'hinge') throw new GameError(`joint "${joint.name}" is a ${joint.init.kind} joint; only a hinge has a motor`)
+        joint.motorTorque = Math.max(0, number(value, 'motorTorque'))
+        world.#wakeJoint(joint)
+      },
+      get angle() {
+        return joint.angle + 0
+      },
+      get swing() {
+        return joint.swing + 0
+      },
+      get twist() {
+        return joint.twist + 0
+      },
+      get reaction() {
+        return pt(joint.reaction[0] + 0, joint.reaction[1] + 0, joint.reaction[2] + 0)
+      },
+      relink: () => {
+        check('it')
+        world.#syncJoint(joint)
+        capture(joint)
+        world.#wakeJoint(joint)
+      },
+    })
+  }
+
+  #wakeJoint(joint: Joint<BodyState>): void {
+    this.#wake(joint.a)
+    if (joint.b !== undefined) this.#wake(joint.b)
+  }
+
+  #wake(b: BodyState): void {
+    b.asleep = false
+    b.still = 0
+  }
+
+  applyForce(ref: EntityRef, force: Point3, at?: Point3): void {
     const entity = this.#resolveBody(ref, 'applyForce')
     const f = checkVec3(force, 'force')
+    const p = at === undefined ? undefined : checkVec3(at, 'at')
     const cur = this.#forces.get(entity)
     if (cur) {
       cur[0] += f.x
@@ -151,20 +608,105 @@ export class PhysicsWorld {
     } else {
       this.#forces.set(entity, [f.x, f.y, f.z])
     }
+    if (p !== undefined && entity.engine.rigidbody === 'dynamic' && !entity.engine.lockRotation) {
+      const body = this.#bodyOf(entity)
+      this.#sync(body, false)
+      const rx = p.x - body.cx
+      const ry = p.y - body.cy
+      const rz = p.z - body.cz
+      this.#addTorque(entity, ry * f.z - rz * f.y, rz * f.x - rx * f.z, rx * f.y - ry * f.x)
+    }
+    this.#wakeEntity(entity)
   }
 
-  applyImpulse(ref: EntityRef, impulse: Point3): void {
+  applyTorque(ref: EntityRef, torque: Point3): void {
+    const entity = this.#resolveBody(ref, 'applyTorque')
+    const t = checkVec3(torque, 'torque')
+    if (entity.engine.rigidbody !== 'dynamic' || entity.engine.lockRotation) return
+    this.#addTorque(entity, t.x, t.y, t.z)
+    this.#wakeEntity(entity)
+  }
+
+  #addTorque(entity: Stored, x: number, y: number, z: number): void {
+    const cur = this.#torques.get(entity)
+    if (cur) {
+      cur[0] += x
+      cur[1] += y
+      cur[2] += z
+    } else {
+      this.#torques.set(entity, [x, y, z])
+    }
+  }
+
+  #wakeEntity(entity: Stored): void {
+    const body = this.#bodies.get(entity)
+    if (body !== undefined) this.#wake(body)
+  }
+
+  applyImpulse(ref: EntityRef, impulse: Point3, at?: Point3): void {
     const entity = this.#resolveBody(ref, 'applyImpulse')
     const j = checkVec3(impulse, 'impulse')
+    const p = at === undefined ? undefined : checkVec3(at, 'at')
     const e = entity.engine
     if (e.rigidbody !== 'dynamic') return
     const invMass = 1 / e.mass
     if (!e.lockPositionX) e.vx += j.x * invMass
     if (!e.lockPositionY) e.vy += j.y * invMass
     if (!e.lockPositionZ) e.vz += j.z * invMass
+    this.#wakeEntity(entity)
+    if (p === undefined || e.lockRotation) return
+    const body = this.#bodyOf(entity)
+    this.#sync(body, false)
+    body.vx = e.vx
+    body.vy = e.vy
+    body.vz = e.vz
+    const rx = p.x - body.cx
+    const ry = p.y - body.cy
+    const rz = p.z - body.cz
+    const tx = ry * j.z - rz * j.y
+    const ty = rz * j.x - rx * j.z
+    const tz = rx * j.y - ry * j.x
+    if (tx === 0 && ty === 0 && tz === 0) return
+    const dw = mulM3(body.invI, tx, ty, tz, [0, 0, 0])
+    body.wx += dw[0]
+    body.wy += dw[1]
+    body.wz += dw[2]
+    this.#writeRates(body)
   }
 
   step(dt: number): void {
+    this.#checkModels(false)
+    if (!this.#hasPhysics && this.#jointList.length === 0) {
+      this.#forces.clear()
+      return
+    }
+    this.link()
+    if (this.#legacy()) {
+      this.#torques.clear()
+      this.#legacyStep(dt)
+      return
+    }
+    this.#rigidStep(dt)
+  }
+
+  // Worlds whose dynamic bodies all lock their rotation, with no joints and no cylinder or capsule pairs, keep the linear solver.
+  #legacy(): boolean {
+    if (this.#jointList.length > 0) return false
+    let hasCylinder = false
+    let hasCapsule = false
+    let hasBox = false
+    for (const entity of this.#all) {
+      if (entity.owner !== undefined || !entity.hasPhysics) continue
+      const e = entity.engine
+      if (e.rigidbody === 'dynamic' && !e.lockRotation) return false
+      if (e.collider === 'cylinder') hasCylinder = true
+      else if (e.collider === 'capsule') hasCapsule = true
+      else if (e.collider === 'box') hasBox = true
+    }
+    return !(hasCylinder || (hasCapsule && hasBox))
+  }
+
+  #legacyStep(dt: number): void {
     if (!this.#hasPhysics) {
       this.#forces.clear()
       return
@@ -443,6 +985,646 @@ export class PhysicsWorld {
     this.#triggers = Object.freeze(triggersOut)
   }
 
+  // Imports the game's edits to the entity's fields into the body's solver state.
+  #sync(b: BodyState, reset: boolean): void {
+    const entity = b.entity
+    const e = entity.engine
+    const fresh = b.spawns !== entity.spawns.count || (e.visible && !b.seen)
+    if (fresh) {
+      this.#forget(b)
+      reset = true
+      b.spawns = entity.spawns.count
+    }
+    b.seen = e.visible
+    const dynamic = e.rigidbody === 'dynamic'
+    const turns = dynamic && !e.lockRotation
+    const poseChanged = !b.synced || e.x !== b.wxw.x || e.y !== b.wxw.y || e.z !== b.wxw.z || e.yaw !== b.wxw.yaw || e.pitch !== b.wxw.pitch || e.angle !== b.wxw.angle
+    const ratesChanged = !b.synced || e.vYaw !== b.wxw.vYaw || e.vPitch !== b.wxw.vPitch || e.vAngle !== b.wxw.vAngle
+    const key = `${e.mass}|${e.w}|${e.h}|${e.d}|${e.collider}|${e.model}|${e.colliderSize?.x}|${e.colliderSize?.y}|${e.colliderSize?.z}|${e.colliderOffset.x}|${e.colliderOffset.y}|${e.colliderOffset.z}|${e.rigidbody}|${e.lockRotation}|${e.lockRotationX}|${e.lockRotationY}|${e.lockRotationZ}|${e.lockPositionX}|${e.lockPositionY}|${e.lockPositionZ}|${e.gravityScale}|${e.trigger}`
+    const shapeChanged = key !== b.key
+    if (b.synced && (poseChanged || ratesChanged || shapeChanged || e.vx !== b.wxw.vx || e.vy !== b.wxw.vy || e.vz !== b.wxw.vz)) this.#wake(b)
+    b.dynamic = dynamic
+    b.turns = turns
+    b.lx = e.lockPositionX
+    b.ly = e.lockPositionY
+    b.lz = e.lockPositionZ
+    b.vx = e.vx
+    b.vy = e.vy
+    b.vz = e.vz
+    if (reset || poseChanged || shapeChanged) {
+      const center = centerOf(entity, this.#models)
+      b.ox = center[0]
+      b.oy = center[1]
+      b.oz = center[2]
+      b.q = [...quatOf(e)]
+      b.rot = matrixOf(e)
+      const r = b.rot
+      b.cx = e.x + r[0] * b.ox + r[1] * b.oy + r[2] * b.oz
+      b.cy = e.y + r[3] * b.ox + r[4] * b.oy + r[5] * b.oz
+      b.cz = e.z + r[6] * b.ox + r[7] * b.oy + r[8] * b.oz
+    }
+    if (reset || shapeChanged) {
+      b.key = key
+      const invMass = dynamic ? 1 / e.mass : 0
+      b.invMass = invMass
+      b.imx = e.lockPositionX ? 0 : invMass
+      b.imy = e.lockPositionY ? 0 : invMass
+      b.imz = e.lockPositionZ ? 0 : invMass
+      b.invILocal = dynamic && turns ? inverseInertia(shapeOfEntity(entity, this.#models), e.mass) : [0, 0, 0]
+    }
+    if (reset || ratesChanged || !b.synced) {
+      const w = ratesToWorld(e)
+      b.wx = turns ? w[0] : 0
+      b.wy = turns ? w[1] : 0
+      b.wz = turns ? w[2] : 0
+    }
+    if (!turns) {
+      b.wx = 0
+      b.wy = 0
+      b.wz = 0
+    }
+    this.#inertia(b)
+    b.synced = true
+    this.#remember(b)
+  }
+
+  #remember(b: BodyState): void {
+    const e = b.entity.engine
+    const w = b.wxw
+    w.x = e.x
+    w.y = e.y
+    w.z = e.z
+    w.yaw = e.yaw
+    w.pitch = e.pitch
+    w.angle = e.angle
+    w.vYaw = e.vYaw
+    w.vPitch = e.vPitch
+    w.vAngle = e.vAngle
+    w.vx = e.vx
+    w.vy = e.vy
+    w.vz = e.vz
+  }
+
+  // Clears what the solver kept for a body that starts a new life.
+  #forget(b: BodyState): void {
+    b.asleep = false
+    b.still = 0
+    b.synced = false
+    const order = b.entity.order
+    for (const key of [...this.#warm.keys()]) {
+      const [i, j] = key.split(':')
+      if (i === String(order) || j === String(order)) this.#warm.delete(key)
+    }
+    for (const joint of this.#jointList) if (joint.a === b || joint.b === b) joint.cache.fill(0)
+  }
+
+  #inertia(b: BodyState): void {
+    const e = b.entity.engine
+    const locked: (readonly [number, number, number])[] = []
+    if (b.turns && (e.lockRotationX || e.lockRotationY || e.lockRotationZ)) {
+      const cy = cos(e.yaw)
+      const sy = sin(e.yaw)
+      const cp = cos(e.pitch)
+      const sp = sin(e.pitch)
+      if (e.lockRotationY) locked.push([0, 1, 0])
+      if (e.lockRotationX) locked.push([cy, 0, 0 - sy])
+      if (e.lockRotationZ) locked.push([sy * cp, 0 - sp, cy * cp])
+    }
+    b.locked = locked
+    worldInertia(b, locked)
+    if (locked.length > 0) this.#holdLocks(b)
+  }
+
+  // Takes the locked directions out of a body's spin.
+  #holdLocks(b: BodyState): void {
+    for (const d of b.locked) {
+      const along = b.wx * d[0] + b.wy * d[1] + b.wz * d[2]
+      b.wx -= along * d[0]
+      b.wy -= along * d[1]
+      b.wz -= along * d[2]
+    }
+  }
+
+  #writeRates(b: BodyState): void {
+    const e = b.entity.engine
+    const rates = worldToRates(e, b.wx, b.wy, b.wz)
+    e.vYaw = rates[0] + 0
+    e.vPitch = rates[1] + 0
+    e.vAngle = rates[2] + 0
+    this.#remember(b)
+  }
+
+  #rigidStep(dt: number): void {
+    const all = this.#all
+    const bodies: BodyState[] = []
+    for (const entity of all) {
+      if (entity.owner !== undefined || !entity.hasPhysics) continue
+      const b = this.#bodyOf(entity)
+      if (!entity.engine.visible) {
+        if (b.seen) {
+          b.seen = false
+          // Whatever rested on it now has nothing under it.
+          for (const other of this.#bodies.values()) if (other.dynamic && other.touching.has(entity.order)) this.#wake(other)
+          for (const joint of this.#jointList) if (joint.a === b || joint.b === b) this.#wakeJoint(joint)
+        }
+        continue
+      }
+      this.#sync(b, false)
+      bodies.push(b)
+    }
+    // A collider turned off or into a trigger also wakes what touched it.
+    for (const b of bodies) {
+      const e = b.entity.engine
+      const solid = e.collider !== 'none' && !e.trigger
+      if (b.solid && !solid) for (const other of bodies) if (other.dynamic && other.touching.has(b.entity.order)) this.#wake(other)
+      b.solid = solid
+    }
+
+    // Kinematic motion since the last tick.
+    for (const b of bodies) {
+      const e = b.entity.engine
+      b.kvx = b.kvy = b.kvz = b.kwx = b.kwy = b.kwz = 0
+      if (e.rigidbody !== 'kinematic') {
+        this.#prevKinematic.delete(b.entity)
+        continue
+      }
+      const prev = b.kprev
+      if (prev !== undefined) {
+        const dx = e.x - prev.x
+        const dy = e.y - prev.y
+        const dz = e.z - prev.z
+        // Riders that lock rotation ride along as the linear solver carries them.
+        if (dx !== 0 || dy !== 0 || dz !== 0) {
+          for (const rider of bodies) {
+            const re = rider.entity.engine
+            if (re.rigidbody === 'dynamic' && re.lockRotation && re.grounded && re.groundedOn === b.entity.name) {
+              re.x += dx
+              re.y += dy
+              re.z += dz
+              rider.cx += dx
+              rider.cy += dy
+              rider.cz += dz
+            }
+          }
+        }
+        const cap = (v: number, most: number) => Math.max(0 - most, Math.min(most, v))
+        const qd = prev.q
+        const qc = b.q
+        // qc * conj(qd)
+        const nx = 0 - qd[0]
+        const ny = 0 - qd[1]
+        const nz = 0 - qd[2]
+        let dw = qc[3] * qd[3] - qc[0] * nx - qc[1] * ny - qc[2] * nz
+        let ex = qc[3] * nx + qc[0] * qd[3] + qc[1] * nz - qc[2] * ny
+        let ey = qc[3] * ny - qc[0] * nz + qc[1] * qd[3] + qc[2] * nx
+        let ez = qc[3] * nz + qc[0] * ny - qc[1] * nx + qc[2] * qd[3]
+        if (dw < 0) {
+          dw = 0 - dw
+          ex = 0 - ex
+          ey = 0 - ey
+          ez = 0 - ez
+        }
+        const s = Math.sqrt(ex * ex + ey * ey + ez * ez)
+        const turn = s > 1e-12 ? (2 * atan2(s, dw)) / s / dt : 0
+        const moved = dx !== 0 || dy !== 0 || dz !== 0 || turn !== 0
+        b.kvx = cap((b.cx - prev.cx) / dt, KINEMATIC_SPEED)
+        b.kvy = cap((b.cy - prev.cy) / dt, KINEMATIC_SPEED)
+        b.kvz = cap((b.cz - prev.cz) / dt, KINEMATIC_SPEED)
+        b.kwx = cap(ex * turn, KINEMATIC_SPIN)
+        b.kwy = cap(ey * turn, KINEMATIC_SPIN)
+        b.kwz = cap(ez * turn, KINEMATIC_SPIN)
+        if (moved) for (const other of bodies) if (other.dynamic && other.touching.has(b.entity.order)) this.#wake(other)
+      }
+      b.kprev = { x: e.x, y: e.y, z: e.z, cx: b.cx, cy: b.cy, cz: b.cz, q: [b.q[0], b.q[1], b.q[2], b.q[3]] }
+    }
+
+    // Pairs linked by a joint that does not collide.
+    this.#excluded.clear()
+    for (const joint of this.#jointList) {
+      if (!joint.enabled || joint.b === undefined || joint.init.collide === true) continue
+      const i = Math.min(joint.a.entity.order, joint.b.entity.order)
+      const j = Math.max(joint.a.entity.order, joint.b.entity.order)
+      this.#excluded.add(`${i}:${j}`)
+    }
+    const joints = this.#jointList.filter((j) => j.enabled && j.linked && j.a.entity.engine.visible && (j.b === undefined || j.b.entity.engine.visible))
+
+    // Gravity, forces, and torques wake.
+    for (const b of bodies) {
+      const e = b.entity.engine
+      if (e.rigidbody !== 'dynamic') continue
+      if (this.#forces.has(b.entity) || this.#torques.has(b.entity)) this.#wake(b)
+    }
+
+    const substeps = this.#jointList.length > 0 ? 2 : 1
+    const h = dt / substeps
+    const nowContacts = new Map<string, ContactEvent>()
+    const nowTriggers = new Map<string, TriggerEvent>()
+    const bounce = new Map<string, number>()
+    for (const b of bodies) {
+      const e = b.entity.engine
+      if (e.rigidbody === 'dynamic') {
+        if (!b.asleep) {
+          e.grounded = false
+          e.groundedOn = ''
+        }
+      }
+      b.touching.clear()
+    }
+
+    for (let sub = 0; sub < substeps; sub++) {
+      this.#integrate(bodies, h)
+      const pairs = this.#narrow(bodies, nowContacts, nowTriggers, bounce, sub === 0)
+      this.#islands(bodies, pairs, joints)
+      const active = pairs.filter((p) => p.solved)
+      const jointRows = joints.filter((j) => !j.a.asleep || (j.b !== undefined && !j.b.asleep && j.b.dynamic)).map((j) => ({ j, rows: prepare(j) }))
+      for (const p of active) warmContacts(p)
+      for (const { j, rows } of jointRows) warmStart(j, rows)
+      for (let iter = 0; iter < RIGID_ITERATIONS; iter++) {
+        for (const p of active) solveContactVelocity(p, false)
+        for (const p of active) solveContactVelocity(p, true)
+        for (const { j, rows } of jointRows) solveVelocity(j, rows, h)
+      }
+      for (const p of active) this.#warm.set(p.key, p.cache)
+      for (let pass = 0; pass < POSITION_PASSES; pass++) {
+        for (const p of active) this.#solveContactPosition(p)
+        for (const { j } of jointRows) solvePosition(j, this.#jointBias, 0.2, (b, x, y, z) => this.#turn(b as BodyState, x, y, z))
+      }
+      for (const b of bodies) {
+        if (!b.dynamic || !b.turns) continue
+        if (b.locked.length > 0) this.#holdLocks(b)
+        const w = Math.sqrt(b.wx * b.wx + b.wy * b.wy + b.wz * b.wz)
+        if (w > MAX_SPIN) {
+          const k = MAX_SPIN / w
+          b.wx *= k
+          b.wy *= k
+          b.wz *= k
+        }
+      }
+      if (sub === substeps - 1) {
+        for (const j of joints) {
+          const c = j.cache
+          const k = 1 / h
+          if (j.init.kind === 'distance') j.reaction = [c[0] * c[9] * k, c[0] * c[10] * k, c[0] * c[11] * k]
+          else j.reaction = [c[0] * k, c[1] * k, c[2] * k]
+        }
+      }
+    }
+    for (const j of this.#jointList) if (j.linked) measure(j)
+    for (const j of this.#jointList) if (!joints.includes(j)) j.cache.fill(0)
+    this.#forces.clear()
+    this.#torques.clear()
+
+    // Sleep whole islands once every body in them has been still long enough.
+    this.#sleep(bodies)
+
+    // Write the solver's state back to the entities.
+    for (const b of bodies) {
+      if (!b.dynamic) continue
+      const e = b.entity.engine
+      if (!b.asleep) {
+        const r = b.rot
+        e.x = b.cx - (r[0] * b.ox + r[1] * b.oy + r[2] * b.oz) + 0
+        e.y = b.cy - (r[3] * b.ox + r[4] * b.oy + r[5] * b.oz) + 0
+        e.z = b.cz - (r[6] * b.ox + r[7] * b.oy + r[8] * b.oz) + 0
+        e.vx = b.vx + 0
+        e.vy = b.vy + 0
+        e.vz = b.vz + 0
+        if (b.turns) {
+          const t = physicsTurn(b.rot, e)
+          e.yaw = t.yaw + 0
+          e.pitch = t.pitch + 0
+          e.angle = t.angle + 0
+          const rates = worldToRates(e, b.wx, b.wy, b.wz)
+          e.vYaw = rates[0] + 0
+          e.vPitch = rates[1] + 0
+          e.vAngle = rates[2] + 0
+        } else if (e.lockRotation) {
+          e.vYaw = 0
+          e.vPitch = 0
+          e.vAngle = 0
+        }
+      } else {
+        e.vx = 0
+        e.vy = 0
+        e.vz = 0
+        if (b.turns) {
+          e.vYaw = 0
+          e.vPitch = 0
+          e.vAngle = 0
+        }
+      }
+      this.#remember(b)
+    }
+    for (const b of bodies) if (!b.dynamic) this.#remember(b)
+
+    const contactsOut: ContactEvent[] = [...nowContacts.values()]
+    for (const [key, prev] of this.#prevContacts) {
+      if (!nowContacts.has(key)) contactsOut.push(Object.freeze({ phase: 'exit', a: prev.a, b: prev.b, normal: ZERO3, point: ZERO3, depth: 0 }))
+    }
+    const triggersOut: TriggerEvent[] = [...nowTriggers.values()]
+    for (const [key, prev] of this.#prevTriggers) {
+      if (!nowTriggers.has(key)) triggersOut.push(Object.freeze({ phase: 'exit', trigger: prev.trigger, other: prev.other }))
+    }
+    for (const key of [...this.#warm.keys()]) if (!nowContacts.has(key)) this.#warm.delete(key)
+    this.#slept = nowContacts
+    this.#prevContacts = new Map([...nowContacts.entries()].map(([k, v]) => [k, { a: v.a, b: v.b }]))
+    this.#prevTriggers = new Map([...nowTriggers.entries()].map(([k, v]) => [k, { trigger: v.trigger, other: v.other }]))
+    this.#contacts = Object.freeze(contactsOut)
+    this.#triggers = Object.freeze(triggersOut)
+  }
+
+  #integrate(bodies: readonly BodyState[], h: number): void {
+    const g = this.#gravity
+    for (const b of bodies) {
+      if (!b.dynamic || b.asleep) continue
+      const e = b.entity.engine
+      const force = this.#forces.get(b.entity)
+      const ax = g.x * e.gravityScale + (force ? force[0] * b.invMass : 0)
+      const ay = g.y * e.gravityScale + (force ? force[1] * b.invMass : 0)
+      const az = g.z * e.gravityScale + (force ? force[2] * b.invMass : 0)
+      if (b.lx) b.vx = 0
+      else b.vx += ax * h
+      if (b.ly) b.vy = 0
+      else b.vy += ay * h
+      if (b.lz) b.vz = 0
+      else b.vz += az * h
+      if (e.linearDrag > 0) {
+        const damp = 1 / (1 + e.linearDrag * h)
+        b.vx *= damp
+        b.vy *= damp
+        b.vz *= damp
+      }
+      b.cx += b.vx * h
+      b.cy += b.vy * h
+      b.cz += b.vz * h
+      if (!b.turns) continue
+      const torque = this.#torques.get(b.entity)
+      if (torque !== undefined) {
+        const dw = mulM3(b.invI, torque[0] * h, torque[1] * h, torque[2] * h, [0, 0, 0])
+        b.wx += dw[0]
+        b.wy += dw[1]
+        b.wz += dw[2]
+      }
+      if (e.angularDrag > 0) {
+        const damp = 1 / (1 + e.angularDrag * h)
+        b.wx *= damp
+        b.wy *= damp
+        b.wz *= damp
+      }
+      this.#turn(b, b.wx * h, b.wy * h, b.wz * h)
+    }
+  }
+
+  // Turns a body about its center of mass by a rotation vector.
+  #turn(b: BodyState, x: number, y: number, z: number): void {
+    const angle = Math.sqrt(x * x + y * y + z * z)
+    if (angle === 0) return
+    const half = angle / 2
+    const s = sin(half) / angle
+    const dx = x * s
+    const dy = y * s
+    const dz = z * s
+    const dw = cos(half)
+    const [qx, qy, qz, qw] = b.q
+    let nx = dw * qx + dx * qw + dy * qz - dz * qy
+    let ny = dw * qy - dx * qz + dy * qw + dz * qx
+    let nz = dw * qz + dx * qy - dy * qx + dz * qw
+    let nw = dw * qw - dx * qx - dy * qy - dz * qz
+    const len = Math.sqrt(nx * nx + ny * ny + nz * nz + nw * nw)
+    nx /= len
+    ny /= len
+    nz /= len
+    nw /= len
+    b.q[0] = nx
+    b.q[1] = ny
+    b.q[2] = nz
+    b.q[3] = nw
+    b.rot = matrixOfQuat(b.q)
+    worldInertia(b, b.locked)
+  }
+
+  #shapeOf(b: BodyState): WorldShape {
+    return shapeOfBody(b, this.#models)
+  }
+
+  #narrow(
+    bodies: readonly BodyState[],
+    nowContacts: Map<string, ContactEvent>,
+    nowTriggers: Map<string, TriggerEvent>,
+    bounce: Map<string, number>,
+    first: boolean,
+  ): Pair[] {
+    const shapes = bodies.map((b) => (b.entity.engine.collider === 'none' ? undefined : this.#shapeOf(b)))
+    const pairs: Pair[] = []
+    for (let i = 0; i < bodies.length; i++) {
+      const a = bodies[i]
+      const sa = shapes[i]
+      if (sa === undefined) continue
+      const ea = a.entity.engine
+      for (let j = i + 1; j < bodies.length; j++) {
+        const b = bodies[j]
+        const sb = shapes[j]
+        if (sb === undefined) continue
+        const eb = b.entity.engine
+        if (!layersMatch(ea.layer, ea.mask, eb.layer, eb.mask)) continue
+        const key = `${a.entity.order}:${b.entity.order}`
+        if (this.#excluded.has(key)) continue
+        if (!aabbOverlap(sa.aabb, sb.aabb)) continue
+        const trigger = ea.trigger || eb.trigger
+        if (!trigger && !a.dynamic && !b.dynamic && ea.rigidbody !== 'kinematic' && eb.rigidbody !== 'kinematic') continue
+        // Two sleeping bodies keep the contact they slept with.
+        if (!trigger && a.asleep && b.asleep) {
+          const kept = this.#slept.get(key)
+          if (kept !== undefined && this.#prevContacts.has(key)) {
+            a.touching.add(b.entity.order)
+            b.touching.add(a.entity.order)
+            if (!nowContacts.has(key)) nowContacts.set(key, Object.freeze({ ...kept, phase: 'stay' }))
+          }
+          continue
+        }
+        const hit = collide(sa, sb)
+        if (hit === null) continue
+        if (trigger) {
+          if (ea.trigger) {
+            const k = `${a.entity.order}>${b.entity.order}`
+            if (!nowTriggers.has(k)) nowTriggers.set(k, Object.freeze({ phase: this.#prevTriggers.has(k) ? 'stay' : 'enter', trigger: a.entity.name, other: b.entity.name }))
+          }
+          if (eb.trigger) {
+            const k = `${b.entity.order}>${a.entity.order}`
+            if (!nowTriggers.has(k)) nowTriggers.set(k, Object.freeze({ phase: this.#prevTriggers.has(k) ? 'stay' : 'enter', trigger: b.entity.name, other: a.entity.name }))
+          }
+          continue
+        }
+        a.touching.add(b.entity.order)
+        b.touching.add(a.entity.order)
+        if (!a.dynamic && !b.dynamic) {
+          nowContacts.set(key, Object.freeze({ phase: this.#prevContacts.has(key) ? 'stay' : 'enter', a: a.entity.name, b: b.entity.name, normal: pt(hit.nx, hit.ny, hit.nz), point: pt(hit.px, hit.py, hit.pz), depth: hit.depth }))
+          continue
+        }
+        if (a.asleep || b.asleep) {
+          const m = manifoldOf(sa, sb, hit)
+          const deep = deepest(m)
+          nowContacts.set(key, Object.freeze({ phase: this.#prevContacts.has(key) ? 'stay' : 'enter', a: a.entity.name, b: b.entity.name, normal: pt(m.nx, m.ny, m.nz), point: pt(deep.px, deep.py, deep.pz), depth: m.depth }))
+          pairs.push({ key, a, b, manifold: m, cache: new Map(), points: [], solved: false, nx: m.nx, ny: m.ny, nz: m.nz, mu: 0 })
+          continue
+        }
+        const m = manifoldOf(sa, sb, hit)
+        const deep = deepest(m)
+        nowContacts.set(key, Object.freeze({ phase: this.#prevContacts.has(key) ? 'stay' : 'enter', a: a.entity.name, b: b.entity.name, normal: pt(m.nx, m.ny, m.nz), point: pt(deep.px, deep.py, deep.pz), depth: m.depth }))
+        if (a.dynamic && m.ny > GROUND_THRESHOLD) {
+          ea.grounded = true
+          ea.groundedOn = b.entity.name
+        }
+        if (b.dynamic && 0 - m.ny > GROUND_THRESHOLD) {
+          eb.grounded = true
+          eb.groundedOn = a.entity.name
+        }
+        pairs.push(this.#pair(key, a, b, m, bounce, first))
+      }
+    }
+    return pairs
+  }
+
+  #pair(key: string, a: BodyState, b: BodyState, m: ManifoldShape, bounce: Map<string, number>, first: boolean): Pair {
+    const ea = a.entity.engine
+    const eb = b.entity.engine
+    const mu = Math.sqrt(ea.friction * eb.friction)
+    const old = this.#warm.get(key)
+    const cache: WarmCache = new Map()
+    const [t1, t2] = tangents(m.nx, m.ny, m.nz)
+    const kinematic = a.turns || b.turns
+    const points: SolvePoint[] = m.points.map((p) => {
+      const rA: Vec3 = [p.px - a.cx, p.py - a.cy, p.pz - a.cz]
+      const rB: Vec3 = [p.px - b.cx, p.py - b.cy, p.pz - b.cz]
+      const kN = effective(a, m.nx, m.ny, m.nz, rA[0], rA[1], rA[2]) + effective(b, m.nx, m.ny, m.nz, rB[0], rB[1], rB[2])
+      const k1 = effective(a, t1[0], t1[1], t1[2], rA[0], rA[1], rA[2]) + effective(b, t1[0], t1[1], t1[2], rB[0], rB[1], rB[2])
+      const k2 = effective(a, t2[0], t2[1], t2[2], rA[0], rA[1], rA[2]) + effective(b, t2[0], t2[1], t2[2], rB[0], rB[1], rB[2])
+      const prev = old?.get(p.id)
+      const imp = prev === undefined ? [0, 0, 0] : [prev[0], prev[1], prev[2]]
+      cache.set(p.id, imp)
+      const bkey = `${key}:${p.id}`
+      let bias = bounce.get(bkey) ?? 0
+      if (first) {
+        const va = pointVelocity(a, rA[0], rA[1], rA[2], [0, 0, 0], kinematic)
+        const vb = pointVelocity(b, rB[0], rB[1], rB[2], [0, 0, 0], kinematic)
+        const vn = (va[0] - vb[0]) * m.nx + (va[1] - vb[1]) * m.ny + (va[2] - vb[2]) * m.nz
+        const rest = Math.max(ea.bounce, eb.bounce)
+        bias = vn < 0 - BOUNCE_THRESHOLD ? rest * 0 - rest * vn : 0
+        bounce.set(bkey, bias)
+      }
+      return {
+        rA,
+        rB,
+        lA: toLocal(a.rot, rA),
+        lB: toLocal(b.rot, rB),
+        depth: p.depth,
+        mN: kN > 0 ? 1 / kN : 0,
+        m1: k1 > 0 ? 1 / k1 : 0,
+        m2: k2 > 0 ? 1 / k2 : 0,
+        bias,
+        imp,
+      }
+    })
+    return { key, a, b, manifold: m, cache, points, solved: true, nx: m.nx, ny: m.ny, nz: m.nz, mu, t1, t2, kinematic }
+  }
+
+  // Wakes sleeping bodies that touch an awake moving body or share a joint with one, and links bodies into islands.
+  #islands(bodies: readonly BodyState[], pairs: Pair[], joints: readonly Joint<BodyState>[]): void {
+    const parent = new Map<BodyState, BodyState>()
+    const find = (x: BodyState): BodyState => {
+      let r = x
+      while (parent.get(r) !== undefined && parent.get(r) !== r) r = parent.get(r) as BodyState
+      return r
+    }
+    const union = (x: BodyState, y: BodyState) => {
+      const rx = find(x)
+      const ry = find(y)
+      if (rx !== ry) parent.set(rx, ry)
+    }
+    for (const b of bodies) if (b.dynamic) parent.set(b, b)
+    for (const p of pairs) if (p.a.dynamic && p.b.dynamic) union(p.a, p.b)
+    for (const j of joints) if (j.b !== undefined && j.a.dynamic && j.b.dynamic) union(j.a as BodyState, j.b as BodyState)
+    for (const b of bodies) if (b.dynamic) b.island = find(b)
+    const awake = new Set<BodyState>()
+    for (const b of bodies) {
+      if (!b.dynamic) continue
+      const moving = !b.asleep && (b.vx * b.vx + b.vy * b.vy + b.vz * b.vz > SLEEP_SPEED * SLEEP_SPEED || b.wx * b.wx + b.wy * b.wy + b.wz * b.wz > SLEEP_SPIN * SLEEP_SPIN)
+      if (moving || (!b.asleep && !b.turns)) awake.add(b.island)
+    }
+    // A kinematic body that moves wakes what it touches.
+    for (const b of bodies) {
+      if (b.dynamic || b.entity.engine.rigidbody !== 'kinematic') continue
+      const moving = b.kvx !== 0 || b.kvy !== 0 || b.kvz !== 0 || b.kwx !== 0 || b.kwy !== 0 || b.kwz !== 0
+      if (!moving) continue
+      for (const other of bodies) if (other.dynamic && other.touching.has(b.entity.order)) awake.add(other.island)
+    }
+    for (const b of bodies) {
+      if (b.dynamic && b.asleep && awake.has(b.island)) this.#wake(b)
+    }
+    for (let i = 0; i < pairs.length; i++) {
+      const p = pairs[i]
+      if (!p.solved && !p.a.asleep && !p.b.asleep) pairs[i] = this.#pair(p.key, p.a, p.b, p.manifold, new Map(), true)
+      else if (p.solved && (p.a.asleep || p.b.asleep)) p.solved = false
+    }
+  }
+
+  #sleep(bodies: readonly BodyState[]): void {
+    const sleepy = new Map<BodyState, boolean>()
+    for (const b of bodies) {
+      if (!b.dynamic) continue
+      if (!b.asleep) {
+        const still = b.vx * b.vx + b.vy * b.vy + b.vz * b.vz < SLEEP_SPEED * SLEEP_SPEED && b.wx * b.wx + b.wy * b.wy + b.wz * b.wz < SLEEP_SPIN * SLEEP_SPIN
+        b.still = still && b.turns ? b.still + 1 : 0
+      }
+      const ok = b.turns && (b.asleep || b.still >= SLEEP_TICKS)
+      sleepy.set(b.island, (sleepy.get(b.island) ?? true) && ok)
+    }
+    for (const b of bodies) {
+      if (!b.dynamic || b.asleep) continue
+      if (sleepy.get(b.island) === true) {
+        b.asleep = true
+        b.vx = b.vy = b.vz = 0
+        b.wx = b.wy = b.wz = 0
+        this.#writeRest(b)
+      }
+    }
+  }
+
+  #writeRest(b: BodyState): void {
+    const e = b.entity.engine
+    const r = b.rot
+    e.x = b.cx - (r[0] * b.ox + r[1] * b.oy + r[2] * b.oz) + 0
+    e.y = b.cy - (r[3] * b.ox + r[4] * b.oy + r[5] * b.oz) + 0
+    e.z = b.cz - (r[6] * b.ox + r[7] * b.oy + r[8] * b.oz) + 0
+    if (b.turns) {
+      const t = physicsTurn(b.rot, e)
+      e.yaw = t.yaw + 0
+      e.pitch = t.pitch + 0
+      e.angle = t.angle + 0
+    }
+  }
+
+  // One nonlinear Gauss-Seidel pass over a contact: pushes each point out along the normal from where the bodies now are.
+  #solveContactPosition(p: Pair): void {
+    const { a, b } = p
+    const n = [p.nx, p.ny, p.nz]
+    for (const c of p.points) {
+      const rA = toWorld(a.rot, c.lA)
+      const rB = toWorld(b.rot, c.lB)
+      const dx = a.cx + rA[0] - (b.cx + rB[0])
+      const dy = a.cy + rA[1] - (b.cy + rB[1])
+      const dz = a.cz + rA[2] - (b.cz + rB[2])
+      const depth = c.depth - (dx * n[0] + dy * n[1] + dz * n[2])
+      const err = Math.max(0, Math.min(MAX_CORRECTION, depth - PENETRATION_SLOP)) * POSITION_BIAS
+      if (err <= 0) continue
+      const k = effective(a, n[0], n[1], n[2], rA[0], rA[1], rA[2]) + effective(b, n[0], n[1], n[2], rB[0], rB[1], rB[2])
+      if (k <= 1e-12) continue
+      const j = err / k
+      moveBy(a, n[0] * j, n[1] * j, n[2] * j, rA, (body, x, y, z) => this.#turn(body as BodyState, x, y, z))
+      moveBy(b, 0 - n[0] * j, 0 - n[1] * j, 0 - n[2] * j, rB, (body, x, y, z) => this.#turn(body as BodyState, x, y, z))
+    }
+  }
+
   overlap(query: QueryShape, options?: QueryOptions): readonly OverlapHit[] {
     const qShape = shapeOfQuery(query)
     const hits: OverlapHit[] = []
@@ -544,6 +1726,7 @@ export class PhysicsWorld {
         : origin
     const limit = eye.lens === 'orthographic' ? maxDist * 2 : maxDist
     const includeNonColliders = options?.includeNonColliders ?? false
+    this.#checkModels(includeNonColliders)
     const candidates = this.#queryCandidates(options, includeNonColliders)
     const hits = raycastCandidates(start, direction.x, direction.y, direction.z, limit, candidates, this.#models, !includeNonColliders)
     return hits[0] ?? null
@@ -572,6 +1755,7 @@ export class PhysicsWorld {
   }
 
   #queryCandidates(options: QueryOptions | undefined, includeNonColliders: boolean): Stored[] {
+    this.#checkModels(includeNonColliders)
     const mask = options?.mask ?? 0xffffffff
     const includeTriggers = options?.includeTriggers ?? false
     const ignoreSet = new Set<string>()
@@ -621,13 +1805,37 @@ function aabbOverlap(a: Aabb, b: Aabb): boolean {
   return a.minX <= b.maxX && a.maxX >= b.minX && a.minY <= b.maxY && a.maxY >= b.minY && a.minZ <= b.maxZ && a.maxZ >= b.minZ
 }
 
+// The collider's center in the entity's frame: colliderOffset, plus the model's bounds center when the collider takes the model's size.
+function centerOf(entity: Stored, models: Models | undefined): [number, number, number] {
+  const e = entity.engine
+  const off = e.colliderOffset
+  if (entity.kind === 'model' && !(entity.hasPhysics && e.colliderSize !== null)) {
+    const info = models?.[e.model]
+    if (info && (info.bounds.size.x > 0 || info.bounds.size.y > 0 || info.bounds.size.z > 0)) {
+      const { min, max } = info.bounds
+      return [off.x + ((min.x + max.x) / 2) * e.w, off.y + ((min.y + max.y) / 2) * e.h, off.z + ((min.z + max.z) / 2) * e.d]
+    }
+  }
+  return [off.x, off.y, off.z]
+}
+
 function shapeOfEntity(entity: Stored, models: Models | undefined): WorldShape {
   const e = entity.engine
   const rot = matrixOf(e)
-  const off = e.colliderOffset
-  const cx = e.x + rot[0] * off.x + rot[1] * off.y + rot[2] * off.z
-  const cy = e.y + rot[3] * off.x + rot[4] * off.y + rot[5] * off.z
-  const cz = e.z + rot[6] * off.x + rot[7] * off.y + rot[8] * off.z
+  const off = centerOf(entity, models)
+  const cx = e.x + rot[0] * off[0] + rot[1] * off[1] + rot[2] * off[2]
+  const cy = e.y + rot[3] * off[0] + rot[4] * off[1] + rot[5] * off[2]
+  const cz = e.z + rot[6] * off[0] + rot[7] * off[1] + rot[8] * off[2]
+  return shapeAt(entity, models, cx, cy, cz, rot)
+}
+
+// The shape of a body where the solver has it.
+function shapeOfBody(b: BodyState, models: Models | undefined): WorldShape {
+  return shapeAt(b.entity, models, b.cx, b.cy, b.cz, b.rot)
+}
+
+function shapeAt(entity: Stored, models: Models | undefined, cx: number, cy: number, cz: number, rot: Mat3): WorldShape {
+  const e = entity.engine
 
   let w = e.w
   let h = e.h
@@ -776,31 +1984,31 @@ function collide(a: WorldShape, b: WorldShape): Manifold | null {
         case 'box':
           return boxBox(a, b)
         case 'capsule':
-          return flip(capsuleBox(b, a))
+          return convexHit(a, b)
         case 'cylinder':
-          return boxCylinder(a, b)
+          return convexHit(a, b)
       }
     case 'capsule':
       switch (b.kind) {
         case 'sphere':
           return flip(sphereCapsule(b, a))
         case 'box':
-          return capsuleBox(a, b)
+          return convexHit(a, b)
         case 'capsule':
           return capsuleCapsule(a, b)
         case 'cylinder':
-          return capsuleCylinder(a, b)
+          return convexHit(a, b)
       }
     case 'cylinder':
       switch (b.kind) {
         case 'sphere':
           return flip(sphereCylinder(b, a))
         case 'box':
-          return flip(boxCylinder(b, a))
+          return convexHit(a, b)
         case 'capsule':
-          return flip(capsuleCylinder(b, a))
+          return convexHit(a, b)
         case 'cylinder':
-          return cylinderCylinder(a, b)
+          return convexHit(a, b)
       }
   }
 }
@@ -969,37 +2177,6 @@ function sphereCapsule(s: SphereShape, c: CapsuleShape): Manifold | null {
   return sphereSphere(s, makeSphere(qx, qy, qz, c.r))
 }
 
-function capsuleBox(c: CapsuleShape, b: BoxShape): Manifold | null {
-  // Work in box local space. Find the point on the capsule segment closest to the box.
-  const r = b.rot
-  const dx = c.cx - b.cx
-  const dy = c.cy - b.cy
-  const dz = c.cz - b.cz
-  const lcx = r[0] * dx + r[3] * dy + r[6] * dz
-  const lcy = r[1] * dx + r[4] * dy + r[7] * dz
-  const lcz = r[2] * dx + r[5] * dy + r[8] * dz
-  const lax = r[0] * c.ax + r[3] * c.ay + r[6] * c.az
-  const lay = r[1] * c.ax + r[4] * c.ay + r[7] * c.az
-  const laz = r[2] * c.ax + r[5] * c.ay + r[8] * c.az
-
-  // Sample the segment at its closest projection to the box, plus refined endpoints.
-  // Project segment onto box by iteratively clamping segment point to box and box point to segment.
-  let t = clamp(-(lcx * lax + lcy * lay + lcz * laz), -c.halfSeg, c.halfSeg)
-  for (let i = 0; i < 3; i++) {
-    const sx = lcx + lax * t
-    const sy = lcy + lay * t
-    const sz = lcz + laz * t
-    const qx = clamp(sx, -b.hx, b.hx)
-    const qy = clamp(sy, -b.hy, b.hy)
-    const qz = clamp(sz, -b.hz, b.hz)
-    t = clamp((qx - lcx) * lax + (qy - lcy) * lay + (qz - lcz) * laz, -c.halfSeg, c.halfSeg)
-  }
-  const sx = c.cx + c.ax * t
-  const sy = c.cy + c.ay * t
-  const sz = c.cz + c.az * t
-  return sphereBox(makeSphere(sx, sy, sz, c.r), b)
-}
-
 function capsuleCapsule(a: CapsuleShape, b: CapsuleShape): Manifold | null {
   const p1x = a.cx - a.ax * a.halfSeg
   const p1y = a.cy - a.ay * a.halfSeg
@@ -1105,59 +2282,6 @@ function sphereCylinder(s: SphereShape, c: CylinderShape): Manifold | null {
   const py = c.cy + r[3] * qx + r[4] * qy + r[5] * qz
   const pz = c.cz + r[6] * qx + r[7] * qy + r[8] * qz
   return { nx, ny, nz, px, py, pz, depth }
-}
-
-function capsuleCylinder(cap: CapsuleShape, cyl: CylinderShape): Manifold | null {
-  // Approximate by sampling closest points along capsule segment against cylinder.
-  let best: Manifold | null = null
-  const samples = cap.halfSeg > 0 ? [-1, -0.5, 0, 0.5, 1] : [0]
-  for (const s of samples) {
-    const m = sphereCylinder(makeSphere(cap.cx + cap.ax * cap.halfSeg * s, cap.cy + cap.ay * cap.halfSeg * s, cap.cz + cap.az * cap.halfSeg * s, cap.r), cyl)
-    if (m !== null && (best === null || m.depth > best.depth)) best = m
-  }
-  return best
-}
-
-function boxCylinder(b: BoxShape, c: CylinderShape): Manifold | null {
-  // Closest point on box toward cylinder axis, then test as sphere/box against cylinder.
-  const rb = b.rot
-  const dx = c.cx - b.cx
-  const dy = c.cy - b.cy
-  const dz = c.cz - b.cz
-  const lx = clamp(rb[0] * dx + rb[3] * dy + rb[6] * dz, -b.hx, b.hx)
-  const ly = clamp(rb[1] * dx + rb[4] * dy + rb[7] * dz, -b.hy, b.hy)
-  const lz = clamp(rb[2] * dx + rb[5] * dy + rb[8] * dz, -b.hz, b.hz)
-  const qx = b.cx + rb[0] * lx + rb[1] * ly + rb[2] * lz
-  const qy = b.cy + rb[3] * lx + rb[4] * ly + rb[5] * lz
-  const qz = b.cz + rb[6] * lx + rb[7] * ly + rb[8] * lz
-  const m = sphereCylinder(makeSphere(qx, qy, qz, 1e-4), c)
-  if (m !== null) return m
-  // Also test cylinder center projected onto box.
-  return flip(sphereBox(makeSphere(c.cx, c.cy, c.cz, Math.min(c.r, c.halfH)), b))
-}
-
-function cylinderCylinder(a: CylinderShape, b: CylinderShape): Manifold | null {
-  // Upright cylinders are the common case: exact radial + vertical overlap.
-  if (Math.abs(a.ay) > 0.999 && Math.abs(b.ay) > 0.999) {
-    const dx = a.cx - b.cx
-    const dy = a.cy - b.cy
-    const dz = a.cz - b.cz
-    const penY = a.halfH + b.halfH - Math.abs(dy)
-    if (penY <= 0) return null
-    const radSq = dx * dx + dz * dz
-    const sumR = a.r + b.r
-    if (radSq >= sumR * sumR) return null
-    const rad = Math.sqrt(radSq)
-    const penR = sumR - rad
-    if (penY <= penR) {
-      const ny = dy >= 0 ? 1 : -1
-      return { nx: 0, ny, nz: 0, px: (a.cx + b.cx) * 0.5, py: b.cy + ny * b.halfH, pz: (a.cz + b.cz) * 0.5, depth: penY }
-    }
-    const nx = rad > EPSILON ? dx / rad : 1
-    const nz = rad > EPSILON ? dz / rad : 0
-    return { nx, ny: 0, nz, px: b.cx + nx * b.r, py: (a.cy + b.cy) * 0.5, pz: b.cz + nz * b.r, depth: penR }
-  }
-  return capsuleCylinder(makeCapsule(a.cx, a.cy, a.cz, a.r, Math.max(0, a.halfH - a.r), a.rot), b)
 }
 
 function raycastCandidates(

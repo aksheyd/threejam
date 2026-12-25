@@ -1,17 +1,18 @@
 import { ChildProcess, spawn, type ChildProcessWithoutNullStreams } from 'node:child_process'
 import { subscribe } from 'node:diagnostics_channel'
 import { setMaxListeners } from 'node:events'
-import { accessSync, closeSync, constants, existsSync, mkdtempSync, openSync, readFileSync, readSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { accessSync, closeSync, constants, existsSync, mkdtempSync, openSync, readFileSync, readSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { SourceMap } from 'node:module'
 import { availableParallelism, constants as osConstants, tmpdir, totalmem } from 'node:os'
 import { basename, delimiter, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { getSystemErrorMap } from 'node:util'
 import * as esbuild from 'esbuild'
-import { FILE_HEAD, fileProblem, isImageFile, isModelFile, isSoundFile } from './assets.ts'
+import { FILE_HEAD, fileProblem, isModelFile, isSoundFile } from './assets.ts'
 import { confinePlugin, confineRoots, real, within } from './confine.ts'
+import { assetsIn, modelsIn } from './folder.ts'
 import { BrowserError, BuildError, GameError, IoError, RunError, UsageError, show, type Phase } from './errors.ts'
-import { glbProblem, modelInfoOf, type ModelInfo, type Models } from './glb.ts'
+import { glbProblem } from './glb.ts'
 import { ENGINE, NAME, ROOT, TYPES, engineFile, manifestsAbove } from './package.ts'
 import { SANDBOX, type Failure, type Place, type Reply, type Request, type Stage, type Thrown } from './sandbox.ts'
 import type { LogEntry, Snapshot, SoundEntry } from './types.ts'
@@ -64,26 +65,7 @@ export function named(path: string): string {
   return isAbsolute(path) ? absolute : `${path === '' ? '""' : path.replaceAll(sep, '/')} (${absolute})`
 }
 
-// Sorted, since folders list their files in a different order on each OS.
-export function assetsIn(folder: string): string[] {
-  const files = readdirSync(folder, { withFileTypes: true }).filter((entry) => entry.isFile() && (isImageFile(entry.name) || isSoundFile(entry.name) || isModelFile(entry.name)))
-  return files.map((entry) => entry.name).sort()
-}
-
-// Parses GLB metadata for every model file in the game's folder; invalid files are skipped here so checkAssets reports them clearly.
-export function modelsIn(folder: string, assets: readonly string[]): Models {
-  const out: Record<string, ModelInfo> = {}
-  for (const name of assets) {
-    if (!isModelFile(name)) continue
-    try {
-      const bytes = readFileSync(join(folder, name))
-      out[name] = modelInfoOf(name, bytes)
-    } catch {
-      // Invalid or unreadable GLB files are reported by checkAssets.
-    }
-  }
-  return Object.freeze(out)
-}
+export { assetsIn, modelsIn }
 
 // The page loads every image, sound, and model file in the game's folder, so check refuses one that can't be read, then names every one that isn't valid.
 export function checkAssets(folder: string): void {

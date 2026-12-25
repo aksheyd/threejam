@@ -304,7 +304,7 @@ export class View {
         }
       })
       const mixer = new THREE.AnimationMixer(root)
-      inst = { modelName: drawable.model, root, mixer, clips: loaded.animations, actions: new Map(), activeClip: -1, tint: '#ffffff', opacity: 1 }
+      inst = { modelName: drawable.model, root, mixer, clips: loaded.clipsFor(root), actions: new Map(), activeClip: -1, tint: '#ffffff', opacity: 1 }
       this.#modelInstances.set(drawable.name, inst)
       this.#modelRoots.set(drawable.name, root)
     }

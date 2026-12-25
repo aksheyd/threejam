@@ -67,6 +67,33 @@ interface GlbAccessor {
   readonly type?: string
   readonly min?: readonly number[]
   readonly max?: readonly number[]
+  readonly normalized?: boolean
+  readonly sparse?: {
+    readonly count?: number
+    readonly indices?: { readonly bufferView?: number; readonly byteOffset?: number; readonly componentType?: number }
+    readonly values?: { readonly bufferView?: number; readonly byteOffset?: number }
+  }
+}
+
+export type { GlbAccessor }
+
+export const COMPONENT_SIZES: Readonly<Record<number, number>> = {
+  5120: 1, // BYTE
+  5121: 1, // UNSIGNED_BYTE
+  5122: 2, // SHORT
+  5123: 2, // UNSIGNED_SHORT
+  5125: 4, // UNSIGNED_INT
+  5126: 4, // FLOAT
+}
+
+export const TYPE_COMPONENTS: Readonly<Record<string, number>> = {
+  SCALAR: 1,
+  VEC2: 2,
+  VEC3: 3,
+  VEC4: 4,
+  MAT2: 4,
+  MAT3: 9,
+  MAT4: 16,
 }
 
 interface GlbImage {
@@ -76,7 +103,8 @@ interface GlbImage {
 }
 
 interface GlbMesh {
-  readonly primitives?: readonly { readonly attributes?: Readonly<Record<string, number>> }[]
+  readonly primitives?: readonly { readonly attributes?: Readonly<Record<string, number>>; readonly targets?: readonly Readonly<Record<string, number>>[] }[]
+  readonly weights?: readonly number[]
 }
 
 interface GlbNode {
@@ -100,7 +128,7 @@ interface GlbSkin {
 
 interface GlbAnimation {
   readonly name?: string
-  readonly samplers?: readonly { readonly input?: number; readonly output?: number }[]
+  readonly samplers?: readonly { readonly input?: number; readonly output?: number; readonly interpolation?: string }[]
   readonly channels?: readonly { readonly sampler?: number; readonly target?: { readonly node?: number; readonly path?: string } }[]
 }
 
@@ -162,8 +190,9 @@ export function parseGlb(name: string, bytes: Uint8Array): ParsedGlb {
   const doc = parsed as GlbDocument
   validateSelfContained(where, doc, binBytes)
   const bin = binBytes ?? new Uint8Array(0)
+  validateAccessors(where, doc, bin)
   const animations = readAnimations(where, doc, bin)
-  const bounds = readBounds(doc)
+  const bounds = readBounds(where, doc, bin)
   return { json: doc, bin, info: Object.freeze({ animations: Object.freeze(animations), bounds }) }
 }
 
@@ -231,6 +260,156 @@ function validateSelfContained(where: string, doc: GlbDocument, bin: Uint8Array 
   if (Array.isArray(required) && required.length > 0) {
     const unsupported = required.filter((ext) => typeof ext === 'string' && ext !== 'KHR_materials_unlit' && ext !== 'KHR_mesh_quantization')
     if (unsupported.length > 0) throw new GameError(`${where} requires unsupported glTF extensions: ${unsupported.join(', ')}`)
+  }
+}
+
+function int(value: unknown): value is number {
+  return typeof value === 'number' && Number.isInteger(value) && value >= 0
+}
+
+// Rejects accessors whose data would be read outside the GLB's binary, and sparse accessors that don't fit.
+function validateAccessors(where: string, doc: GlbDocument, bin: Uint8Array): void {
+  const accessors = doc.accessors ?? []
+  if (!Array.isArray(accessors)) throw new GameError(`${where} has an invalid accessors list`)
+  const views = doc.bufferViews ?? []
+  const viewRange = (i: number, what: string, viewIndex: unknown, byteOffset: unknown, stride: number | undefined, count: number, elem: number) => {
+    if (!int(viewIndex) || viewIndex >= views.length) throw new GameError(`${where} accessor ${i} has no valid bufferView for ${what}`)
+    const bv = views[viewIndex]
+    const off = byteOffset ?? 0
+    if (!int(off)) throw new GameError(`${where} accessor ${i} has an invalid byteOffset`)
+    const step = stride ?? bv.byteStride ?? elem
+    if (!int(step) || (count > 1 && step < elem)) throw new GameError(`${where} accessor ${i} has a byteStride shorter than its elements`)
+    const need = count === 0 ? off : off + (count - 1) * step + elem
+    if (need > (bv.byteLength ?? 0)) throw new GameError(`${where} accessor ${i} reads past its bufferView`)
+    if ((bv.byteOffset ?? 0) + need > bin.byteLength) throw new GameError(`${where} accessor ${i} reads past its BIN chunk`)
+  }
+  for (const [i, raw] of accessors.entries()) {
+    if (!isRecord(raw)) throw new GameError(`${where} has an invalid accessor ${i}`)
+    const acc: GlbAccessor = raw
+    if (acc.componentType === undefined || acc.count === undefined || acc.type === undefined) continue
+    const size = COMPONENT_SIZES[acc.componentType]
+    const comps = TYPE_COMPONENTS[acc.type]
+    if (size === undefined || comps === undefined) throw new GameError(`${where} accessor ${i} has an unknown componentType or type`)
+    if (!int(acc.count)) throw new GameError(`${where} accessor ${i} has an invalid count`)
+    const elem = size * comps
+    if (acc.bufferView !== undefined) viewRange(i, 'its values', acc.bufferView, acc.byteOffset, undefined, acc.count, elem)
+    const sparse = acc.sparse
+    if (sparse !== undefined) {
+      if (!isRecord(sparse) || !int(sparse.count) || sparse.count < 1 || sparse.count > acc.count || !isRecord(sparse.indices) || !isRecord(sparse.values)) {
+        throw new GameError(`${where} accessor ${i} has an invalid sparse list`)
+      }
+      const ct = sparse.indices.componentType
+      if (ct !== 5121 && ct !== 5123 && ct !== 5125) throw new GameError(`${where} accessor ${i} has sparse indices of an invalid type`)
+      viewRange(i, 'its sparse indices', sparse.indices.bufferView, sparse.indices.byteOffset, COMPONENT_SIZES[ct], sparse.count, COMPONENT_SIZES[ct])
+      viewRange(i, 'its sparse values', sparse.values.bufferView, sparse.values.byteOffset, elem, sparse.count, elem)
+    }
+  }
+  const animations = doc.animations ?? []
+  if (!Array.isArray(animations)) return
+  for (const anim of animations) {
+    if (!isRecord(anim) || !Array.isArray(anim.samplers)) continue
+    for (const channel of Array.isArray(anim.channels) ? anim.channels : []) {
+      const sampler = isRecord(channel) && int(channel.sampler) ? anim.samplers[channel.sampler] : undefined
+      if (!isRecord(sampler) || sampler.interpolation !== 'CUBICSPLINE') continue
+      const input = int(sampler.input) ? accessors[sampler.input] : undefined
+      const output = int(sampler.output) ? accessors[sampler.output] : undefined
+      if (!isRecord(input) || !isRecord(output)) continue
+      let per = 3
+      const target = isRecord(channel.target) ? channel.target : undefined
+      if (target?.path === 'weights' && int(target.node)) {
+        const node = Array.isArray(doc.nodes) ? doc.nodes[target.node] : undefined
+        const mesh = isRecord(node) && int(node.mesh) && Array.isArray(doc.meshes) ? doc.meshes[node.mesh] : undefined
+        const prim = isRecord(mesh) && Array.isArray(mesh.primitives) ? mesh.primitives[0] : undefined
+        const targets = isRecord(prim) && Array.isArray(prim.targets) ? prim.targets.length : 1
+        per = 3 * Math.max(1, targets)
+      }
+      if (output.count !== Number(input.count ?? 0) * per) {
+        throw new GameError(`${where} has a CUBICSPLINE sampler whose output count ${String(output.count)} isn't ${per} times its input count ${String(input.count)}`)
+      }
+    }
+  }
+}
+
+function readComponent(view: DataView, type: number, off: number, normalized: boolean): number {
+  switch (type) {
+    case 5126:
+      return view.getFloat32(off, true)
+    case 5121: {
+      const v = view.getUint8(off)
+      return normalized ? v / 255 : v
+    }
+    case 5120: {
+      const v = view.getInt8(off)
+      return normalized ? Math.max(-1, v / 127) : v
+    }
+    case 5123: {
+      const v = view.getUint16(off, true)
+      return normalized ? v / 65535 : v
+    }
+    case 5122: {
+      const v = view.getInt16(off, true)
+      return normalized ? Math.max(-1, v / 32767) : v
+    }
+    case 5125:
+      return view.getUint32(off, true)
+    default:
+      return 0
+  }
+}
+
+// An accessor's values as floats, its sparse values laid over the rest, and normalized integers scaled to their range.
+export function readAccessor(doc: GlbDocument, bin: DataView, index: number): Float32Array | undefined {
+  const raw = doc.accessors?.[index]
+  if (!isRecord(raw)) return undefined
+  const acc: GlbAccessor = raw
+  if (acc.count === undefined || acc.componentType === undefined || acc.type === undefined) return undefined
+  const comps = TYPE_COMPONENTS[acc.type] ?? 1
+  const size = COMPONENT_SIZES[acc.componentType] ?? 4
+  const views = doc.bufferViews ?? []
+  const out = new Float32Array(acc.count * comps)
+  const normalized = acc.normalized === true
+  if (acc.bufferView !== undefined) {
+    const bv = views[acc.bufferView]
+    if (bv === undefined) return undefined
+    const stride = bv.byteStride ?? comps * size
+    const base = (bv.byteOffset ?? 0) + (acc.byteOffset ?? 0)
+    for (let i = 0; i < acc.count; i++) {
+      for (let c = 0; c < comps; c++) out[i * comps + c] = readComponent(bin, acc.componentType, base + i * stride + c * size, normalized)
+    }
+  }
+  const sparse = acc.sparse
+  if (sparse !== undefined && sparse.indices !== undefined && sparse.values !== undefined && sparse.count !== undefined) {
+    const iv = views[sparse.indices.bufferView ?? -1]
+    const vv = views[sparse.values.bufferView ?? -1]
+    if (iv !== undefined && vv !== undefined) {
+      const it = sparse.indices.componentType ?? 5125
+      const is = COMPONENT_SIZES[it] ?? 4
+      const ibase = (iv.byteOffset ?? 0) + (sparse.indices.byteOffset ?? 0)
+      const vbase = (vv.byteOffset ?? 0) + (sparse.values.byteOffset ?? 0)
+      for (let k = 0; k < sparse.count; k++) {
+        const at = readComponent(bin, it, ibase + k * is, false)
+        if (at >= acc.count) continue
+        for (let c = 0; c < comps; c++) out[at * comps + c] = readComponent(bin, acc.componentType, vbase + (k * comps + c) * size, normalized)
+      }
+    }
+  }
+  return out
+}
+
+// A min or max value of an accessor, scaled when the accessor is normalized.
+function boundValue(acc: GlbAccessor, v: number): number {
+  if (acc.normalized !== true) return v
+  switch (acc.componentType) {
+    case 5121:
+      return v / 255
+    case 5120:
+      return Math.max(-1, v / 127)
+    case 5123:
+      return v / 65535
+    case 5122:
+      return Math.max(-1, v / 32767)
+    default:
+      return v
   }
 }
 
@@ -323,7 +502,7 @@ function transformPoint(m: Mat4, x: number, y: number, z: number): [number, numb
   ]
 }
 
-function readBounds(doc: GlbDocument): ModelBounds {
+function readBounds(where: string, doc: GlbDocument, bin: Uint8Array): ModelBounds {
   const nodes = doc.nodes ?? []
   const meshes = doc.meshes ?? []
   const accessors = doc.accessors ?? []
@@ -338,43 +517,72 @@ function readBounds(doc: GlbDocument): ModelBounds {
   let maxY = Number.NEGATIVE_INFINITY
   let maxZ = Number.NEGATIVE_INFINITY
   const seen = new Set<number>()
+  const worlds = new Map<number, Mat4>()
+  const view = new DataView(bin.buffer, bin.byteOffset, bin.byteLength)
 
-  const visit = (index: number, parent: Mat4): void => {
+  const grow = (m: Mat4, acc: GlbAccessor) => {
+    const lo = acc.min as number[]
+    const hi = acc.max as number[]
+    const [ax, ay, az] = [boundValue(acc, lo[0]), boundValue(acc, lo[1]), boundValue(acc, lo[2])]
+    const [bx, by, bz] = [boundValue(acc, hi[0]), boundValue(acc, hi[1]), boundValue(acc, hi[2])]
+    for (const cx of [ax, bx]) {
+      for (const cy of [ay, by]) {
+        for (const cz of [az, bz]) {
+          const [wx, wy, wz] = transformPoint(m, cx, cy, cz)
+          if (!Number.isFinite(wx) || !Number.isFinite(wy) || !Number.isFinite(wz)) throw new GameError(`${where} has a mesh whose bounds aren't finite`)
+          if (wx < minX) minX = wx
+          if (wy < minY) minY = wy
+          if (wz < minZ) minZ = wz
+          if (wx > maxX) maxX = wx
+          if (wy > maxY) maxY = wy
+          if (wz > maxZ) maxZ = wz
+        }
+      }
+    }
+  }
+
+  const place = (index: number, parent: Mat4): void => {
     if (seen.has(index)) return
     const node = nodes[index]
     if (!isRecord(node)) return
     seen.add(index)
     const world = mulMat4(parent, nodeMatrix(node))
+    worlds.set(index, world)
+    if (Array.isArray(node.children)) {
+      for (const child of node.children) if (typeof child === 'number') place(child, world)
+    }
+  }
+  for (const root of rootNodes ?? []) if (typeof root === 'number') place(root, IDENTITY)
+
+  // A skinned mesh ignores its node's transform; its joints place it.
+  const skinMatrices = (skinIndex: number): Mat4[] => {
+    const skin = Array.isArray(doc.skins) ? doc.skins[skinIndex] : undefined
+    if (!isRecord(skin) || !Array.isArray(skin.joints) || skin.joints.length === 0) return [IDENTITY]
+    const ibm = typeof skin.inverseBindMatrices === 'number' ? readAccessor(doc, view, skin.inverseBindMatrices) : undefined
+    return skin.joints.flatMap((j: unknown, k: number) => {
+      const joint = typeof j === 'number' ? worlds.get(j) : undefined
+      if (joint === undefined) return []
+      return [ibm === undefined ? joint : mulMat4(joint, Array.from(ibm.subarray(k * 16, k * 16 + 16)))]
+    })
+  }
+
+  for (const [index, world] of worlds) {
+    const node = nodes[index]
     if (typeof node.mesh === 'number' && meshes[node.mesh] && Array.isArray(meshes[node.mesh].primitives)) {
+      const skins = typeof node.skin === 'number' ? skinMatrices(node.skin) : undefined
       for (const prim of meshes[node.mesh].primitives!) {
         const posIdx = prim?.attributes?.POSITION
         if (typeof posIdx !== 'number') continue
         const acc = accessors[posIdx]
         if (!acc || !Array.isArray(acc.min) || !Array.isArray(acc.max) || acc.min.length < 3 || acc.max.length < 3) continue
-        const [ax, ay, az] = acc.min
-        const [bx, by, bz] = acc.max
-        for (const cx of [ax, bx]) {
-          for (const cy of [ay, by]) {
-            for (const cz of [az, bz]) {
-              const [wx, wy, wz] = transformPoint(world, cx, cy, cz)
-              if (wx < minX) minX = wx
-              if (wy < minY) minY = wy
-              if (wz < minZ) minZ = wz
-              if (wx > maxX) maxX = wx
-              if (wy > maxY) maxY = wy
-              if (wz > maxZ) maxZ = wz
-            }
-          }
+        if (![...acc.min.slice(0, 3), ...acc.max.slice(0, 3)].every((n: unknown) => typeof n === 'number' && Number.isFinite(n))) {
+          throw new GameError(`${where} has a mesh whose bounds aren't finite`)
         }
+        const skinned = skins !== undefined && prim.attributes?.JOINTS_0 !== undefined && prim.attributes?.WEIGHTS_0 !== undefined
+        for (const m of skinned ? skins : [world]) grow(m, acc)
       }
     }
-    if (Array.isArray(node.children)) {
-      for (const child of node.children) if (typeof child === 'number') visit(child, world)
-    }
-    seen.delete(index)
   }
-
-  for (const root of rootNodes ?? []) if (typeof root === 'number') visit(root, IDENTITY)
   if (!Number.isFinite(minX)) return EMPTY_BOUNDS
   const min = Object.freeze({ x: minX, y: minY, z: minZ })
   const max = Object.freeze({ x: maxX, y: maxY, z: maxZ })

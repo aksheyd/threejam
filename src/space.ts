@@ -37,11 +37,66 @@ function apply(m: Mat3, x: number, y: number, z: number): Point3 {
   return point3(m[0] * x + m[1] * y + m[2] * z, m[3] * x + m[4] * y + m[5] * z, m[6] * x + m[7] * y + m[8] * z)
 }
 
-function turnOf(m: Mat3): Turn {
+export function turnOf(m: Mat3): Turn {
   const pitch = asin(Math.max(-1, Math.min(1, -m[5])))
   // Looking straight up or down, yaw and angle turn about the same line, so yaw takes all of it.
   if (Math.abs(m[5]) > 0.9999999) return { pitch, yaw: atan2(-m[6], m[0]), angle: 0 }
   return { pitch, yaw: atan2(m[2], m[8]), angle: atan2(m[3], m[4]) }
+}
+
+// A unit quaternion (x, y, z, w).
+export type Quat = readonly [number, number, number, number]
+
+// The quaternion of a rotation whose yaw, pitch, and angle are these, without going through its matrix.
+export function quatOf({ angle, yaw, pitch }: Turn): Quat {
+  const [ca, sa] = [cos(angle / 2), sin(angle / 2)]
+  const [cy, sy] = [cos(yaw / 2), sin(yaw / 2)]
+  const [cp, sp] = [cos(pitch / 2), sin(pitch / 2)]
+  // q = qYaw * qPitch * qAngle
+  return [cy * sp * ca + sy * cp * sa, sy * cp * ca - cy * sp * sa, cy * cp * sa - sy * sp * ca, cy * cp * ca + sy * sp * sa]
+}
+
+export function matrixOfQuat([x, y, z, w]: Quat): Mat3 {
+  return [
+    1 - 2 * (y * y + z * z), 2 * (x * y - z * w), 2 * (x * z + y * w),
+    2 * (x * y + z * w), 1 - 2 * (x * x + z * z), 2 * (y * z - x * w),
+    2 * (x * z - y * w), 2 * (y * z + x * w), 1 - 2 * (x * x + y * y),
+  ]
+}
+
+export function quatOfMatrix(m: Mat3): Quat {
+  const trace = m[0] + m[4] + m[8]
+  let x: number
+  let y: number
+  let z: number
+  let w: number
+  if (trace > 0) {
+    const s = 0.5 / Math.sqrt(trace + 1)
+    w = 0.25 / s
+    x = (m[7] - m[5]) * s
+    y = (m[2] - m[6]) * s
+    z = (m[3] - m[1]) * s
+  } else if (m[0] > m[4] && m[0] > m[8]) {
+    const s = 2 * Math.sqrt(1 + m[0] - m[4] - m[8])
+    w = (m[7] - m[5]) / s
+    x = 0.25 * s
+    y = (m[1] + m[3]) / s
+    z = (m[2] + m[6]) / s
+  } else if (m[4] > m[8]) {
+    const s = 2 * Math.sqrt(1 + m[4] - m[0] - m[8])
+    w = (m[2] - m[6]) / s
+    x = (m[1] + m[3]) / s
+    y = 0.25 * s
+    z = (m[5] + m[7]) / s
+  } else {
+    const s = 2 * Math.sqrt(1 + m[8] - m[0] - m[4])
+    w = (m[3] - m[1]) / s
+    x = (m[2] + m[6]) / s
+    y = (m[5] + m[7]) / s
+    z = 0.25 * s
+  }
+  const len = Math.sqrt(x * x + y * y + z * z + w * w)
+  return [x / len, y / len, z / len, w / len]
 }
 
 // Where a part is in the world, from its entity's place and turn and its own offset and turn.
