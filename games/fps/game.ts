@@ -1,5 +1,5 @@
 import { defineGame, forward, group, look, oneOf, spawn, worldToScreen, type Context, type Entities, type Key, type PartInit, type Point3, type Shape, type World } from 'threejam'
-import { BLOCKS, HALF_X, HALF_Z, PICKUPS, SPAWNS, START, blocked, clamp, distance, flowField, waypoint, wrap, type Flat } from './level.ts'
+import { BLOCKS, HALF_X, HALF_Z, PICKUPS, SPAWNS, START, blocked, clearPath, clamp, distance, flowField, waypoint, wrap, type Flat } from './level.ts'
 import { CONNECTIONS, CORPSE, ENEMIES, ENEMY, JOINTS, LEVEL, LIMBS, PLAYER, RAGDOLLS, jointName, tone, type EnemyKind } from './ragdoll.ts'
 
 export const SENSITIVITY = 1.1
@@ -24,6 +24,7 @@ const DARK = '#101722'
 const ACCENT = '#ffc861'
 const GRAVITY = 16
 const MAX_ACTIVE = 5
+const BODY_DISTANCE = 0.625
 
 const BOX: Shape = 'box'
 const box = (x: number, y: number, z: number, w: number, h: number, d: number, color: string) => ({
@@ -209,7 +210,7 @@ const entities = {
       sight: box(0, 0.045, -0.19, 0.012, 0.018, 0.025, ACCENT),
       hand: box(0, -0.13, 0.035, 0.09, 0.1, 0.1, glove),
       arm: { ...box(0.025, -0.25, 0.13, 0.11, 0.25, 0.12, sleeve), pitch: -0.4 },
-      flash: { x: 0, y: 0.005, z: -0.29, w: 0.13, h: 0.13, d: 0.16, shape: 'sphere', color: '#ffda75', emissive: '#ffbf40', emissiveIntensity: 2, visible: false },
+      flash: { x: 0, y: 0.005, z: -0.25, w: 0.13, h: 0.13, d: 0.16, shape: 'sphere', color: '#ffda75', emissive: '#ffbf40', emissiveIntensity: 2, visible: false },
     },
   },
   rifle: {
@@ -218,7 +219,7 @@ const entities = {
       body: box(0, 0, -0.08, 0.09, 0.12, 0.38, metal),
       top: box(0, 0.075, -0.1, 0.065, 0.035, 0.34, steel),
       handguard: box(0, 0, -0.34, 0.085, 0.09, 0.2, '#3f777c'),
-      barrel: box(0, 0.015, -0.51, 0.035, 0.035, 0.18, '#171c24'),
+      barrel: box(0, 0.015, -0.51, 0.05, 0.05, 0.18, '#8b96a6'),
       magazine: { ...box(0, -0.13, -0.13, 0.06, 0.17, 0.09, '#202630'), pitch: 0.18 },
       grip: { ...box(0, -0.12, 0.04, 0.065, 0.14, 0.075, '#202630'), pitch: -0.2 },
       stock: box(0, -0.015, 0.17, 0.08, 0.11, 0.15, '#3f777c'),
@@ -227,7 +228,7 @@ const entities = {
       hand: box(0, -0.12, 0.05, 0.09, 0.1, 0.1, glove),
       arm: { ...box(0.025, -0.25, 0.14, 0.11, 0.25, 0.12, sleeve), pitch: -0.4 },
       support: box(-0.025, -0.065, -0.32, 0.11, 0.07, 0.1, glove),
-      flash: { x: 0, y: 0.015, z: -0.66, w: 0.15, h: 0.15, d: 0.2, shape: 'sphere', color: '#ffda75', emissive: '#ffbf40', emissiveIntensity: 2, visible: false },
+      flash: { x: 0, y: 0.015, z: -0.59, w: 0.15, h: 0.15, d: 0.2, shape: 'sphere', color: '#ffda75', emissive: '#ffbf40', emissiveIntensity: 2, visible: false },
     },
   },
   shotgun: {
@@ -243,7 +244,7 @@ const entities = {
       hand: box(0, -0.12, 0.05, 0.095, 0.1, 0.1, glove),
       arm: { ...box(0.025, -0.25, 0.14, 0.11, 0.25, 0.12, sleeve), pitch: -0.4 },
       support: box(-0.02, -0.1, -0.3, 0.12, 0.07, 0.1, glove),
-      flash: { x: 0, y: 0.025, z: -0.63, w: 0.23, h: 0.2, d: 0.24, shape: 'sphere', color: '#ffda75', emissive: '#ffbf40', emissiveIntensity: 2, visible: false },
+      flash: { x: 0, y: 0.025, z: -0.58, w: 0.23, h: 0.2, d: 0.24, shape: 'sphere', color: '#ffda75', emissive: '#ffbf40', emissiveIntensity: 2, visible: false },
     },
   },
 
@@ -285,7 +286,7 @@ const entities = {
   waveText: { x: 0, y: 1.34, z: 5, text: 'WAVE 1 / 3', size: 0.09, color: WHITE, hud: true, visible: false },
   objectiveText: { x: 0, y: 1.19, z: 5, text: 'CLEAR THE OUTPOST', size: 0.055, color: ACCENT, hud: true, visible: false },
   scoreText: { x: -1.86, y: 1.32, z: 5, text: 'SCORE 0', size: 0.065, align: 'left', color: WHITE, hud: true, visible: false },
-  inventoryText: { x: 0, y: -1.39, z: 5, text: '1 PISTOL   2 RIFLE   3 SHOTGUN', size: 0.052, color: WHITE, hud: true, visible: false },
+  inventoryText: { x: -1.9, y: -0.99, z: 5, align: 'left', text: '1 PISTOL   2 RIFLE   3 SHOTGUN', size: 0.052, color: WHITE, hud: true, visible: false },
   statusText: { x: 0, y: -0.3, z: 5, text: '', size: 0.065, color: WHITE, hud: true, visible: false },
   noticeText: { x: 0, y: 0.88, z: 5, text: '', size: 0.12, color: ACCENT, hud: true, visible: false },
 
@@ -340,7 +341,7 @@ const entities = {
   },
   menuKicker: { x: 0, y: 0.82, z: 13, text: 'THREE WAVES. ONE OUTPOST.', size: 0.065, color: ACCENT, hud: true },
   menuTitle: { x: 0, y: 0.55, z: 13, text: 'OUTPOST', size: 0.25, color: WHITE, hud: true },
-  menuLine1: { x: 0, y: 0.23, z: 13, text: 'ELIMINATE ALL 18 HOSTILES TO SECURE THE OUTPOST', size: 0.066, color: WHITE, hud: true },
+  menuLine1: { x: 0, y: 0.23, z: 13, text: `ELIMINATE ALL ${TOTAL_ENEMIES} HOSTILES TO SECURE THE OUTPOST`, size: 0.066, color: WHITE, hud: true },
   menuLine2: { x: 0, y: -0.02, z: 13, text: 'WASD MOVE - MOUSE LOOK - SPACE JUMP', size: 0.058, color: '#c4cfdd', hud: true },
   menuLine3: { x: 0, y: -0.18, z: 13, text: 'CLICK FIRE - RIGHT CLICK AIM - R RELOAD', size: 0.058, color: '#c4cfdd', hud: true },
   menuLine4: { x: 0, y: -0.34, z: 13, text: '1 / 2 / 3 SWITCH WEAPON - P PAUSE', size: 0.058, color: '#c4cfdd', hud: true },
@@ -360,8 +361,9 @@ for (const weapon of [entities.pistol, entities.rifle, entities.shotgun]) {
   }
 }
 for (const weapon of [entities.pistol, entities.rifle, entities.shotgun]) {
-  weapon.parts.flash.w *= 0.45
-  weapon.parts.flash.h *= 0.45
+  weapon.parts.flash.w *= 0.7
+  weapon.parts.flash.h *= 0.7
+  weapon.parts.flash.d *= 0.6
   weapon.parts.arm.y -= 0.08
   weapon.parts.arm.h += 0.16
 }
@@ -479,7 +481,41 @@ function movePlayer(world: FPS, ctx: Context): void {
     ctx.play('jump', { volume: 0.25 })
   }
   p.vy -= GRAVITY * ctx.dt
-  ctx.moveAndSlide(p, { x: p.vx * ctx.dt, y: 0, z: p.vz * ctx.dt }, { mask: LEVEL })
+  let dx = p.vx * ctx.dt
+  let dz = p.vz * ctx.dt
+  for (const e of world.enemies) {
+    if (!e.visible || p.y - 0.88 >= e.y + 1.92 || p.y + 0.88 <= e.y) continue
+    const rx = p.x - e.x
+    const rz = p.z - e.z
+    const inward = rx * dx + rz * dz
+    if (inward >= 0) continue
+    const a = dx * dx + dz * dz
+    const c = rx * rx + rz * rz - BODY_DISTANCE * BODY_DISTANCE
+    let t = 0
+    if (c > 0) {
+      const discriminant = inward * inward - a * c
+      if (discriminant < 0) continue
+      t = (-inward - Math.sqrt(discriminant)) / a
+      if (t >= 1) continue
+      t = Math.max(0, t)
+    }
+    const nx = rx + dx * t
+    const nz = rz + dz * t
+    const n = Math.sqrt(nx * nx + nz * nz)
+    if (n < 1e-9) {
+      dx = 0
+      dz = 0
+      continue
+    }
+    const ux = nx / n
+    const uz = nz / n
+    const restX = dx * (1 - t)
+    const restZ = dz * (1 - t)
+    const into = Math.min(0, restX * ux + restZ * uz)
+    dx = dx * t + restX - into * ux
+    dz = dz * t + restZ - into * uz
+  }
+  ctx.moveAndSlide(p, { x: dx, y: 0, z: dz }, { mask: LEVEL })
   const vertical = ctx.moveAndSlide(p, { x: 0, y: p.vy * ctx.dt, z: 0 }, { mask: LEVEL })
   p.onGround = false
   for (const hit of vertical.hits) {
@@ -682,6 +718,7 @@ function fire(world: FPS, ctx: Context): void {
   const origin = { x: world.camera.x, y: world.camera.y, z: world.camera.z }
   let hitAny = false
   let killed = false
+  let headshot = false
 
   for (const e of world.enemies) {
     if (e.visible && distance(e, world.player) < 22) alert(e, world.player)
@@ -705,7 +742,7 @@ function fire(world: FPS, ctx: Context): void {
       const head = hit.point.y - e.y > 1.6
       const falloff = id === 'shotgun' ? clamp(1.15 - reach / 25, 0.35, 1) : 1
       damageEnemy(world, ctx, e, spec.damage * falloff * (head ? 2 : 1), direction, spec.impulse, head)
-      if (head) m.headshots++
+      headshot ||= head
       hitAny = true
       killed ||= !e.visible
       effect(world, hit.point, '#ff9b54', id === 'shotgun' ? 1 : 4, ctx)
@@ -718,6 +755,7 @@ function fire(world: FPS, ctx: Context): void {
       effect(world, { x: hit.point.x + hit.normal.x * 0.03, y: hit.point.y + hit.normal.y * 0.03, z: hit.point.z + hit.normal.z * 0.03 }, '#d8e2ed', id === 'shotgun' ? 1 : 3, ctx)
     }
   }
+  if (headshot) m.headshots++
   if (hitAny) {
     m.hits++
     m.hitMarker = 8
@@ -817,12 +855,19 @@ function enemyMove(world: FPS, ctx: Context, e: Enemy, dx: number, dz: number, s
   mx = (mx / ml) * step
   mz = (mz / ml) * step
   const beforeX = e.x, beforeZ = e.z
-  if (!blocked(e.x + mx, e.z + mz, 0.32)) {
+  const p = world.player
+  const free = (x: number, z: number): boolean => {
+    if (blocked(x, z, 0.32)) return false
+    if (p.y - 0.88 >= e.y + 1.92 || p.y + 0.88 <= e.y) return true
+    const next = distance(p, { x, z })
+    return next >= BODY_DISTANCE || next >= pd
+  }
+  if (free(e.x + mx, e.z + mz)) {
     e.x += mx
     e.z += mz
-  } else if (!blocked(e.x + mx, e.z, 0.32)) {
+  } else if (free(e.x + mx, e.z)) {
     e.x += mx
-  } else if (!blocked(e.x, e.z + mz, 0.32)) {
+  } else if (free(e.x, e.z + mz)) {
     e.z += mz
   }
   return e.x !== beforeX || e.z !== beforeZ
@@ -894,8 +939,7 @@ function updateEnemies(world: FPS, ctx: Context): void {
         e.mode = 'chase'
         const target = { x: e.lastX, z: e.lastZ }
         if ((e.age + i) % 12 === 0 || (e.navX === 0 && e.navZ === 0) || distance(e, { x: e.navX, z: e.navZ }) < 0.25) {
-          field ??= flowField(p)
-          const next = e.sees ? target : waypoint(e, p, field)
+          const next = e.sees && clearPath(e, target) ? target : waypoint(e, p, field ??= flowField(p))
           e.navX = next.x
           e.navZ = next.z
         }

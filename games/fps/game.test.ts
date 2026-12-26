@@ -408,14 +408,91 @@ test('defeat shows its screen, and defeat and manual restarts restore the game',
   assertFresh(h)
 })
 
-test('the same seed and inputs produce the same game', () => {
+test('the same seed and inputs produce the same full game', () => {
   const a = harness(false)
   const b = harness(false)
-  const da = autopilot
-  const db = autopilot
-  for (let i = 0; i < 180; i++) {
-    a.s.step(a.s.drive(da))
-    b.s.step(b.s.drive(db))
+  let reused = false
+  let collected = false
+  while (a.s.tick < 7200 && a.w.match.state === 'play') {
+    a.s.step(a.s.drive(autopilot))
+    b.s.step(b.s.drive(autopilot))
+    if (a.w.match.kills > a.w.graves.length) reused = true
+    if (a.w.pickups.some((p) => !p.visible)) collected = true
+    if (a.s.tick % 300 === 0) assert.deepEqual(a.s.state(), b.s.state())
   }
+  assert.equal(a.w.match.state, 'won')
+  assert.equal(b.w.match.state, 'won')
+  assert.equal(a.w.match.wave, WAVES.length)
+  assert.equal(reused, true)
+  assert.equal(collected, true)
   assert.deepEqual(a.s.state(), b.s.state())
+  assert.deepEqual(a.s.sounds, b.s.sounds)
+})
+
+test('a rusher that sees the player over low cover walks around it', () => {
+  const h = harness()
+  h.edit((w) => {
+    w.player.x = 0
+    w.player.z = 4
+    placeEnemy(w, 0, 0, -3, 'rusher', false)
+    w.enemies[0].cooldown = 100000
+  })
+  assert.equal(h.w.enemies[0].sees, true)
+  let wentAround = false
+  for (let i = 0; i < 240; i++) {
+    h.step()
+    const e = h.w.enemies[0]
+    assert.equal(blocked(e.x, e.z, 0.3), false)
+    if (Math.abs(e.x) > 1.8) wentAround = true
+  }
+  assert.equal(wentAround, true)
+  assert.ok(h.w.enemies[0].z > 2, `rusher ended at ${h.w.enemies[0].x}, ${h.w.enemies[0].z}`)
+})
+
+test('living enemies block the player, who can move away and pass through their ragdolls', () => {
+  const h = harness()
+  const holdEnemy = (w: FPS) => {
+    const e = w.enemies[0]
+    e.x = 0
+    e.z = 12
+    e.cooldown = 100000
+    e.windup = 0
+  }
+  h.edit((w) => placeEnemy(w, 0, 0, 12))
+  for (let i = 0; i < 60; i++) h.edit(holdEnemy, ['W'])
+  const p = h.w.player
+  assert.ok(p.z >= 12.62 && p.z < 12.7, `player stopped at ${p.z}`)
+
+  h.edit(holdEnemy, ['S'])
+  assert.ok(p.z > 12.7)
+
+  h.edit((w) => {
+    holdEnemy(w)
+    w.enemies[0].health = 1
+  })
+  shoot(h)
+  assert.equal(h.w.enemies[0].visible, false)
+  h.edit((w) => {
+    w.player.x = 0
+    w.player.z = 13
+    w.player.yaw = 0
+  })
+  h.step(40, ['W'])
+  assert.ok(p.z < 11, `player passed the ragdoll to ${p.z}`)
+})
+
+test('one shotgun blast at the head counts as one headshot', () => {
+  const h = harness()
+  h.edit((w) => {
+    placeEnemy(w, 0, 0, 12.5, 'heavy')
+    w.enemies[0].health = 1000
+    w.enemies[0].maxHealth = 1000
+  }, ['3'])
+  h.step(12)
+  const e = h.w.enemies[0]
+  aim(h, { x: e.x, y: 1.77, z: e.z })
+  h.step(1, ['Mouse'])
+  assert.equal(h.w.match.shots, 1)
+  assert.ok(1000 - e.health > WEAPONS.shotgun.damage * 2, 'more than one pellet should hit the head')
+  assert.equal(h.w.match.headshots, 1)
 })
