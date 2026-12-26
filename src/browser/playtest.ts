@@ -22,14 +22,18 @@ export class Recorder {
   #sent = { changes: 0, ticks: 0 }
   #sending: Promise<boolean> | undefined
   #paced = Number.NEGATIVE_INFINITY
+  // A new or stopped session that run hasn't heard of yet, so run drops the session before it.
+  #reset = false
+  #stopped = ''
 
   constructor({ token, build }: { token: string; build: number }) {
     this.#token = token
     this.#build = build
   }
 
-  // A session starts with every key up and the pointer in the middle, as a Session does.
+  // A session starts with every key up and the pointer in the middle, as a Session does. The first one also replaces the session of a page that was loaded before this one.
   start(seed: number): void {
+    this.#reset = true
     this.#session = Math.random().toString(36).slice(2)
     this.#seed = seed
     this.#changes = []
@@ -37,11 +41,26 @@ export class Recorder {
     this.#keys = []
     this.#pointer = CENTER
     this.#sent = { changes: 0, ticks: 0 }
+    this.#announce()
   }
 
   // A session that something other than a person plays, which run leaves out.
   stop(): void {
+    if (this.#session !== undefined) {
+      this.#reset = true
+      this.#stopped = Math.random().toString(36).slice(2)
+    }
     this.#session = undefined
+    this.#announce()
+  }
+
+  #announce(): void {
+    if (!this.#reset) return
+    const sending = this.#sending
+    if (sending === undefined) void this.#send()
+    else void sending.then(() => {
+      if (this.#reset && this.#sending === undefined) void this.#send()
+    })
   }
 
   // The input of the session's next tick, recorded before the tick runs, so that a tick that fails is in the playtest too.
@@ -75,11 +94,18 @@ export class Recorder {
   // Sends run all of the session, once any send under way is done.
   async flush(): Promise<void> {
     await this.#sending
-    for (let refused = 0; this.#pending() && refused < 2; ) if (!(await this.#send())) refused += 1
+    for (let refused = 0; this.#pending() && refused < 2; ) {
+      // A reset that waited for the same send may have started sending itself.
+      if (this.#sending !== undefined) {
+        await this.#sending
+        continue
+      }
+      if (!(await this.#send())) refused += 1
+    }
   }
 
   #pending(): boolean {
-    return this.#session !== undefined && (this.#sent.changes < this.#changes.length || this.#sent.ticks < this.#ticks)
+    return this.#reset || (this.#session !== undefined && (this.#sent.changes < this.#changes.length || this.#sent.ticks < this.#ticks))
   }
 
   // Whether run took the next part of the session.
@@ -90,13 +116,14 @@ export class Recorder {
   }
 
   async #post(): Promise<boolean> {
-    const session = this.#session
-    if (session === undefined || !this.#pending()) return true
-    const from = this.#sent.changes
-    const changes = this.#changes.slice(from, from + MOST_CHANGES)
-    const rest = this.#changes[from + changes.length]
+    const current = this.#session
+    if (!this.#pending()) return true
+    const session = current ?? this.#stopped
+    const from = current === undefined ? 0 : this.#sent.changes
+    const changes = current === undefined ? [] : this.#changes.slice(from, from + MOST_CHANGES)
+    const rest = current === undefined ? undefined : this.#changes[from + changes.length]
     // A part that leaves changes for the next one runs through the tick before them.
-    const ticks = rest === undefined ? this.#ticks : rest[0] - 1
+    const ticks = current === undefined ? 0 : rest === undefined ? this.#ticks : rest[0] - 1
     const query = new URLSearchParams({ token: this.#token, build: String(this.#build), session, seed: String(this.#seed), from: String(from), ticks: String(ticks) })
     let response: Response
     try {
@@ -105,12 +132,16 @@ export class Recorder {
       // run has stopped.
       return false
     }
-    if (session !== this.#session) return false
-    if (response.ok) this.#sent = { changes: from + changes.length, ticks }
+    if (current !== this.#session || (current === undefined && session !== this.#stopped)) return false
+    if (response.ok) {
+      this.#reset = false
+      this.#sent = { changes: from + changes.length, ticks }
+    }
     // run has another session, or less of this one, so the next send starts from the first change.
     else if (response.status === 409) this.#sent = { changes: 0, ticks: 0 }
     else {
       this.#session = undefined
+      this.#reset = false
       console.error(`run refused this page's playtest with status ${response.status}, so the page stopped recording it`)
     }
     return response.ok

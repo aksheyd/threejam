@@ -166,6 +166,14 @@ export class TouchKeys {
     })
   }
 
+  // The window lost focus, so no on-screen key is held any more.
+  clear(): void {
+    for (const { element, fingers } of this.#buttons.values()) {
+      fingers.clear()
+      element.style.background = UP
+    }
+  }
+
   // On a touch screen, adds a button for each key that has none.
   show(keys: readonly Key[]): void {
     if (!this.#touch.matches) return

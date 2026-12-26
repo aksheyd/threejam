@@ -1,10 +1,10 @@
 import { parseSprites } from '../assets.ts'
-import { Session, parseGame, pick } from '../engine.ts'
+import { Session, parseGame, pick, sessionGuard } from '../engine.ts'
 import { show } from '../errors.ts'
 import type { ModelInfo } from '../glb.ts'
-import { guarded, loading, throughout } from '../guard.ts'
+import { loading, throughout } from '../guard.ts'
 import { metrics, startMetrics, stringifyMetrics } from '../metrics.ts'
-import { CENTER, ZERO, keyFromCode, lookMoves, pointerMoves, schedule } from '../input.ts'
+import { CENTER, ZERO, keyFromCode, type InputOptions, lookMoves, pointerMoves, schedule } from '../input.ts'
 import { driverFor, isDrive, type Drive, type Driver, type EntityState, type Game, type Key, type Point, type SoundEntry } from '../types.ts'
 import { loadImages, parseAssets, spriteImages, type Assets } from './assets.ts'
 import { barePage } from './bare.ts'
@@ -20,13 +20,9 @@ export type Config =
   | { readonly mode: 'shot'; readonly metrics?: boolean }
   | { readonly mode: 'export'; readonly seed?: number }
 
-export interface ResetOptions {
+export interface ResetOptions extends InputOptions {
   readonly seed?: number
   readonly ticks?: number
-  readonly press?: readonly string[]
-  readonly hold?: readonly string[]
-  readonly pointer?: readonly string[]
-  readonly look?: readonly string[]
   readonly set?: readonly string[]
   readonly drive?: boolean
 }
@@ -36,6 +32,7 @@ export interface PageEngine {
   step(count?: number): number
   advanceTo(tick: number): number
   state(only?: string): EntityState[]
+  // run and exported pages keep the latest sounds once there are more than 11,000; shot keeps them all.
   sounds(): SoundEntry[]
   pause(): void
   resume(): void
@@ -81,6 +78,17 @@ const PAGE_METRICS = 'THREEJAM_PAGE_METRICS'
 const getDescriptor = Object.getOwnPropertyDescriptor
 const defineProperty = Object.defineProperty
 const deleteProperty = Reflect.deleteProperty
+const setProperty = Reflect.set
+
+// A game may replace array methods, which must not observe or change this browser-only trimming.
+function keepLatestSounds<T>(sounds: readonly T[]): void {
+  const length = sounds.length
+  const removed = length - 10_000
+  for (let i = 0; i < 10_000; i++) {
+    setProperty(sounds, i, sounds[i + removed])
+  }
+  setProperty(sounds, 'length', 10_000)
+}
 
 // realm names the globals sim's realm has, which game code keeps while the page around it is bared.
 export async function play(page: PageModules & { assets: unknown; config: unknown; realm: readonly string[] }): Promise<void> {
@@ -110,7 +118,10 @@ async function playPage(page: PageModules & { assets: unknown; config: unknown; 
   // First, so the page of a game that fails below still reloads when a fix is saved, and still quits with Esc.
   if (config.mode === 'run') {
     new EventSource(`/events?token=${encodeURIComponent(config.token)}&build=${config.build}`).onmessage = () => location.reload()
+    let ending = false
     const end = () => {
+      if (ending) return
+      ending = true
       stopped = true
       // run saves the playtest as it stops, so the rest of it goes first.
       const quit = () => fetch(`/quit?token=${encodeURIComponent(config.token)}`, { method: 'POST' })
@@ -165,7 +176,14 @@ async function playPage(page: PageModules & { assets: unknown; config: unknown; 
   const custom = settingUp(() => viewOf(page.view), FIX_GAME)
   // A sprite's name has no dot and a file's has one, so neither takes the other's place.
   const view = settingUp(() => new View({ canvas, game, custom, images: new Map([...files, ...spriteImages(sprites)]), models }))
-  const speaker = config.mode === 'shot' ? undefined : new Speaker(assets)
+  let speaker: Speaker | undefined
+  if (config.mode !== 'shot') {
+    try {
+      speaker = new Speaker(assets)
+    } catch (error) {
+      console.error(error)
+    }
+  }
   const seed = config.mode === 'shot' ? 0 : (config.seed ?? Math.floor(Math.random() * 2 ** 31))
   const down = new Set<Key>()
   // A tap shorter than a tick still counts as held for one tick.
@@ -186,6 +204,8 @@ async function playPage(page: PageModules & { assets: unknown; config: unknown; 
   let resetWith: ResetOptions = {}
   // How many of the session's sounds the speaker has had.
   let heard = 0
+  // Sounds taken from the history before the speaker had them.
+  let waitingSounds: SoundEntry[] = []
 
   const current = (): Session => {
     if (!session) throw new Error('call engine.reset() first')
@@ -215,9 +235,31 @@ async function playPage(page: PageModules & { assets: unknown; config: unknown; 
     drawFrame()
   }
   // Runs of ticks happen in a bared page with the guard held up throughout, since doing either on each tick costs more than the tick.
-  const ticking = (run: () => void) => bare(() => throughout(run))
+  const ticking = (run: () => void, of: Session | undefined = session) => bare(() => throughout(run), of)
+  // A page that runs for long keeps only its latest sounds; shot keeps every sound of its short run.
+  const trimSounds = () => {
+    if (config.mode === 'shot' || session === undefined || session.sounds.length <= 11_000) return
+    const sounds = session.sounds
+    if (speaker !== undefined) {
+      for (; heard < sounds.length; heard++) {
+        defineProperty(waitingSounds, waitingSounds.length, { value: sounds[heard], writable: true, enumerable: true, configurable: true })
+      }
+    }
+    if (waitingSounds.length > 11_000) keepLatestSounds(waitingSounds)
+    keepLatestSounds(sounds)
+    heard = sounds.length
+  }
   const stepOnce = () => {
     const s = current()
+    try {
+      stepSession(s)
+    } finally {
+      trimSounds()
+      // Only sim returns what ctx.print wrote, so a long run of ticks doesn't keep every line until the next frame.
+      s.logs.length = 0
+    }
+  }
+  const stepSession = (s: Session) => {
     switch (source.kind) {
       case 'keyboard': {
         const keys = [...down, ...tapped]
@@ -247,8 +289,20 @@ async function playPage(page: PageModules & { assets: unknown; config: unknown; 
     let next: Session
     try {
       next = new Session(game, { seed: options.seed ?? seed, set: options.set, assets: Object.keys(assets), models: modelInfos })
+      let nextSource: Source = { kind: 'keyboard' }
+      // The previous session stays until the new one has started.
+      ticking(() => {
+        nextSource = inputSource(options, drive, next)
+        next.start()
+      }, next)
       session = next
+      source = nextSource
       heard = 0
+      waitingSounds = []
+      speaker?.clear()
+      trimSounds()
+      // Keys still held count in the new session; a tap released before the reset doesn't.
+      tapped.clear()
       pendingDx = 0
       pendingDy = 0
       // The playtest is what a person plays, not what a test schedules or drives, and has no --set changes, which its replay would need too.
@@ -256,11 +310,8 @@ async function playPage(page: PageModules & { assets: unknown; config: unknown; 
       else recorder?.stop()
       resetWith = options
       if (spare !== undefined) spare = 0
-      ticking(() => {
-        source = inputSource(options, drive)
-        next.start()
-      })
     } catch (error) {
+      bare.restore(session)
       startup?.end(true)
       throw error
     }
@@ -312,11 +363,11 @@ async function playPage(page: PageModules & { assets: unknown; config: unknown; 
   const touch = new TouchKeys({
     press(key) {
       speaker?.unlock()
-      press(key)
+      hold(key, 'touch')
     },
     release(key) {
       speaker?.unlock()
-      down.delete(key)
+      release(key, 'touch')
     },
     changed: () => fit(),
   })
@@ -378,18 +429,34 @@ async function playPage(page: PageModules & { assets: unknown; config: unknown; 
     text: () => JSON.stringify({ tick: current().tick, entities: current().state() }),
   })
 
+  // Several physical keys, or a key and an on-screen button, can hold the same game key.
+  const sources = new Map<Key, Set<string>>()
+  function hold(key: Key, source: string): void {
+    let held = sources.get(key)
+    if (held === undefined) sources.set(key, (held = new Set()))
+    held.add(source)
+    press(key)
+  }
+  function release(key: Key, source: string): void {
+    const held = sources.get(key)
+    held?.delete(source)
+    if (held === undefined || held.size === 0) {
+      sources.delete(key)
+      down.delete(key)
+    }
+  }
   addEventListener('keydown', (event) => {
     speaker?.unlock()
     if (event.metaKey) return
     const key = keyFromCode(event.code)
     if (key) {
-      press(key)
+      hold(key, event.code)
       event.preventDefault()
     }
   })
   addEventListener('keyup', (event) => {
     const key = keyFromCode(event.code)
-    if (key) down.delete(key)
+    if (key) release(key, event.code)
   })
   // The pointer is in screen units and stays on the screen, keeping its last place when the mouse leaves the page.
   const aim = (event: PointerEvent, accumulate: boolean) => {
@@ -416,38 +483,53 @@ async function playPage(page: PageModules & { assets: unknown; config: unknown; 
     canvas.addEventListener('click', () => {
       if (document.pointerLockElement !== canvas) {
         try {
-          void canvas.requestPointerLock()
+          const requested: unknown = canvas.requestPointerLock()
+          if (requested instanceof Promise) void requested.catch(() => {})
         } catch {
           // Pointer lock may be unavailable in headless browsers.
         }
       }
     })
   }
+  // The first finger on the page controls the pointer until it lifts.
+  let finger: number | undefined
+  const otherFinger = (event: PointerEvent): boolean => event.pointerType === 'touch' && finger !== undefined && event.pointerId !== finger
   // A button pressed or let go while another is held comes as a pointermove that names it, with buttons saying whether it's down now.
   addEventListener('pointermove', (event) => {
+    if (otherFinger(event)) return
     aim(event, true)
     const button = BUTTONS.get(event.button)
     if (button === undefined) return
-    if (event.buttons & button.bit) press(button.key)
-    else down.delete(button.key)
+    const source = `pointer:${event.pointerId}`
+    if (event.buttons & button.bit) hold(button.key, source)
+    else release(button.key, source)
   })
   addEventListener('pointerdown', (event) => {
     speaker?.unlock()
+    if (otherFinger(event)) return
+    if (event.pointerType === 'touch') finger = event.pointerId
     aim(event, false)
     const button = BUTTONS.get(event.button)
-    if (button) press(button.key)
+    if (button) hold(button.key, `pointer:${event.pointerId}`)
   })
   addEventListener('pointerup', (event) => {
+    if (otherFinger(event)) return
+    if (event.pointerType === 'touch') finger = undefined
     const button = BUTTONS.get(event.button)
-    if (button) down.delete(button.key)
+    if (button) release(button.key, `pointer:${event.pointerId}`)
   })
   // A pointer the browser takes over, like a finger that starts to pan the page, ends with pointercancel instead of pointerup, and a cancel needn't say which button it held.
-  addEventListener('pointercancel', () => {
-    for (const { key } of BUTTONS.values()) down.delete(key)
+  addEventListener('pointercancel', (event) => {
+    if (otherFinger(event)) return
+    if (event.pointerType === 'touch') finger = undefined
+    for (const { key } of BUTTONS.values()) release(key, `pointer:${event.pointerId}`)
   })
   addEventListener('contextmenu', (event) => event.preventDefault())
   addEventListener('blur', () => {
     down.clear()
+    sources.clear()
+    touch.clear()
+    finger = undefined
     tapped.clear()
     pendingDx = 0
     pendingDy = 0
@@ -470,6 +552,9 @@ async function playPage(page: PageModules & { assets: unknown; config: unknown; 
       recorder?.pace(now)
       const { sounds } = current()
       const eye = current().eye()
+      const waiting = waitingSounds
+      waitingSounds = []
+      for (const sound of waiting) speaker?.play(sound, eye)
       for (; heard < sounds.length; heard++) speaker?.play(sounds[heard], eye)
       touch.show(current().keysRead)
       // Moving the window to another display can change the pixel ratio without resizing it.
@@ -509,13 +594,17 @@ function viewOf(load: () => unknown): ViewModule {
   return parseView(module)
 }
 
-function inputSource(options: ResetOptions, drive: Drive | undefined): Source {
+function inputSource(options: ResetOptions, drive: Drive | undefined, session: Session): Source {
   if (options.drive) {
     if (!drive) throw new Error('this page was built without a driver')
-    return { kind: 'driver', driver: guarded(() => driverFor(drive)) }
+    return { kind: 'driver', driver: sessionGuard(session, () => driverFor(drive)) }
   }
   const { ticks } = options
-  if (ticks === undefined) return { kind: 'keyboard' }
+  if (ticks === undefined) {
+    const scripted = (['press', 'hold', 'pointer', 'look'] as const).find((name) => (options[name]?.length ?? 0) > 0)
+    if (scripted !== undefined) throw new Error(`engine.reset needs ticks with ${scripted}, like engine.reset({ ticks: 60, ${scripted}: [...] })`)
+    return { kind: 'keyboard' }
+  }
   return {
     kind: 'schedule',
     keysAt: schedule({ press: options.press ?? [], hold: options.hold ?? [], ticks, clip: true }),

@@ -429,6 +429,25 @@ test("a page that follows saves rebuilds once when an image stops being readable
   }
 })
 
+test('a watched page rebuilds when an unreadable image becomes readable again', unreadable, async () => {
+  const dir = folder({ 'game.ts': GAME, 'tile.png': PNG })
+  let rebuilds = 0
+  const page = await buildPage({ dir, config: { mode: 'run', seed: 0, token: 'session-token' }, onRebuild: () => (rebuilds += 1) })
+  try {
+    chmodSync(join(dir, 'tile.png'), 0)
+    await until('the page to rebuild', () => rebuilds > 0)
+    const before = rebuilds
+    chmodSync(join(dir, 'tile.png'), 0o644)
+    await until('the page to rebuild after the image is readable', () => rebuilds > before)
+    const restored = rebuilds
+    writeFileSync(join(dir, 'tile.png'), Buffer.concat([Buffer.from(PNG), Buffer.from([0])]))
+    await until('the page to watch the image again', () => rebuilds > restored)
+  } finally {
+    chmodSync(join(dir, 'tile.png'), 0o644)
+    await page.dispose()
+  }
+})
+
 test("a page that follows saves reports a game file it can't read once, and counts it as one build, not on each of esbuild's polls of it, so a page that loads meanwhile isn't told to reload again and again", unreadable, async () => {
   const dir = folder({ 'game.ts': GAME })
   const reports: string[][] = []

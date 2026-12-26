@@ -32,19 +32,53 @@ export class Speaker {
   readonly #context = new AudioContext()
   readonly #out = new GainNode(this.#context, { gain: 0.5 })
   readonly #noise = noise(this.#context)
-  #files: ReadonlyMap<string, AudioBuffer> = new Map()
+  readonly #files = new Map<string, AudioBuffer>()
+  // Sounds the key or button press that wakes the audio started, played once the audio runs.
+  #waking: Array<() => void> | undefined
+  // Sources that started and haven't ended, with the gain each ends in.
+  readonly #playing = new Map<AudioScheduledSourceNode, AudioNode>()
 
   constructor(assets: Assets) {
     this.#out.connect(this.#context.destination)
-    void loadSounds(assets, this.#context, (error) => console.error(error)).then((files) => (this.#files = files))
+    void loadSounds(assets, this.#context, (error) => console.error(error), (name, buffer) => void this.#files.set(name, buffer))
   }
 
   // Browsers keep a page silent until a key or button press.
   unlock(): void {
-    if (this.#context.state === 'suspended') void this.#context.resume()
+    if (this.#context.state !== 'suspended' || this.#waking !== undefined) return
+    const waiting: Array<() => void> = []
+    this.#waking = waiting
+    void this.#context.resume().then(
+      () => {
+        if (this.#waking === waiting) this.#waking = undefined
+        for (const play of waiting.splice(0)) play()
+      },
+      (error: unknown) => {
+        if (this.#waking === waiting) this.#waking = undefined
+        waiting.length = 0
+        console.error(error)
+      },
+    )
   }
 
-  play({ name, volume: baseVolume, pitch, at, range = 20 }: SoundEntry, listener?: Eye): void {
+  // A reset drops the sounds of the game before it.
+  clear(): void {
+    if (this.#waking !== undefined) this.#waking.length = 0
+    for (const [source, gain] of this.#playing) {
+      source.stop()
+      source.disconnect()
+      gain.disconnect()
+    }
+    this.#playing.clear()
+  }
+
+  #track(source: AudioScheduledSourceNode, gain: AudioNode): void {
+    this.#playing.set(source, gain)
+    source.addEventListener('ended', () => this.#playing.delete(source), { once: true })
+  }
+
+  play(sound: SoundEntry, listener?: Eye): void {
+    const { name, volume: baseVolume, pitch, at, range = 20 } = sound
     let volume = baseVolume
     if (at !== undefined && listener !== undefined) {
       const dx = at.x - listener.x
@@ -54,13 +88,20 @@ export class Speaker {
       const atten = Math.max(0, 1 - dist / range)
       volume *= atten * atten
     }
-    if (this.#context.state !== 'running' || volume === 0) return
+    if (volume === 0) return
+    if (this.#context.state !== 'running') {
+      // A few sounds at most: the audio wakes within a moment, or the press didn't wake it.
+      if (this.#waking !== undefined && this.#waking.length < 32) this.#waking.push(() => this.play(sound, listener))
+      return
+    }
     const now = this.#context.currentTime
     const file = this.#files.get(name)
     if (file !== undefined) {
       const source = new AudioBufferSourceNode(this.#context, { buffer: file, playbackRate: pitch })
-      source.connect(new GainNode(this.#context, { gain: volume })).connect(this.#out)
+      const gain = new GainNode(this.#context, { gain: volume })
+      source.connect(gain).connect(this.#out)
       source.start(now)
+      this.#track(source, gain)
       return
     }
     const builtIn = SOUNDS.find((sound) => sound === name)
@@ -86,12 +127,14 @@ export class Speaker {
       source.connect(filter).connect(gain)
       source.start(begin)
       source.stop(end)
+      this.#track(source, gain)
     } else {
       const source = new OscillatorNode(context, { type: wave })
       slide(source.frequency)
       source.connect(gain)
       source.start(begin)
       source.stop(end)
+      this.#track(source, gain)
     }
   }
 }

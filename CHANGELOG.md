@@ -24,8 +24,13 @@ Every release of [`threejam`](https://www.npmjs.com/package/threejam), newest fi
 
 - `benchmark` measures startup, simulation throughput, screenshots, memory, and parallel runs of built-in 2D and 3D games.
 
+### Changed
+
+- `run` and exported pages keep the latest 10,000 sounds once `window.engine.sounds()` would hold more than 11,000, so a page that plays for a long time doesn't keep growing. `sim` and `shot` still keep every sound.
+
 ### Fixed
 
+- Trimming the sounds a page keeps no longer calls array methods that a game replaced.
 - `Math.hypot` rejects BigInt values as the platform does, and `pick()` recognizes parts by their naming in copied state.
 - A missing entry in an array of parts gives an error naming that part, and the portable `Math.hypot` reports the same function length as the platform's.
 
@@ -45,6 +50,8 @@ Every release of [`threejam`](https://www.npmjs.com/package/threejam), newest fi
 
 - Very heavy bodies are pushed out of the objects they overlap, and joints hold them as they hold lighter bodies.
 - `Math.hypot` gives the same result in every browser during `start`, `update`, and drivers.
+- On macOS, `run` opens its window without accessing the user's keychain, so the window loads when the home folder has no keychain.
+
 - An unreadable game folder fails with `IO_ERROR` and `permission denied`, and an unreadable exported asset gives the same reason as `check`.
 - `new` recognizes a project whose `package.json` starts with a UTF-8 byte order mark, as Windows editors can write.
 - Moving platforms carry riders only along unlocked axes, respawned bodies drop forces queued before they respawned, and physics stops with an error when its result isn't finite.
@@ -80,6 +87,16 @@ Every release of [`threejam`](https://www.npmjs.com/package/threejam), newest fi
 - Games and drivers import ThreeJam only as `threejam`, as documented, and each entry file must be in its own folder.
 - run shows view.ts when it is added while the game runs and stops using it when it is removed.
 - Errors in games whose folder is under node_modules name the line that failed.
+- The first key or touch plays the sound it starts, each sound file plays as soon as it loads, and reloading a recorded page starts its recording over.
+- run saves a whole playtest when the page quits during resets, and reloads the page when an unreadable image or sound becomes readable again.
+- Breakout's ball bounces off the face of a brick it reaches near a corner, and an animation whose time grows past any finite number stops with an error.
+- The page keeps a key held while any key or touch button for it is held, follows the first finger on the canvas, and clears on-screen buttons when the window loses focus.
+- The page starts without sound when audio can't start, a reset with invalid input keeps the current session, and resetting a recorded game no longer saves the session before the reset.
+- Resetting a game in the browser stops the sounds that were already playing.
+- `engine.reset()` in the browser refuses scripted input given without `ticks`, keeps the previous session when the new one's `start` fails, and starts each session without the globals an earlier session defined.
+- A mouse button and a finger on the screen hold `Mouse` independently, and `engine.reset()` drops a tap that was released before the reset while keeping keys that are still held.
+- Pressing Esc again after ending a run shows one notice and ends the session once.
+- A watched page reports a deleted `game.ts` once.
 - shot removes every temporary folder its Chrome made on Linux, even when Chrome is stopped.
 
 ## [0.0.8](https://github.com/aksheyd/threejam/compare/v0.0.7...v0.0.8) - 2026-12-26

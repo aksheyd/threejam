@@ -45,7 +45,13 @@ export function buildPage(options: PageOptions): Promise<Page> {
 
 async function buildFirstPage({ dir, config, driver, onRebuild, timeout }: PageOptions): Promise<Page> {
   const files = gameFiles(dir)
-  const page = pageBuild({ files, driver, address: (name) => `assets/${encodeURIComponent(name)}` })
+  let unreadable: string[] = []
+  const page = pageBuild({
+    files,
+    driver,
+    address: (name) => `assets/${encodeURIComponent(name)}`,
+    ...(onRebuild === undefined ? {} : { unreadable: (found: string[]) => void (unreadable = found) }),
+  })
   let bundle: Uint8Array = new Uint8Array()
   let failure: string | undefined
   let builds = 0
@@ -124,7 +130,8 @@ async function buildFirstPage({ dir, config, driver, onRebuild, timeout }: PageO
                 clearRebuild()
                 rebuilding?.end(result.errors.length > 0)
                 rebuilding = undefined
-                const errors = result.errors.map(formatMessage)
+                // The page and its import checks can both report the same missing game file.
+                const errors = [...new Set(result.errors.map(formatMessage))]
                 const why = errors.length === 0 ? undefined : errors.join('\n')
                 // esbuild rebuilds over and over while a file it reads can't be, failing the same way each time, and a repeat leaves the page as it was.
                 if (why !== undefined && why === failure) return
@@ -149,6 +156,23 @@ async function buildFirstPage({ dir, config, driver, onRebuild, timeout }: PageO
     await context.dispose()
     throw new BuildError(errors.map(formatMessage).join('; '))
   }
+  // esbuild doesn't watch an unreadable asset, so look for one that can be read again or is gone.
+  let polling = false
+  const poll = onRebuild === undefined
+    ? undefined
+    : setInterval(() => {
+        if (disposed || polling || unreadable.length === 0) return
+        if (!unreadable.some((file) => !existsSync(file) || readable(file))) return
+        polling = true
+        unreadable = unreadable.filter((file) => existsSync(file) && !readable(file))
+        void (current ?? started)
+          .then((watching) => watching.rebuild())
+          .catch(() => {
+            // The rebuild's end reports its errors to the page.
+          })
+          .finally(() => void (polling = false))
+      }, 500)
+  poll?.unref()
   return {
     folder: files.folder,
     get index() {
@@ -163,13 +187,14 @@ async function buildFirstPage({ dir, config, driver, onRebuild, timeout }: PageO
     dispose: async () => {
       disposed = true
       clearRebuild()
+      clearInterval(poll)
       await (await (current ?? Promise.resolve(context))).dispose()
     },
   }
 }
 
 // What every page bundles: the game, its view, a driver if there is one, and the page code, which loads each image and sound from address(name).
-export function pageBuild({ files, driver, address }: { files: GameFiles; driver?: string; address: (name: string) => string }) {
+export function pageBuild({ files, driver, address, unreadable }: { files: GameFiles; driver?: string; address: (name: string) => string; unreadable?: (files: string[]) => void }) {
   const driverFile = driver === undefined ? undefined : resolve(driver)
   const roots = confineRoots({ game: files.folder, driver: driverFile === undefined ? undefined : dirname(driverFile) })
   const seedsOf = (current: GameFiles): string[] => [current.game, ...(current.view === undefined ? [] : [current.view])]
@@ -204,6 +229,7 @@ export function pageBuild({ files, driver, address }: { files: GameFiles; driver
       build.onResolve({ filter: /^threejam:assets$/ }, () => ({ path: 'assets', namespace: 'threejam' }))
       build.onLoad({ filter: /^assets$/, namespace: 'threejam' }, () => {
         const names = assetsIn(files.folder)
+        unreadable?.(names.map((name) => join(files.folder, name)).filter((file) => !readable(file)))
         return {
           contents: `export default ${JSON.stringify(Object.fromEntries(names.map((name) => [name, address(name)])))}`,
           loader: 'js',
@@ -636,7 +662,8 @@ export function openWindow(url: string, { grace = 2000 }: { grace?: number } = {
     return undefined
   }
   const profile = mkdtempSync(join(tmpdir(), 'threejam-profile-'))
-  const args = [`--app=${url}`, `--user-data-dir=${profile}`, '--no-first-run', '--no-default-browser-check', '--window-size=800,628', NO_DEVTOOLS_PORT]
+  // The window's profile is temporary, so on macOS Chrome needs no access to the user's keychain, which can keep the window from loading.
+  const args = [`--app=${url}`, `--user-data-dir=${profile}`, '--no-first-run', '--no-default-browser-check', '--window-size=800,628', NO_DEVTOOLS_PORT, ...(process.platform === 'darwin' ? ['--use-mock-keychain'] : [])]
   const env = chromeEnv({ display: true })
   const before = socketFolders(env.TMPDIR)
   // On macOS and Linux, Chrome leads a process group of its own, tied to this process so that the group ends however run does, even by SIGKILL. The group holds every process Chrome starts that can write to its profile, and Chrome's output goes nowhere: its crash handlers share that output from outside the group, keeping their reports elsewhere, and on macOS something has held it open for seconds after Chrome exited. On Windows, where libuv's job object already ends Chrome with run, close comes once nothing holds Chrome's stderr.

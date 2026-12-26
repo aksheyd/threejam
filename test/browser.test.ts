@@ -1395,6 +1395,40 @@ test("a played page decodes each of the game's sound files on its own, telling t
   )
 })
 
+test('the first key press plays the sound it starts while the audio wakes', { skip: !chrome && 'needs Chrome' }, async (t) => {
+  const dir = mkdtempSync(join(TMP, 'sound-'))
+  made.push(dir)
+  writeFileSync(join(dir, 'game.ts'), SOUND_FILES)
+  writeFileSync(join(dir, 'beep.wav'), wav(0.25))
+  await exportGame({ dir, out: join(dir, 'sound.html') })
+  const tab = await newTab(t)
+  await tab.evaluateOnNewDocument(() => {
+    const audio = { decoded: 0, played: 0 }
+    const decode = BaseAudioContext.prototype.decodeAudioData
+    BaseAudioContext.prototype.decodeAudioData = function (...args: Parameters<typeof decode>) {
+      return decode.apply(this, args).then((buffer) => {
+        audio.decoded += 1
+        return buffer
+      })
+    }
+    const resume = AudioContext.prototype.resume
+    AudioContext.prototype.resume = function (this: AudioContext) {
+      return new Promise<void>((done) => setTimeout(() => void resume.call(this).then(done), 150))
+    }
+    const start = AudioBufferSourceNode.prototype.start
+    AudioBufferSourceNode.prototype.start = function (...args: Parameters<typeof start>) {
+      audio.played += 1
+      return start.apply(this, args)
+    }
+    Reflect.set(window, 'audio', audio)
+  })
+  await openPage(tab, pathToFileURL(join(dir, 'sound.html')).href)
+  await tab.waitForFunction('window.engine !== undefined && window.audio.decoded === 1')
+  await tab.keyboard.press('Space')
+  await tab.waitForFunction(() => Reflect.get(window, 'audio').played > 0)
+  assert.equal(await tab.evaluate(() => Reflect.get(window, 'audio').played), 1)
+})
+
 // A small real file of each type check takes by how it starts, made with ffmpeg, each named for its type with the extension of another, since the page reads a file's own type; CUR is the ICO with its type set to 2.
 // rf64.mp3 and bw64.ogg are one WAV under each of those headers, and padded.wav is frames.wav's MP3 after 64 zero bytes.
 const SAMPLES = join(ROOT, 'test', 'samples')

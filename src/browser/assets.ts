@@ -96,12 +96,15 @@ function rasterized(image: HTMLImageElement): HTMLCanvasElement {
 }
 
 // Each sound file loads on its own, so one that can't be loaded or decoded is left out, with why passed to failed, and the others still play.
-export async function loadSounds(assets: Assets, context: BaseAudioContext, failed: (error: unknown) => void): Promise<ReadonlyMap<string, AudioBuffer>> {
+export async function loadSounds(assets: Assets, context: BaseAudioContext, failed: (error: unknown) => void, ready?: (name: string, buffer: AudioBuffer) => void): Promise<ReadonlyMap<string, AudioBuffer>> {
   const sounds = Object.entries(assets).filter(([name]) => isSoundFile(name))
   const loaded = await Promise.all(
     sounds.map(([name, url]) =>
       loadSound(name, url, context).then(
-        (buffer) => [[name, buffer] as const],
+        (buffer) => {
+          ready?.(name, buffer)
+          return [[name, buffer] as const]
+        },
         (error: unknown) => {
           failed(error)
           return []

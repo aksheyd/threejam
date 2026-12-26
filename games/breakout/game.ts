@@ -130,11 +130,27 @@ function bouncePaddle(ball: Ball, paddle: Box): void {
   ball.y = paddle.y + (paddle.h + ball.h) / 2
 }
 
-function bounceOffBrick(ball: Ball, brick: Box): boolean {
+function bounceOffBrick(ball: Ball, brick: Box, before: { readonly x: number; readonly y: number }): boolean {
   const hit = overlap(ball, brick)
   if (!hit) return false
   const [px, py] = hit
-  if (px < py) {
+  // The face the ball crossed, from where it was before this move: near a corner, the smaller overlap can be the other axis.
+  const halfW = (ball.w + brick.w) / 2
+  const halfH = (ball.h + brick.h) / 2
+  const wasX = Math.abs(before.x - brick.x) >= halfW
+  const wasY = Math.abs(before.y - brick.y) >= halfH
+  let side = px < py
+  if (wasX && !wasY) side = true
+  else if (wasY && !wasX) side = false
+  else if (wasX && wasY) {
+    const dx = ball.x - before.x
+    const dy = ball.y - before.y
+    const tx = dx === 0 ? 0 : (Math.abs(before.x - brick.x) - halfW) / Math.abs(dx)
+    const ty = dy === 0 ? 0 : (Math.abs(before.y - brick.y) - halfH) / Math.abs(dy)
+    // The later crossing is the face the ball came in through.
+    if (tx !== ty) side = tx > ty
+  }
+  if (side) {
     if ((ball.x - brick.x) * ball.vx >= 0) return false
     ball.vx = -ball.vx
     return true
@@ -158,10 +174,10 @@ function knockOut(world: Breakout, brick: Brick): void {
 }
 
 // One brick per tick, so a ball that meets the seam between two bricks bounces once.
-function hitBrick(world: Breakout): void {
+function hitBrick(world: Breakout, before: { readonly x: number; readonly y: number }): void {
   for (const row of world.bricks) {
     for (const brick of row) {
-      if (brick.visible && bounceOffBrick(world.ball, brick)) {
+      if (brick.visible && bounceOffBrick(world.ball, brick, before)) {
         knockOut(world, brick)
         return
       }
@@ -204,11 +220,12 @@ function moveBall(world: Breakout, ctx: Context): void {
       if (ctx.input.pressed('Space')) launch(world, ctx)
       return
     case 'playing':
+      const before = { x: ball.x, y: ball.y }
       ball.x += ball.vx * ctx.dt
       ball.y += ball.vy * ctx.dt
       bounceWalls(world)
       bouncePaddle(ball, world.paddle)
-      hitBrick(world)
+      hitBrick(world, before)
       if (game.bricks_left === 0) finish(world, 'won')
       else if (ball.y + ball.h / 2 < SCREEN_BOTTOM) loseBall(world)
       return

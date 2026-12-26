@@ -61,3 +61,31 @@ test('Left or A and Right or D move the paddle between the walls, and the ball r
   assert.deepEqual(xs(30, 'A', 'D'), [0, 0])
   assert.equal(at(60, 'Left')[1].y, -1.24)
 })
+
+test('a ball that reaches the underside of a brick near its corner bounces downward', () => {
+  const one = alone(0, 0)
+  const brick = one.entities.bricks.rows[0][0]
+  for (const vx of [0, 0.6]) {
+    let placed = false
+    const game: typeof breakout = {
+      ...one,
+      entities: { ...one.entities, bricks: grid(2, 1, ({ row }) => (row === 0 ? brick : { ...brick, x: brick.x + 2 })) },
+      update(world, ctx) {
+        if (!placed) {
+          placed = true
+          world.game.state = 'playing'
+          world.ball.visible = true
+          world.ball.x = brick.x - brick.w / 2 - world.ball.w / 2 + 0.005
+          world.ball.y = brick.y - (brick.h + world.ball.h) / 2 - 0.005
+          world.ball.vx = vx
+          world.ball.vy = 1.8
+        }
+        one.update(world, ctx)
+      },
+    }
+    const { world } = simulate(game, { ticks: 1 })
+    assert.equal(world.bricks[0][0].visible, false)
+    assert.ok(world.ball.vy < 0, `vy ${world.ball.vy}`)
+    assert.equal(Math.sign(world.ball.vx), Math.sign(vx))
+  }
+})

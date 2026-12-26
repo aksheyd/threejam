@@ -127,7 +127,9 @@ test("a page's recorder sends run its session in parts of at most 1000 changes, 
     await first.flush()
     whole(5, 4000)
     assert.deepEqual(sent, [
+      '0 changes: 204',
       ...['1000 changes: 204', '1000 changes: 204', '500 changes: 204'],
+      '0 changes: 204',
       '10 changes: 204',
       ...['1000 changes: 409', '1000 changes: 204', '1000 changes: 204', '1000 changes: 204', '1000 changes: 204'],
     ])
@@ -251,5 +253,44 @@ test('when a signal stops run --record, run waits a moment for the parts of the 
   } finally {
     late.socket.destroy()
     stalled.socket.destroy()
+  }
+})
+
+test('a newly loaded page drops the recording of the page before it, and a flush during resets sends one part at a time', async () => {
+  const { page, kept, url, close } = await recording()
+  const fetching = globalThis.fetch
+  let active = 0
+  let most = 0
+  globalThis.fetch = async (input: string | URL | Request, init?: RequestInit) => {
+    active++
+    most = Math.max(most, active)
+    try {
+      await new Promise((wait) => setTimeout(wait, 5))
+      return await fetching(new URL(String(input), url), init)
+    } finally {
+      active--
+    }
+  }
+  try {
+    const first = new Recorder({ token: TOKEN, build: page.build })
+    first.start(1)
+    play(first, 1, 5)
+    await first.flush()
+    assert.equal(kept.latest(page.build)?.ticks, 5)
+
+    const second = new Recorder({ token: TOKEN, build: page.build })
+    second.start(1)
+    await second.flush()
+    assert.equal(kept.latest(page.build)?.ticks, 0)
+
+    second.start(2)
+    second.start(3)
+    play(second, 1, 2500)
+    await second.flush()
+    assert.equal(most, 1)
+    assert.deepEqual({ seed: kept.latest(page.build)?.seed, changes: kept.latest(page.build)?.changes.length }, { seed: 3, changes: 2500 })
+  } finally {
+    globalThis.fetch = fetching
+    await close()
   }
 })

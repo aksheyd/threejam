@@ -205,7 +205,11 @@ export class Session<E extends Entities = Entities> {
       if (entity.kind !== 'model' || entity.anim.explicitTime) continue
       const e = entity.engine
       if (e.model === '' || e.animation === '' || e.animSpeed === 0) continue
-      e.animTime += dt * e.animSpeed
+      const time = e.animTime + dt * e.animSpeed
+      if (!Number.isFinite(time)) {
+        throw new RunError({ phase: 'update', tick: this.#tick, cause: new GameError(`entity "${entity.name}": animTime isn't finite at tick ${this.#tick}; give animSpeed a smaller value`) })
+      }
+      e.animTime = time
     }
   }
 
