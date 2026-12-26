@@ -79,7 +79,7 @@ interface GlbAccessor {
 
 export type { GlbAccessor }
 
-export const COMPONENT_SIZES: Readonly<Record<number, number>> = {
+const COMPONENT_SIZES: Readonly<Record<number, number>> = {
   5120: 1, // BYTE
   5121: 1, // UNSIGNED_BYTE
   5122: 2, // SHORT

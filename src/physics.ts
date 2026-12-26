@@ -1244,7 +1244,6 @@ export class PhysicsWorld {
       for (const joint of this.#jointList) if (joint.a === b || joint.b === b) this.#wakeJoint(joint)
     }
 
-    // Kinematic motion since the last tick.
     for (const b of bodies) {
       const e = b.entity.engine
       b.kvx = b.kvy = b.kvz = b.kwx = b.kwy = b.kwz = 0
@@ -1331,7 +1330,6 @@ export class PhysicsWorld {
       }
     }
 
-    // Gravity, forces, and torques wake.
     for (const b of bodies) {
       const e = b.entity.engine
       if (e.rigidbody !== 'dynamic') continue
@@ -1406,10 +1404,8 @@ export class PhysicsWorld {
     this.#forces.clear()
     this.#torques.clear()
 
-    // Sleep whole islands once every body in them has been still long enough.
     this.#sleep(bodies)
 
-    // Write the solver's state back to the entities.
     for (const b of bodies) {
       if (!b.dynamic) continue
       const e = b.entity.engine
@@ -1541,8 +1537,7 @@ export class PhysicsWorld {
     const angle = Math.sqrt(x * x + y * y + z * z)
     if (angle === 0) return
     if (b.locked !== undefined) {
-      const e = { yaw: b.euler[0], pitch: b.euler[1], angle: b.euler[2] }
-      const [, Ainv, free] = eulerBasis(e.yaw, e.pitch, b.locked)
+      const [, Ainv] = eulerBasis(b.euler[0], b.euler[1], b.locked)
       const rate = (i: number) => Ainv[i * 3] * x + Ainv[i * 3 + 1] * y + Ainv[i * 3 + 2] * z
       this.#turnEuler(b, rate(0), rate(1), rate(2))
       return

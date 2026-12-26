@@ -162,7 +162,7 @@ function incidentFace(b: BoxShape, dx: number, dy: number, dz: number): { readon
   return { k: best, sign: bestDot > 0 ? -1 : 1 }
 }
 
-export function boxBoxManifold(a: BoxShape, b: BoxShape, hit: Hit): Manifold {
+function boxBoxManifold(a: BoxShape, b: BoxShape, hit: Hit): Manifold {
   const tx = b.cx - a.cx
   const ty = b.cy - a.cy
   const tz = b.cz - a.cz

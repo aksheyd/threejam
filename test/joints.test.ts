@@ -54,7 +54,7 @@ test('a hinge pendulum swings with its period, holds its limits, and reaches its
   const motor = defineGame({
     entities: { wheel: box(0.5, 1, 0), read: { x: 0, y: 0, z: 0, angle: 0 } },
     joints: { h: { kind: 'hinge', a: 'wheel', anchor: { x: 0.5, y: 1, z: 0 }, axis: { x: 0, y: 0, z: 1 }, motor: { speed: 2, maxTorque: 50 } } },
-    update(w, ctx) {
+    update(w) {
       w.read.angle = w.wheel.vAngle
     },
   })
@@ -200,14 +200,13 @@ test('joint declarations are checked where the game loads', () => {
   }
 })
 
-const turnMatrix = (e: { readonly yaw: number; readonly pitch: number; readonly angle: number }) => matrixOf(e)
 
 // The turn of a relative to b from their rest pose, as a rotation about an axis given in a's rest frame.
 function relativeTurn(a: { readonly yaw: number; readonly pitch: number; readonly angle: number }, a0: typeof a, b: typeof a, b0: typeof a, axis: readonly [number, number]): number {
-  const ma = turnMatrix(a)
-  const ma0 = turnMatrix(a0)
-  const mb = turnMatrix(b)
-  const mb0 = turnMatrix(b0)
+  const ma = matrixOf(a)
+  const ma0 = matrixOf(a0)
+  const mb = matrixOf(b)
+  const mb0 = matrixOf(b0)
   // ra = mb0ᵀ ma0 and r = mbᵀ ma, then the error raᵀ r.
   const mul = (x: readonly number[], y: readonly number[]) => [0, 1, 2].flatMap((i) => [0, 1, 2].map((j) => x[i * 3] * y[j] + x[i * 3 + 1] * y[3 + j] + x[i * 3 + 2] * y[6 + j]))
   const t = (x: readonly number[]) => [0, 1, 2].flatMap((i) => [0, 1, 2].map((j) => x[j * 3 + i]))

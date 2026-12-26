@@ -611,7 +611,7 @@ export function moveBy(b: Body | undefined, jx: number, jy: number, jz: number, 
   turn(b, m[0] * tx + m[1] * ty + m[2] * tz, m[3] * tx + m[4] * ty + m[5] * tz, m[6] * tx + m[7] * ty + m[8] * tz)
 }
 
-export function turnBy(b: Body | undefined, jx: number, jy: number, jz: number, turn: (b: Body, x: number, y: number, z: number) => void): void {
+function turnBy(b: Body | undefined, jx: number, jy: number, jz: number, turn: (b: Body, x: number, y: number, z: number) => void): void {
   if (b === undefined || !b.dynamic || !b.turns) return
   const m = b.invI
   turn(b, m[0] * jx + m[1] * jy + m[2] * jz, m[3] * jx + m[4] * jy + m[5] * jz, m[6] * jx + m[7] * jy + m[8] * jz)

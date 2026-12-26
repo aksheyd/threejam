@@ -108,7 +108,6 @@ async function buildThreeModel(parsed: ParsedGlb): Promise<LoadedModel> {
     }
   }
 
-  // Build textures with their samplers.
   const textures: (THREE.Texture | undefined)[] = (doc.textures ?? []).map((tex) => {
     const img = tex.source !== undefined ? images[tex.source] : undefined
     if (!img) return undefined
