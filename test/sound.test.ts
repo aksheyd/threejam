@@ -101,3 +101,61 @@ test('browser sounds fade with distance, and a reset drops sounds waiting for th
     await chrome.close()
   }
 })
+
+test('sound files requested while decoding play when ready, unless the game resets first', { skip: !CHROME && 'needs Chrome' }, async () => {
+  const bundle = await build({ entryPoints: [join(ROOT, 'src', 'browser', 'sound.ts')], bundle: true, format: 'iife', globalName: 'Sound', platform: 'browser', write: false })
+  const chrome = await testChrome()
+  try {
+    const tab = await chrome.browser.newPage()
+    await tab.setContent('<!doctype html><html><body></body></html>')
+    await tab.addScriptTag({ content: bundle.outputFiles[0].text })
+    const result = await tab.evaluate(async () => {
+      const { Speaker } = Reflect.get(window, 'Sound') as typeof Sound
+      const Original = window.AudioContext
+      const fetchBefore = window.fetch
+      const start = AudioBufferSourceNode.prototype.start
+      const decoders: Array<() => void> = []
+      const played: number[] = []
+      const contexts: AudioContext[] = []
+      window.fetch = async () => new Response(new Uint8Array([0]))
+      window.AudioContext = class extends Original {
+        constructor() {
+          super()
+          contexts.push(this)
+        }
+        override get state(): AudioContextState {
+          return 'running'
+        }
+        override decodeAudioData(): Promise<AudioBuffer> {
+          return new Promise((done) => {
+            decoders.push(() => done(this.createBuffer(1, 100, 8000)))
+          })
+        }
+      }
+      AudioBufferSourceNode.prototype.start = function (this: AudioBufferSourceNode, when?: number) {
+        played.push(this.playbackRate.value)
+        start.call(this, when)
+      }
+      try {
+        const speaker = new Speaker({ 'a.wav': 'a.wav' })
+        speaker.play({ tick: 1, name: 'a.wav', volume: 1, pitch: 1 })
+        speaker.clear()
+        speaker.play({ tick: 1, name: 'a.wav', volume: 1, pitch: 2 })
+        for (let i = 0; i < 100 && decoders.length === 0; i++) await new Promise((done) => setTimeout(done, 10))
+        const before = [...played]
+        for (const decode of decoders) decode()
+        for (let i = 0; i < 100 && played.length === 0; i++) await new Promise((done) => setTimeout(done, 10))
+        speaker.play({ tick: 2, name: 'a.wav', volume: 1, pitch: 3 })
+        return { before, played }
+      } finally {
+        window.fetch = fetchBefore
+        window.AudioContext = Original
+        AudioBufferSourceNode.prototype.start = start
+        await Promise.all(contexts.map((context) => context.close()))
+      }
+    })
+    assert.deepEqual(result, { before: [], played: [2, 3] })
+  } finally {
+    await chrome.close()
+  }
+})

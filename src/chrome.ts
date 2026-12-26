@@ -21,6 +21,12 @@ export function chromeEnv({ display }: { display: boolean }): Record<string, str
     const value = process.env[name]
     if (value !== undefined && (display || !DISPLAY_ENV.includes(name))) env[name] = value
   }
+  // Chrome's socket path has a short limit; use /tmp when the configured folder is too long for it.
+  if (process.platform === 'linux' && tmpdirHint(env.TMPDIR) !== undefined && existsSync('/tmp')) {
+    env.TMPDIR = '/tmp'
+    if (env.TMP !== undefined) env.TMP = '/tmp'
+    if (env.TEMP !== undefined) env.TEMP = '/tmp'
+  }
   return env
 }
 

@@ -591,7 +591,7 @@ test("shot's Chrome starts in a TMPDIR with no room for a folder of shot's, sinc
   assert.deepEqual({ length: temp.length, status: result.status, printed: result.stdout.trim(), left: readdirSync(temp) }, { length: 50, status: 0, printed: 'ok', left: [] }, result.stderr)
 })
 
-test("on Linux, a TMPDIR too long for Chrome's socket gets shot and run's window to say to set a shorter one, and to remove the folders they made there, but no other program's", { skip: (!chrome && 'needs Chrome') || (process.platform !== 'linux' && "the cap is Linux's"), timeout: 60_000 }, () => {
+test("on Linux, a TMPDIR too long for Chrome's socket makes shot and run's window use /tmp, leaving the long folder and other programs' folders as they were", { skip: (!chrome && 'needs Chrome') || (process.platform !== 'linux' && "the cap is Linux's"), timeout: 60_000 }, () => {
   // At least 70 bytes, too long for Google Chrome as well as Chromium.
   const temp = mkdtempSync(join(tmpdir(), 'threejam-'.padEnd(70 - tmpdir().length - 7, 'x')))
   made.push(temp)
@@ -601,31 +601,31 @@ test("on Linux, a TMPDIR too long for Chrome's socket gets shot and run's window
   made.push(dir)
   // Headless, so the window needs no display.
   const window = wrapper(dir, ['--headless=new'])
-  // What shot leaves is printed before the window starts, which would otherwise remove it too.
   const script = [
-    "import { readdirSync } from 'node:fs'",
+    "import { existsSync, readFileSync, readdirSync } from 'node:fs'",
     `import { shoot } from ${JSON.stringify(pathToFileURL(join(ROOT, 'src', 'shot.ts')).href)}`,
     `import { openWindow } from ${JSON.stringify(pathToFileURL(join(ROOT, 'src', 'chrome.ts')).href)}`,
-    `await shoot(${JSON.stringify({ dir: 'games/pong', at: [1], out: join(dir, 'frame.png') })}).catch((error) => console.log(error.message))`,
-    `console.log(JSON.stringify(readdirSync(${JSON.stringify(temp)})))`,
-    "await openWindow('http://127.0.0.1:9/')?.exited",
+    `await shoot(${JSON.stringify({ dir: 'games/pong', at: [1], out: join(dir, 'frame.png') })})`,
+    `const shot = existsSync(${JSON.stringify(join(dir, 'frame.png'))})`,
+    `const shotEnv = readFileSync(${JSON.stringify(join(dir, 'env'))}, 'utf8').split('\\n').find((line) => line.startsWith('TMPDIR='))`,
+    `const { rmSync } = await import('node:fs')`,
+    `rmSync(${JSON.stringify(join(dir, 'env'))}, { force: true })`,
+    "const opened = openWindow('http://127.0.0.1:9/')",
+    `for (let i = 0; i < 100 && !existsSync(${JSON.stringify(join(dir, 'env'))}); i++) await new Promise((done) => setTimeout(done, 50))`,
+    "opened?.close()",
+    "await opened?.closed",
+    `const runEnv = readFileSync(${JSON.stringify(join(dir, 'env'))}, 'utf8').split('\\n').find((line) => line.startsWith('TMPDIR='))`,
+    `console.log(JSON.stringify({ shot, shotTemp: shotEnv?.startsWith('TMPDIR=/tmp/'), runEnv, left: readdirSync(${JSON.stringify(temp)}) }))`,
   ].join('\n')
   const env = { ...process.env, TMPDIR: temp, TEMP: temp, TMP: temp, CHROME_PATH: window }
   const result = spawnSync(process.execPath, ['--input-type=module', '-e', script], { cwd: ROOT, env, encoding: 'utf8', timeout: 45_000, killSignal: 'SIGKILL' })
-  const hint = `as Chrome on Linux does in a TMPDIR over 62 bytes, where its socket goes, and ${temp} is ${Buffer.byteLength(temp)}; set TMPDIR to a shorter folder, like /tmp`
-  const [shot, leftByShot] = result.stdout.trim().split('\n')
-  // Which signal or exit code Chrome ends with there depends on its build.
-  const ended = (message: string | undefined) => message?.replace(/ \((exit code \d+|signal SIG[A-Z0-9]+)\),/, ' (how it ended),')
-  assert.deepEqual(
-    { status: result.status, shot: ended(shot), leftByShot: JSON.parse(leftByShot ?? 'null'), run: ended(result.stderr.trim()), left: readdirSync(temp) },
-    {
-      status: 0,
-      shot: `Chrome at ${window} didn't start: it exited as soon as it started (how it ended), ${hint}`,
-      leftByShot: ['org.chromium.Chromium.others'],
-      run: `Chrome at ${window} exited as soon as it started (how it ended), ${hint}.`,
-      left: ['org.chromium.Chromium.others'],
-    },
-  )
+  assert.equal(result.status, 0, result.stdout + result.stderr)
+  assert.deepEqual(JSON.parse(result.stdout.trim()), {
+    shot: true,
+    shotTemp: true,
+    runEnv: 'TMPDIR=/tmp',
+    left: ['org.chromium.Chromium.others'],
+  }, result.stderr)
 })
 
 test("a new socket folder goes only when its socket's path would pass the 107 bytes Linux allows, so one whose socket fits exactly stays", { skip: (process.platform !== 'linux' && "the cap is Linux's") || (!roomFor(66) && "the system's temporary folder is too long to hold a 66-byte TMPDIR") }, () => {
@@ -679,7 +679,13 @@ const sh = (word: string) => `'${word.replaceAll("'", `'\\''`)}'`
 // A launcher like Linux's google-chrome scripts, which put their own switches before ThreeJam's; this one also notes what it was given, and its process ID, which Chrome takes over, after running any shell lines it's given first.
 function wrapper(dir: string, switches: readonly string[], first: readonly string[] = []): string {
   const file = join(dir, 'chrome')
-  const lines = ['#!/bin/sh', `echo $$ > ${sh(join(dir, 'pid'))}`, `env > ${sh(join(dir, 'env'))}`, `printf '%s\\n' "$@" > ${sh(join(dir, 'args'))}`, ...first, `exec ${[chrome ?? 'no Chrome', ...switches].map(sh).join(' ')} "$@"`]
+  // Publish each file only once it's whole, since tests read it as soon as it exists.
+  const publish = (command: string, name: string) => {
+    const target = sh(join(dir, name))
+    const pending = `${sh(join(dir, name + '.'))}$$`
+    return `${command} > ${pending} && mv -f ${pending} ${target}`
+  }
+  const lines = ['#!/bin/sh', publish('echo $$', 'pid'), publish('env', 'env'), publish(`printf '%s\\n' "$@"`, 'args'), ...first, `exec ${[chrome ?? 'no Chrome', ...switches].map(sh).join(' ')} "$@"`]
   writeFileSync(file, `${lines.join('\n')}\n`, { mode: 0o755 })
   return file
 }

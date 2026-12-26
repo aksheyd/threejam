@@ -115,7 +115,9 @@ const runsGame = { readOnlyHint: false, destructiveHint: true, idempotentHint: f
 const MCP_REPLY_LIMIT = 100_000
 const serving = process.argv.slice(2).includes('--mcp')
 // A stdio MCP client shuts its server down by closing the pipe that is the server's stdin, as a batch piped into the server does once it's written. The calls still running get 2 s to finish and reply: once they're done, nothing holds the process, which exits by itself, and the timer, which holds nothing either, ends any call still running after that.
-if (serving) process.stdin.once('close', () => setTimeout(shutDown, 2000).unref())
+if (serving) process.stdin.once('close', () => {
+  setTimeout(shutDown, 2000).unref()
+})
 
 // The MCP SDK writes each answer to stdout whole, and gives some before ThreeJam runs, which unlessStopped never sees: a list of the tools, a ping, a call to a tool it lacks, and a refusal of a call whose arguments don't fit the tool's schema, which has no code. So that refusal gets the code every other failure starts with as it's written, and once shots are stopping nothing is written, as no call answers then.
 const SDK_REFUSAL = 'Input validation error: '

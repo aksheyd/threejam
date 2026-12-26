@@ -51,9 +51,13 @@ Every release of [`threejam`](https://www.npmjs.com/package/threejam), newest fi
 
 - `look` faces targets that are extremely far away or extremely close.
 
+- An MCP server that its client kills during a screenshot removes the screenshot's temporary folders on Linux, macOS, and Windows, even when the client hasn't closed the server's input.
 - Very heavy bodies are pushed out of the objects they overlap, and joints hold them as they hold lighter bodies.
 - `Math.hypot` gives the same result in every browser during `start`, `update`, and drivers.
 - On macOS, `run` opens its window without accessing the user's keychain, so the window loads when the home folder has no keychain.
+
+- On Linux, `shot` and `run` start Chrome with `/tmp` when `TMPDIR` is too long for Chrome's socket.
+- Browser pages play sound files requested before those files finished decoding.
 
 - On Windows, stopping a screenshot no longer prints a `taskkill` error when a browser process has already ended.
 - A mouse button and a finger on the screen hold `Mouse` independently, and `engine.reset()` drops a tap that was released before the reset while keeping keys that are still held.

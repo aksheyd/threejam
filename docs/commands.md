@@ -73,7 +73,7 @@ Every command that loads a game bundles it first, for the sandbox described belo
 
 `shot` and `run` start Chrome with no DevTools port and only the environment variables a browser needs, which for `shot`'s headless Chrome leaves out the display, so `shot` works even where `DISPLAY` names one that's gone or refuses it, as over SSH. ThreeJam's switches come last and override a wrapper script's, like the `google-chrome` launchers on Linux, but a wrapper can still add switches that have no opposite, like `--no-sandbox`.
 
-On Linux, Chrome can't start in a `TMPDIR` over 62 bytes, or 66 for Google Chrome, since the socket it makes there would pass the 107 bytes Linux allows; `shot` and `run` then say to set `TMPDIR` to a shorter folder, like `/tmp`.
+On Linux, `shot` and `run` give Chrome `/tmp` when `TMPDIR` is too long for Chrome's socket, whose path can be at most 107 bytes.
 
 ## Output and errors
 

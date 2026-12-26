@@ -1,4 +1,5 @@
 import { SOUNDS, type Eye, type SoundEntry } from '../types.ts'
+import { isSoundFile } from '../assets.ts'
 import { loadSounds, type Assets } from './assets.ts'
 
 type Wave = OscillatorType | 'noise'
@@ -33,6 +34,9 @@ export class Speaker {
   readonly #out = new GainNode(this.#context, { gain: 0.5 })
   readonly #noise = noise(this.#context)
   readonly #files = new Map<string, AudioBuffer>()
+  readonly #loading: Set<string>
+  // A few sounds that started before their files were decoded, played once the files are ready.
+  #pending: Array<{ readonly name: string; readonly play: () => void }> = []
   // Sounds the key or button press that wakes the audio started, played once the audio runs.
   #waking: Array<() => void> | undefined
   // Sources that started and haven't ended, with the gain each ends in.
@@ -40,7 +44,17 @@ export class Speaker {
 
   constructor(assets: Assets) {
     this.#out.connect(this.#context.destination)
-    void loadSounds(assets, this.#context, (error) => console.error(error), (name, buffer) => void this.#files.set(name, buffer))
+    this.#loading = new Set(Object.keys(assets).filter(isSoundFile))
+    void loadSounds(assets, this.#context, (error) => console.error(error), (name, buffer) => {
+      this.#files.set(name, buffer)
+      this.#loading.delete(name)
+      const ready = this.#pending.filter((sound) => sound.name === name)
+      this.#pending = this.#pending.filter((sound) => sound.name !== name)
+      for (const sound of ready) sound.play()
+    }).then(() => {
+      this.#loading.clear()
+      this.#pending = []
+    })
   }
 
   // Browsers keep a page silent until a key or button press.
@@ -63,6 +77,7 @@ export class Speaker {
 
   // A reset drops the sounds of the game before it.
   clear(): void {
+    this.#pending = []
     if (this.#waking !== undefined) this.#waking.length = 0
     for (const [source, gain] of this.#playing) {
       source.stop()
@@ -102,6 +117,10 @@ export class Speaker {
       source.connect(gain).connect(this.#out)
       source.start(now)
       this.#track(source, gain)
+      return
+    }
+    if (this.#loading.has(name)) {
+      if (this.#pending.length < 32) this.#pending.push({ name, play: () => this.play(sound, listener) })
       return
     }
     const builtIn = SOUNDS.find((sound) => sound === name)

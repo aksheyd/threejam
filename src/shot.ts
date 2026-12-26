@@ -1,10 +1,10 @@
 import type { InputOptions } from './input.ts'
-import { ChildProcess } from 'node:child_process'
+import { ChildProcess, spawn } from 'node:child_process'
 import { subscribe, unsubscribe } from 'node:diagnostics_channel'
 import { once } from 'node:events'
-import { accessSync, constants, mkdtempSync, rmSync, statSync } from 'node:fs'
+import { accessSync, constants, mkdtempSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { dirname, join, sep } from 'node:path'
+import { dirname, join, resolve, sep } from 'node:path'
 import { finished } from 'node:stream/promises'
 import type { Browser, CDPSession, Page } from 'puppeteer-core'
 import { BrowserError, GameError, IoError, UsageError, quote } from './errors.ts'
@@ -189,8 +189,11 @@ async function drawFrames({ dir, at, out, seed, press, hold, pointer, look, driv
     const startup = collector?.begin('startup')
     try {
       server = await serve({ page })
-      profile = mkdtempSync(join(tmpdir(), 'threejam-chrome-'))
+      const watched = process.platform === 'win32' || process.argv.slice(2).includes('--mcp')
+      profile = mkdtempSync(join(tmpdir(), watched ? `threejam-chrome-${process.pid}_` : 'threejam-chrome-'))
+      if (watched && process.argv.slice(2).includes('--mcp')) startExitCleanup()
       temp = shotTemp()
+      if (watched && temp !== undefined) writeFileSync(join(profile, 'threejam-temp'), resolve(temp))
       browser = await launchChrome(chrome, { profile, ...(temp === undefined ? {} : { temp }), protocolTimeout: callLimit(timeout), signal: killer.signal, ...(collector === undefined ? {} : { switches: ['--enable-precise-memory-info'] }) })
       socket = socketFolder(profile)
       tab = await unlessKilled(killer.signal, browser.newPage())
@@ -318,8 +321,8 @@ async function drawFrames({ dir, at, out, seed, press, hold, pointer, look, driv
 function shotTemp(): string | undefined {
   if (process.platform !== 'linux') return undefined
   const base = process.env.TMPDIR ?? tmpdir()
-  if (tmpdirHint(base) !== undefined) return undefined
-  for (const folder of base === '/tmp' ? [base] : [base, '/tmp']) {
+  const folders = tmpdirHint(base) !== undefined ? ['/tmp'] : base === '/tmp' ? [base] : [base, '/tmp']
+  for (const folder of folders) {
     if (tmpdirHint(join(folder, 'XXXXXX')) !== undefined) continue
     try {
       return mkdtempSync(`${folder}${folder.endsWith(sep) ? '' : sep}`)
@@ -420,6 +423,67 @@ export function unlessStopped<T>(call: () => Promise<T>): Promise<T> {
     (value) => (halted() ? new Promise<never>(() => {}) : value),
     (error: unknown) => (halted() ? new Promise<never>(() => {}) : Promise.reject(error)),
   )
+}
+
+// An MCP client can kill its server at any time; a separate process removes the profiles this server leaves.
+let exitCleanupStarted = false
+
+function startExitCleanup(): void {
+  if (exitCleanupStarted) return
+  exitCleanupStarted = true
+  cleanProfilesAfterExit()
+}
+
+export function cleanProfilesAfterExit(pid = process.pid, dir = tmpdir()): ChildProcess {
+  const script = `
+const fs = require('node:fs');
+const path = require('node:path');
+const pid = Number(process.argv[1]);
+const dir = process.argv[2];
+function linked(read) {
+  try { return read(); } catch { return undefined; }
+}
+function clean(attempt) {
+  let failed = false;
+  let found = false;
+  try {
+    for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+      if (!entry.isDirectory() || !entry.name.startsWith('threejam-chrome-' + pid + '_')) continue;
+      found = true;
+      const profile = path.join(dir, entry.name);
+      try {
+        const link = linked(() => fs.readlinkSync(path.join(profile, 'SingletonSocket')));
+        if (link !== undefined) {
+          const socket = path.dirname(path.resolve(profile, link));
+          if (/^(com\\.google\\.Chrome|org\\.chromium\\.Chromium)\\.\\w{6}$/.test(path.basename(socket))) {
+            for (const name of ['SingletonSocket', 'SingletonCookie']) fs.rmSync(path.join(socket, name), { force: true });
+            try { fs.rmdirSync(socket); } catch {}
+          }
+        }
+        const temp = linked(() => fs.readFileSync(path.join(profile, 'threejam-temp'), 'utf8'));
+        if (temp !== undefined && path.isAbsolute(temp)) fs.rmSync(temp, { recursive: true, force: true, maxRetries: 3 });
+        fs.rmSync(profile, { recursive: true, force: true, maxRetries: 3 });
+      } catch { failed = true; }
+    }
+  } catch {}
+  if (failed && attempt < 20) setTimeout(() => clean(attempt + 1), 250);
+  else if (found && attempt === 0) setTimeout(() => clean(1), 500);
+}
+function check() {
+  try { process.kill(pid, 0); }
+  catch (error) {
+    if (error.code === 'ESRCH') return clean(0);
+  }
+  setTimeout(check, 100);
+}
+check();
+`
+  const env = { ...process.env }
+  delete env.NODE_OPTIONS
+  const helper = spawn(process.execPath, ['-e', script, String(pid), dir], { detached: true, stdio: 'ignore', windowsHide: true, cwd: dirname(process.execPath), env })
+  helper.once('error', () => {})
+  helper.unref()
+  return helper
 }
 
 // Stops the shots still running as a signal does, so that each kills its Chrome, removes what it made, and answers no call, and waits at most ms milliseconds for them, as an MCP server does before it exits. The time starts before they're stopped, since on Windows Puppeteer kills each Chrome with a taskkill that holds this process until it's done.
