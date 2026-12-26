@@ -45,6 +45,8 @@ export interface GlbDocument {
   readonly skins?: readonly GlbSkin[]
   readonly animations?: readonly GlbAnimation[]
   readonly materials?: readonly Record<string, unknown>[]
+  readonly textures?: readonly { readonly source?: number; readonly sampler?: number }[]
+  readonly samplers?: readonly { readonly magFilter?: number; readonly minFilter?: number; readonly wrapS?: number; readonly wrapT?: number }[]
 }
 
 interface GlbBuffer {
@@ -272,6 +274,7 @@ function int(value: unknown): value is number {
 function validateAccessors(where: string, doc: GlbDocument, bin: Uint8Array): void {
   const accessors = doc.accessors ?? []
   if (!Array.isArray(accessors)) throw new GameError(`${where} has an invalid accessors list`)
+  let zeros = 0
   const views = doc.bufferViews ?? []
   const viewRange = (i: number, what: string, viewIndex: unknown, byteOffset: unknown, stride: number | undefined, count: number, elem: number) => {
     if (!int(viewIndex) || viewIndex >= views.length) throw new GameError(`${where} accessor ${i} has no valid bufferView for ${what}`)
@@ -288,13 +291,16 @@ function validateAccessors(where: string, doc: GlbDocument, bin: Uint8Array): vo
     if (!isRecord(raw)) throw new GameError(`${where} has an invalid accessor ${i}`)
     const acc: GlbAccessor = raw
     if (acc.componentType === undefined || acc.count === undefined || acc.type === undefined) throw new GameError(`${where} accessor ${i} needs a componentType, a count, and a type`)
-    if (!Object.hasOwn(COMPONENT_SIZES, acc.componentType) || !Object.hasOwn(TYPE_COMPONENTS, acc.type)) throw new GameError(`${where} accessor ${i} has an unknown componentType or type`)
+    if (typeof acc.componentType !== 'number' || typeof acc.type !== 'string' || !Object.hasOwn(COMPONENT_SIZES, acc.componentType) || !Object.hasOwn(TYPE_COMPONENTS, acc.type)) throw new GameError(`${where} accessor ${i} has an unknown componentType or type`)
     const size = COMPONENT_SIZES[acc.componentType]
     const comps = TYPE_COMPONENTS[acc.type]
     if (!int(acc.count)) throw new GameError(`${where} accessor ${i} has an invalid count`)
     const elem = size * comps
     if (acc.bufferView !== undefined) viewRange(i, 'its values', acc.bufferView, acc.byteOffset, undefined, acc.count, elem)
-    else if (acc.count * comps > ZEROS_MOST) throw new GameError(`${where} accessor ${i} has no bufferView and ${acc.count} elements, more than ${ZEROS_MOST / comps}`)
+    else {
+      zeros += acc.count * comps
+      if (zeros > ZEROS_MOST) throw new GameError(`${where} accessor ${i} has no bufferView and takes the accessors with none past ${ZEROS_MOST} values`)
+    }
     const sparse = acc.sparse
     if (sparse !== undefined) {
       if (!isRecord(sparse) || !int(sparse.count) || sparse.count < 1 || sparse.count > acc.count || !isRecord(sparse.indices) || !isRecord(sparse.values)) {
@@ -366,10 +372,10 @@ function validateStructure(where: string, doc: GlbDocument, bin: Uint8Array): vo
     }
   }
   for (const [i, mesh] of meshes.entries()) {
-    if (!isRecord(mesh) || !Array.isArray(mesh.primitives)) continue
+    if (!isRecord(mesh) || !Array.isArray(mesh.primitives)) throw new GameError(`${where} mesh ${i} needs a list of primitives`)
     if (mesh.weights !== undefined && !list(mesh.weights, `weights of mesh ${i}`).every((w) => typeof w === 'number')) throw new GameError(`${where} mesh ${i} has invalid weights`)
-    for (const prim of mesh.primitives) {
-      if (!isRecord(prim)) continue
+    for (const [k, prim] of mesh.primitives.entries()) {
+      if (!isRecord(prim)) throw new GameError(`${where} mesh ${i} has an invalid primitive ${k}`)
       const attributes = prim.attributes
       if (attributes !== undefined) {
         if (!isRecord(attributes)) throw new GameError(`${where} mesh ${i} has invalid attributes`)
@@ -392,6 +398,29 @@ function validateStructure(where: string, doc: GlbDocument, bin: Uint8Array): vo
           for (const value of Object.values(target)) if (!ref(value, accessors.length)) throw new GameError(`${where} mesh ${i} has a morph target that is not an accessor`)
         }
       }
+    }
+  }
+  const materials = list(doc.materials, 'materials')
+  const textures = list(doc.textures, 'textures')
+  const samplers = list(doc.samplers, 'samplers')
+  const images = list(doc.images, 'images')
+  for (const [i, m] of materials.entries()) {
+    if (!isRecord(m)) throw new GameError(`${where} has an invalid material ${i}`)
+    if (m.pbrMetallicRoughness !== undefined && !isRecord(m.pbrMetallicRoughness)) throw new GameError(`${where} material ${i} has an invalid pbrMetallicRoughness`)
+  }
+  for (const [i, t] of textures.entries()) {
+    if (!isRecord(t)) throw new GameError(`${where} has an invalid texture ${i}`)
+    if (t.source !== undefined && !ref(t.source, images.length)) throw new GameError(`${where} texture ${i} names an image it does not have`)
+    if (t.sampler !== undefined && !ref(t.sampler, samplers.length)) throw new GameError(`${where} texture ${i} names a sampler it does not have`)
+  }
+  for (const [i, s] of samplers.entries()) if (!isRecord(s)) throw new GameError(`${where} has an invalid sampler ${i}`)
+  for (const [i, m] of images.entries()) if (!isRecord(m)) throw new GameError(`${where} has an invalid image ${i}`)
+  for (const [i, anim] of list(doc.animations, 'animations').entries()) {
+    if (!isRecord(anim)) throw new GameError(`${where} has an invalid animation ${i}`)
+    const as = list(anim.samplers, `samplers of animation ${i}`)
+    for (const [k, s] of as.entries()) if (!isRecord(s)) throw new GameError(`${where} animation ${i} has an invalid sampler ${k}`)
+    for (const [k, c] of list(anim.channels, `channels of animation ${i}`).entries()) {
+      if (!isRecord(c) || !isRecord(c.target) || !ref(c.sampler, as.length)) throw new GameError(`${where} animation ${i} has an invalid channel ${k}`)
     }
   }
   for (const [i, scene] of list(doc.scenes, 'scenes').entries()) {
@@ -427,7 +456,7 @@ function readComponent(view: DataView, type: number, off: number, normalized: bo
   }
 }
 
-// The most values an accessor with no bufferView may hold, since nothing in the file bounds it.
+// The most values a file's accessors with no bufferView may hold together, since nothing in the file bounds them.
 const ZEROS_MOST = 1 << 22
 
 // An accessor's values as floats, its sparse values laid over the rest, and normalized integers scaled to their range.

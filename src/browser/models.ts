@@ -12,8 +12,6 @@ export interface LoadedModel {
 }
 
 type GlbDoc = Omit<ParsedGlb['json'], 'materials' | 'meshes' | 'nodes' | 'skins' | 'animations'> & {
-  readonly textures?: readonly { readonly source?: number; readonly sampler?: number }[]
-  readonly samplers?: readonly { readonly magFilter?: number; readonly minFilter?: number; readonly wrapS?: number; readonly wrapT?: number }[]
   readonly materials?: readonly GlbMaterial[]
   readonly meshes?: readonly { readonly name?: string; readonly primitives?: readonly GlbPrimitive[]; readonly weights?: readonly number[] }[]
   readonly nodes?: readonly {

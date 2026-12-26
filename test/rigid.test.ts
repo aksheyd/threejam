@@ -368,3 +368,24 @@ test('a pitch spin that crosses π/2 keeps yaw and angle continuous', () => {
   }
   assert.ok(most > Math.PI, `pitch reached ${most}`)
 })
+
+test('a free yaw or angle keeps turning when pitch passes π/2 with the other locked', () => {
+  for (const [lock, rates, free] of [
+    [{ lockRotationY: true }, { vPitch: 3, vAngle: 3 }, 'angle'],
+    [{ lockRotationZ: true }, { vPitch: 3, vYaw: 3 }, 'yaw'],
+  ] as const) {
+    const game = defineGame({
+      entities: { b: { ...box(0, 0, 0), gravityScale: 0, angularDrag: 0, ...rates, ...lock } },
+      update() {},
+    })
+    const { snapshots } = simulate(game, { ticks: 80, every: 1 })
+    const at = (tick: number) => snapshots[tick].entities[0]
+    const before = at(25)
+    const after = at(80)
+    assert.ok(Number(before.pitch) < Math.PI / 2 && Number(after.pitch) > Math.PI / 2 + 0.5, `pitch ${before.pitch} to ${after.pitch}`)
+    assert.equal(Number(after[free === 'angle' ? 'yaw' : 'angle'] ?? 0), 0)
+    const grown = Number(after[free]) - Number(at(40)[free])
+    assert.ok(Math.abs(grown - (3 * 40) / 60) < 0.2, `${free} grew ${grown}`)
+    assert.ok(Math.abs(Number(after[free === 'angle' ? 'vAngle' : 'vYaw']) - 3) < 0.1, `${free} rate ${after.vAngle} ${after.vYaw}`)
+  }
+})

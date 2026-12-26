@@ -105,6 +105,8 @@ interface BodyState extends Body {
   disturbed: boolean
   carried: boolean
   euler: [number, number, number]
+  rates: [number, number, number]
+  rated: [number, number, number]
   kprev: { readonly x: number; readonly y: number; readonly z: number; readonly cx: number; readonly cy: number; readonly cz: number; readonly q: [number, number, number, number] } | undefined
 }
 
@@ -126,7 +128,7 @@ function newBody(entity: Stored): BodyState {
     synced: false, seen: e.visible, solid: false, spawns: entity.spawns.count, key: '',
     wxw: { x: 0, y: 0, z: 0, yaw: 0, pitch: 0, angle: 0, vYaw: 0, vPitch: 0, vAngle: 0, vx: 0, vy: 0, vz: 0 },
     locked: undefined, asleep: false, still: 0, island: UNSET, touching: new Set(), kprev: undefined,
-    disturbed: false, carried: false, euler: [e.yaw, e.pitch, e.angle],
+    disturbed: false, carried: false, euler: [e.yaw, e.pitch, e.angle], rates: [0, 0, 0], rated: [0, 0, 0],
   }
   b.island = b
   return b
@@ -262,16 +264,11 @@ function eulerBasis(yaw: number, pitch: number, locked: readonly boolean[]): [nu
   const sp = sin(pitch)
   const free = [!locked[0], !locked[1], !locked[2]]
   if (Math.abs(cp) < GIMBAL) {
-    // Yaw and angle turn about one line here, so one lock holds both.
-    if (!free[0] || !free[2]) {
-      free[0] = false
-      free[2] = false
-    }
-    free[2] = false
-    // A turns yaw and pitch rates; the angle axis is the line itself.
+    // Yaw and angle turn about one line here; the free one of them takes the turn about it.
+    if (free[0] && free[2]) free[2] = false
     return [
       [0, cy, 0, 1, 0, 0 - sp, 0, 0 - sy, 0],
-      [0, 1, 0, cy, 0, 0 - sy, 0, 0, 0],
+      free[2] ? [0, 0, 0, cy, 0, 0 - sy, 0, 0 - 1 / sp, 0] : [0, 1, 0, cy, 0, 0 - sy, 0, 0, 0],
       free,
     ]
   }
@@ -1080,10 +1077,16 @@ export class PhysicsWorld {
       b.invILocal = dynamic && turns ? inverseInertia(shapeOfEntity(entity, this.#models), e.mass) : [0, 0, 0]
     }
     if (reset || ratesChanged || !b.synced) {
+      b.rates[0] = e.vYaw
+      b.rates[1] = e.vPitch
+      b.rates[2] = e.vAngle
       const w = ratesToWorld(e)
       b.wx = turns ? w[0] : 0
       b.wy = turns ? w[1] : 0
       b.wz = turns ? w[2] : 0
+      b.rated[0] = b.wx
+      b.rated[1] = b.wy
+      b.rated[2] = b.wz
     }
     if (!turns) {
       b.wx = 0
@@ -1159,26 +1162,40 @@ export class PhysicsWorld {
     for (let i = 0; i < 3; i++) for (let j = 0; j < 3; j++) m[i * 3 + j] = t[i * 3] * A[j * 3] + t[i * 3 + 1] * A[j * 3 + 1] + t[i * 3 + 2] * A[j * 3 + 2]
   }
 
-  // Takes the locked Euler rates out of a body's spin.
+  // Takes the locked Euler rates out of a body's spin, and keeps its free Euler rates as the pitch turns.
   #holdLocks(b: BodyState): void {
     const locked = b.locked
     if (locked === undefined) return
-    const e = { yaw: b.euler[0], pitch: b.euler[1], vYaw: 0, vPitch: 0, vAngle: 0 }
-    const rates = worldToRates(e, b.wx, b.wy, b.wz)
-    const [, , free] = eulerBasis(b.euler[0], b.euler[1], locked)
-    e.vYaw = free[0] ? rates[0] : 0
-    e.vPitch = free[1] ? rates[1] : 0
-    e.vAngle = free[2] ? rates[2] : 0
-    const w = ratesToWorld(e)
-    b.wx = w[0]
-    b.wy = w[1]
-    b.wz = w[2]
+    const [, Ainv, free] = eulerBasis(b.euler[0], b.euler[1], locked)
+    const dx = b.wx - b.rated[0]
+    const dy = b.wy - b.rated[1]
+    const dz = b.wz - b.rated[2]
+    for (let i = 0; i < 3; i++) {
+      b.rates[i] += Ainv[i * 3] * dx + Ainv[i * 3 + 1] * dy + Ainv[i * 3 + 2] * dz
+      if (!free[i]) b.rates[i] = 0
+    }
+    // Both yaw and angle free at gimbal: angle's rate moves into yaw's.
+    if (!locked[0] && !locked[2] && !free[2]) {
+      const sp = sin(b.euler[1])
+      b.rates[0] -= b.rates[2] * sp
+      b.rates[2] = 0
+    }
+    const w = ratesToWorld({ yaw: b.euler[0], pitch: b.euler[1], vYaw: b.rates[0], vPitch: b.rates[1], vAngle: b.rates[2] })
+    b.wx = b.rated[0] = w[0]
+    b.wy = b.rated[1] = w[1]
+    b.wz = b.rated[2] = w[2]
+  }
+
+  #rates(b: BodyState): Vec3 {
+    const e = b.entity.engine
+    if (b.locked === undefined) return worldToRates(e, b.wx, b.wy, b.wz)
+    this.#holdLocks(b)
+    return [b.rates[0], b.rates[1], b.rates[2]]
   }
 
   #writeRates(b: BodyState): void {
     const e = b.entity.engine
-    if (b.locked !== undefined) this.#holdLocks(b)
-    const rates = worldToRates(e, b.wx, b.wy, b.wz)
+    const rates = this.#rates(b)
     e.vYaw = rates[0] + 0
     e.vPitch = rates[1] + 0
     e.vAngle = rates[2] + 0
@@ -1351,7 +1368,16 @@ export class PhysicsWorld {
         if (!b.dynamic || !b.turns) continue
         if (b.locked !== undefined) this.#holdLocks(b)
         const w = Math.sqrt(b.wx * b.wx + b.wy * b.wy + b.wz * b.wz)
-        if (w > MAX_SPIN) {
+        if (b.locked !== undefined) {
+          const most = Math.max(Math.abs(b.rates[0]), Math.abs(b.rates[1]), Math.abs(b.rates[2]))
+          if (most > MAX_SPIN) {
+            const k = MAX_SPIN / most
+            b.rates[0] *= k
+            b.rates[1] *= k
+            b.rates[2] *= k
+            this.#holdLocks(b)
+          }
+        } else if (w > MAX_SPIN) {
           const k = MAX_SPIN / w
           b.wx *= k
           b.wy *= k
@@ -1392,7 +1418,7 @@ export class PhysicsWorld {
           e.yaw = t.yaw + 0
           e.pitch = t.pitch + 0
           e.angle = t.angle + 0
-          const rates = worldToRates(e, b.wx, b.wy, b.wz)
+          const rates = this.#rates(b)
           e.vYaw = rates[0] + 0
           e.vPitch = rates[1] + 0
           e.vAngle = rates[2] + 0
@@ -1468,9 +1494,38 @@ export class PhysicsWorld {
         b.wx *= damp
         b.wy *= damp
         b.wz *= damp
+        if (b.locked !== undefined) {
+          b.rated[0] *= damp
+          b.rated[1] *= damp
+          b.rated[2] *= damp
+          b.rates[0] *= damp
+          b.rates[1] *= damp
+          b.rates[2] *= damp
+        }
       }
-      this.#turn(b, b.wx * h, b.wy * h, b.wz * h)
+      if (b.locked !== undefined) {
+        this.#holdLocks(b)
+        this.#turnEuler(b, b.rates[0] * h, b.rates[1] * h, b.rates[2] * h)
+      } else this.#turn(b, b.wx * h, b.wy * h, b.wz * h)
     }
+  }
+
+  // Turns a locked body by Euler increments, its locked fields staying.
+  #turnEuler(b: BodyState, dyaw: number, dpitch: number, dangle: number): void {
+    const locked = b.locked
+    if (locked === undefined) return
+    const [, , free] = eulerBasis(b.euler[0], b.euler[1], locked)
+    const e = { yaw: b.euler[0], pitch: b.euler[1], angle: b.euler[2] }
+    if (free[0]) e.yaw += dyaw
+    if (free[1]) e.pitch += dpitch
+    if (free[2]) e.angle += dangle
+    b.euler[0] = e.yaw
+    b.euler[1] = e.pitch
+    b.euler[2] = e.angle
+    b.q = [...quatOf(e)]
+    b.rot = matrixOfQuat(b.q)
+    this.#worldInertia(b)
+    this.#holdLocks(b)
   }
 
   // Turns a body about its center of mass by a rotation vector.
@@ -1479,18 +1534,9 @@ export class PhysicsWorld {
     if (angle === 0) return
     if (b.locked !== undefined) {
       const e = { yaw: b.euler[0], pitch: b.euler[1], angle: b.euler[2] }
-      const rates = worldToRates(e, x, y, z)
-      const [, , free] = eulerBasis(e.yaw, e.pitch, b.locked)
-      if (free[0]) e.yaw += rates[0]
-      if (free[1]) e.pitch += rates[1]
-      if (free[2]) e.angle += rates[2]
-      b.euler[0] = e.yaw
-      b.euler[1] = e.pitch
-      b.euler[2] = e.angle
-      b.q = [...quatOf(e)]
-      b.rot = matrixOfQuat(b.q)
-      this.#worldInertia(b)
-      this.#holdLocks(b)
+      const [, Ainv, free] = eulerBasis(e.yaw, e.pitch, b.locked)
+      const rate = (i: number) => Ainv[i * 3] * x + Ainv[i * 3 + 1] * y + Ainv[i * 3 + 2] * z
+      this.#turnEuler(b, rate(0), rate(1), rate(2))
       return
     }
     const half = angle / 2
@@ -1706,6 +1752,8 @@ export class PhysicsWorld {
         b.asleep = true
         b.vx = b.vy = b.vz = 0
         b.wx = b.wy = b.wz = 0
+        b.rates.fill(0)
+        b.rated.fill(0)
         this.#writeRest(b)
       }
     }
