@@ -46,6 +46,7 @@ export type Failure =
   | { readonly kind: 'thrown'; readonly thrown: Thrown }
   | { readonly kind: 'timeout'; readonly at: Place }
   | { readonly kind: 'lost' }
+  | { readonly kind: 'memory' }
 
 export type Thrown = { readonly kind: 'error'; readonly name: string; readonly message: string; readonly stack: string } | { readonly kind: 'value'; readonly text: string }
 
@@ -65,10 +66,16 @@ export interface Modules {
 let stage: Stage = 'load'
 let updates = 0
 let collected: MetricsCollector | undefined
+let checkMemory: (() => void) | undefined
 
 // The bundle calls this before any of the game's modules load, which happens on the first run.
 export function sandbox(modules: Modules): void {
   // The realm has the language's built-ins and nothing else; its globals get fixed before a game can capture them.
+  const memory: unknown = Reflect.get(globalThis, 'threejamMemory')
+  if (typeof memory === 'function') {
+    Reflect.deleteProperty(globalThis, 'threejamMemory')
+    checkMemory = () => void Reflect.apply(memory, undefined, [])
+  }
   withStandIns()
   // Browser pages that aren't cross-origin isolated, like the ones ThreeJam serves and exports, have no SharedArrayBuffer.
   Reflect.deleteProperty(globalThis, 'SharedArrayBuffer')
@@ -114,7 +121,9 @@ function simulated(modules: Modules, request: Request): Omit<Extract<Reply, { ok
   let drive: Drive | undefined
   try {
     game = tracked(parseGame(defaultExport(loading(modules.game))))
+    checkMemory?.()
     drive = modules.driver === undefined ? undefined : trackedDriver(driverIn(loading(modules.driver), request.driver))
+    checkMemory?.()
   } catch (error) {
     startup?.end(true)
     throw error
@@ -139,6 +148,15 @@ function driverIn(module: unknown, name: string | undefined): Drive {
   throw new UsageError(`--driver ${name} must export default a function ({ world, tick, keys, pointer, random }) => keys or { keys, pointer }, or defineDriver(...)`)
 }
 
+function checked<T>(run: () => T): T {
+  if (checkMemory === undefined) return run()
+  try {
+    return run()
+  } finally {
+    checkMemory()
+  }
+}
+
 function tracked(game: Game): Game {
   const { start, update } = game
   return {
@@ -148,12 +166,12 @@ function tracked(game: Game): Game {
         ? undefined
         : (world, ctx) => {
             stage = 'start'
-            return start.call(game, world, ctx)
+            return checked(() => start.call(game, world, ctx))
           },
     update(world, ctx) {
       stage = 'update'
       updates += 1
-      return update.call(game, world, ctx)
+      return checked(() => update.call(game, world, ctx))
     },
   }
 }
@@ -161,10 +179,10 @@ function tracked(game: Game): Game {
 function trackedDriver(drive: Drive): Drive {
   return defineDriver(() => {
     stage = 'driver'
-    const driver = driverFor(drive)
+    const driver = checked(() => driverFor(drive))
     return (frame) => {
       stage = 'driver'
-      return driver(frame)
+      return checked(() => driver(frame))
     }
   })
 }

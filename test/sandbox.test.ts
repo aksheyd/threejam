@@ -134,7 +134,7 @@ test('a folder holds a file by the name its filesystem gives it, not by case fol
 })
 
 test("a runtime import of three fails in check, sim, and the page, pointing to the THREE a view receives, while import type from 'three' passes", () => {
-  const hint = /a game may import only its own folder and ThreeJam's files; use the THREE that init and draw receive in view\.ts, and import type from 'three' for its types$/
+  const hint = /a game may import only its own folder and 'threejam'; use the THREE that init and draw receive in view\.ts, and import type from 'three' for its types$/
   const inGame = folder({ 'game.ts': `import * as THREE from 'three'\n${game('', 'x: 0, w: 0.1')}`.replace('world.ball.x += 0.01', 'world.ball.x = THREE.MathUtils.clamp(2, 0, 1)') })
   const sim = threejam(['sim', inGame.dir, '--ticks', '1'])
   assert.equal(sim.code, 1, sim.out)

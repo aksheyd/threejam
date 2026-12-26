@@ -1,7 +1,7 @@
 // The import rule shared by the Node sandbox bundle (load.ts) and the browser page bundle (serve.ts): what a file may import depends on which entry reached it, told apart by where the importer sits, not on where the imported file sits.
 //
-//   game    -> its own folder and ThreeJam's files
-//   driver  -> its own folder, the game's folder, and ThreeJam's files
+//   game    -> its own folder and the public 'threejam' import
+//   driver  -> its own folder, the game's folder, and the public 'threejam' import
 //   engine  -> ThreeJam's files and their dependencies (three for the page)
 //
 // A game or driver folder inside the engine folder is refused, so a game placed in src/ or lib/ gets no engine trust, and nesting one folder in another never widens a set, since the most specific root wins.
@@ -21,8 +21,12 @@ export interface Roots {
 
 export interface ConfineOptions {
   readonly roots: Roots
-  // Absolute paths of the files the entry is allowed to pull in directly: the game.ts, a view.ts, and the --driver file.
+  // Absolute paths of the files the entry is allowed to pull in directly: the game.ts and a view.ts.
   readonly seeds: readonly string[]
+  // The --driver file, which must be in the driver's folder.
+  readonly driver?: string
+  // The game and view files as they are when a watched page builds again.
+  readonly refresh?: () => readonly string[]
 }
 
 const RESOLVING = Symbol('threejam.resolving')
@@ -58,9 +62,12 @@ export function roleOf(path: string, roots: Roots): Role | undefined {
   return undefined
 }
 
-// The role to judge an import by: the importer's, or engine for the generated entry, which sits in no folder.
-export function importerRole(importer: string, roots: Roots): Role {
-  return (isAbsolute(importer) ? roleOf(real(importer), roots) : undefined) ?? 'engine'
+// The role to judge an import by. The generated entries sit in no folder, and the engine's dependencies sit in node_modules; any other importer has no role and may import nothing.
+export function importerRole(importer: string, roots: Roots, namespace = 'file'): Role | undefined {
+  if (namespace === 'threejam') return importer === 'entry' || importer === 'page' ? 'engine' : undefined
+  if (namespace !== 'file' || !isAbsolute(importer)) return undefined
+  const path = real(importer)
+  return roleOf(path, roots) ?? (path.split(sep).includes('node_modules') ? 'engine' : undefined)
 }
 
 export function allows(role: Role, target: string, roots: Roots): boolean {
@@ -69,9 +76,9 @@ export function allows(role: Role, target: string, roots: Roots): boolean {
       // ThreeJam's own files and their dependencies, which come from a node_modules folder, like three for the page.
       return within(roots.engine, target) || target.split(sep).includes('node_modules')
     case 'game':
-      return within(roots.engine, target) || within(roots.game, target)
+      return !within(roots.engine, target) && within(roots.game, target)
     case 'driver':
-      return within(roots.engine, target) || within(roots.game, target) || (roots.driver !== undefined && within(roots.driver, target))
+      return !within(roots.engine, target) && (within(roots.game, target) || (roots.driver !== undefined && within(roots.driver, target)))
     default: {
       const _exhaustive: never = role
       return _exhaustive
@@ -82,9 +89,9 @@ export function allows(role: Role, target: string, roots: Roots): boolean {
 function reason(path: string, target: string, role: Role): string {
   const may =
     role === 'game'
-      ? "a game may import only its own folder and ThreeJam's files"
+      ? "a game may import only its own folder and 'threejam'"
       : role === 'driver'
-        ? "a driver may import only its folder, the game's folder, and ThreeJam's files"
+        ? "a driver may import only its folder, the game's folder, and 'threejam'"
         : "ThreeJam's files import only each other and their dependencies"
   const where = target === path ? '' : `, which is ${target.replaceAll(sep, '/')}`
   return `can't bundle ${quote(path)}${where}: ${may}${threeHint(path, role)}`
@@ -96,34 +103,52 @@ function threeHint(path: string, role: Role): string {
 }
 
 // The esbuild plugin that enforces the rule on every import. Register it last, after any plugin that serves a virtual module (like the page's assets), and handle the entry point in the caller; this plugin maps the threejam package to the engine and confines everything else.
-export function confinePlugin({ roots, seeds }: ConfineOptions): esbuild.Plugin {
-  const seedFiles = new Set<string>()
-  for (const seed of seeds) {
-    const resolved = real(seed)
-    // A game.ts, view.ts, or --driver that is a link out of its folder would otherwise smuggle the whole target tree in as the game or driver.
-    if (!within(roots.game, resolved) && !(roots.driver !== undefined && within(roots.driver, resolved))) {
-      throw new BuildError(`can't bundle ${quote(shown(seed))}, which is ${resolved.replaceAll(sep, '/')}: a game.ts, view.ts, or --driver must be a file in its own folder, not a link elsewhere`)
+export function confinePlugin({ roots, seeds, driver, refresh }: ConfineOptions): esbuild.Plugin {
+  const collect = (seeds: readonly string[]): Set<string> => {
+    const found = new Set<string>()
+    const entries: Array<[string, string]> = seeds.map((seed) => [seed, roots.game])
+    if (driver !== undefined && roots.driver !== undefined) entries.push([driver, roots.driver])
+    for (const [seed, root] of entries) {
+      const resolved = real(seed)
+      // A game.ts, view.ts, or --driver that is a link out of its folder would otherwise smuggle the whole target tree in as the game or driver.
+      if (!within(root, resolved)) {
+        throw new BuildError(`can't bundle ${quote(shown(seed))}, which is ${resolved.replaceAll(sep, '/')}: a game.ts, view.ts, or --driver must be a file in its own folder, not a link elsewhere`)
+      }
+      found.add(resolved)
     }
-    seedFiles.add(resolved)
+    return found
   }
+  let seedFiles = collect(seeds)
   return {
     name: 'threejam-confine',
     setup(build) {
+      if (refresh !== undefined) {
+        build.onStart(() => {
+          try {
+            seedFiles = collect(refresh())
+          } catch (error) {
+            seedFiles = new Set()
+            return { errors: [{ text: error instanceof Error ? error.message : String(error) }] }
+          }
+          return undefined
+        })
+      }
       build.onResolve({ filter: /.*/ }, async (args) => {
         if (args.pluginData === RESOLVING) return undefined
         if (args.kind === 'entry-point') return undefined
         if (args.path === NAME) return { path: engineFile('index') }
         const found = await build.resolve(args.path, { kind: args.kind, importer: args.importer, namespace: args.namespace, resolveDir: args.resolveDir, pluginData: RESOLVING })
-        const role = importerRole(args.importer, roots)
+        const role = importerRole(args.importer, roots, args.namespace)
+        if (role === undefined) return { errors: [{ text: `can't bundle ${quote(args.path)}: its importer ${quote(args.importer)} isn't part of the game, its driver, or ThreeJam` }] }
         if (found.errors.length > 0) return { errors: found.errors.map((error) => ({ ...error, text: `${error.text}${threeHint(args.path, role)}` })) }
         const target = real(found.path)
         // Only the generated entry, which belongs to no folder, pulls in the game, view, and driver files directly.
         if (role === 'engine' && seedFiles.has(target)) return { path: found.path }
-        if (found.namespace !== 'file' || found.external || !allows(role, target, roots)) return { errors: [{ text: reason(args.path, target, role) }] }
         // The metrics hold the real clock, which game code must not read.
         if (role !== 'engine' && INTERNAL_METRICS.test(basename(target)) && within(roots.engine, target)) {
           return { errors: [{ text: `can't bundle ${quote(args.path)}: only ThreeJam's engine imports its internal performance metrics` }] }
         }
+        if (found.namespace !== 'file' || found.external || !allows(role, target, roots)) return { errors: [{ text: reason(args.path, target, role) }] }
         return { path: found.path }
       })
     },

@@ -3,8 +3,9 @@ import { basename, dirname, join, resolve } from 'node:path'
 import * as esbuild from 'esbuild'
 import { mediaType } from './assets.ts'
 import { real } from './confine.ts'
+import { reasonOf } from './fs-errors.ts'
 import { engineFile } from './package.ts'
-import { BuildError, UsageError, quote } from './errors.ts'
+import { BuildError, IoError, UsageError, quote, show } from './errors.ts'
 import { bundleWithin, gameFiles, timeLimit } from './load.ts'
 import { metrics } from './metrics.ts'
 import { makeFolder, saveFile } from './output.ts'
@@ -33,7 +34,15 @@ export async function exportGame({ dir, out, seed, scripts = [], timeout }: { di
   exportPath(out)
   const sources = scripts.map(scriptAddress)
   const files = gameFiles(dir)
-  const address = (name: string) => dataUrl(join(files.folder, name))
+  let unread: IoError | undefined
+  const address = (name: string): string => {
+    try {
+      return dataUrl(join(files.folder, name))
+    } catch (error) {
+      if (error instanceof IoError) unread ??= error
+      throw error
+    }
+  }
   const collector = metrics.collector
   const bundle = async () => {
     const page = pageBuild({ files, address })
@@ -45,6 +54,7 @@ export async function exportGame({ dir, out, seed, scripts = [], timeout }: { di
       plugins: [...page.plugins, withoutMetrics],
     }).catch((failure: esbuild.BuildFailure) => failure)
     const result = await bundleWithin(build, timeLimit(timeout))
+    if (unread !== undefined) throw unread
     if (result instanceof Error) throw new BuildError(result.errors.map(formatMessage).join('; '))
     return result
   }
@@ -73,5 +83,9 @@ const withoutMetrics: esbuild.Plugin = {
 function dataUrl(path: string): string {
   const type = mediaType(path)
   if (type === undefined) throw new UsageError(`${path} isn't an image or sound file`)
-  return `data:${type};base64,${readFileSync(path).toString('base64')}`
+  try {
+    return `data:${type};base64,${readFileSync(path).toString('base64')}`
+  } catch (error) {
+    throw new IoError(`couldn't read ${show(basename(path))} in the game's folder: ${reasonOf(error)}`)
+  }
 }

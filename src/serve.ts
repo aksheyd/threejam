@@ -11,7 +11,7 @@ import { mediaType } from './assets.ts'
 import { confinePlugin, confineRoots } from './confine.ts'
 import { BuildError, UsageError } from './errors.ts'
 import { STAND_INS } from './guard.ts'
-import { assetsIn, bundleWithin, gameFiles, spawnTied, stopEsbuild, timeLimit, type GameFiles } from './load.ts'
+import { assetsIn, bundleLimit, bundleWithin, gameFiles, spawnTied, stopEsbuild, stopOverdueEsbuild, timeLimit, type GameFiles } from './load.ts'
 import { metrics, type MetricSpan } from './metrics.ts'
 import { NAME, engineFile } from './package.ts'
 import { Recording, savePlaytest, type Taken } from './playtest.ts'
@@ -54,44 +54,93 @@ async function buildFirstPage({ dir, config, driver, onRebuild, timeout }: PageO
   const collector = onRebuild === undefined ? undefined : metrics.collector
   let rebuilding: MetricSpan | undefined
   let rebuilds = 0
-  const started = esbuild.context({
-    ...page,
-    // Built in memory, since esbuild deletes a file it wrote when a later build fails, and a folder for one would outlive a run that's killed.
-    write: false,
-    sourcemap: config.mode === 'run' ? 'inline' : false,
-    plugins: [
-      ...page.plugins,
-      ...(collector === undefined
-        ? []
-        : [{
-            name: 'threejam-rebuild-metrics',
-            setup: (build: esbuild.PluginBuild) => {
-              build.onStart(() => {
-                // The first build is measured by buildPage as a whole.
-                if (rebuilds++ > 0) rebuilding = collector.begin('bundling')
-              })
-            },
-          }]),
-      {
-        name: 'threejam-rebuild',
-        setup: (build) =>
-          void build.onEnd((result) => {
-            rebuilding?.end(result.errors.length > 0)
-            rebuilding = undefined
-            const errors = result.errors.map(formatMessage)
-            const why = errors.length === 0 ? undefined : errors.join('\n')
-            // esbuild rebuilds over and over while a file it reads can't be, failing the same way each time, and a repeat leaves the page as it was.
-            if (why !== undefined && why === failure) return
-            if (why === undefined && result.outputFiles) bundle = result.outputFiles[0].contents
-            failure = why
-            builds += 1
-            if (firstEnded !== undefined) firstEnded(result.errors)
-            else onRebuild?.(errors)
-            firstEnded = undefined
-          }),
-      },
-    ],
-  })
+  let generation = 0
+  let disposed = false
+  let rebuildTimer: ReturnType<typeof setTimeout> | undefined
+  let current: Promise<esbuild.BuildContext> | undefined
+  const clearRebuild = () => {
+    clearTimeout(rebuildTimer)
+    rebuildTimer = undefined
+  }
+  const restart = async (old: number): Promise<void> => {
+    if (disposed || old !== generation) return
+    generation += 1
+    const seconds = bundleLimit(timeout)
+    const message = `bundling the saved game ran past its ${seconds} s time limit; a file it reads may never end, like a FIFO`
+    rebuilding?.end(true)
+    rebuilding = undefined
+    if (failure !== message) {
+      failure = message
+      builds += 1
+      onRebuild?.([message])
+    }
+    await stopOverdueEsbuild()
+    if (disposed) return
+    current = create()
+    try {
+      await (await current).watch()
+    } catch (error) {
+      if (!disposed) onRebuild?.([error instanceof Error ? error.message : String(error)])
+    }
+  }
+  const create = (): Promise<esbuild.BuildContext> => {
+    const own = generation
+    return esbuild.context({
+        ...page,
+        // Built in memory, since esbuild deletes a file it wrote when a later build fails, and a folder for one would outlive a run that's killed.
+        write: false,
+        sourcemap: config.mode === 'run' ? 'inline' : false,
+        plugins: [
+          ...page.plugins,
+          ...(collector === undefined
+            ? []
+            : [{
+                name: 'threejam-rebuild-metrics',
+                setup: (build: esbuild.PluginBuild) => {
+                  build.onStart(() => {
+                    // The first build is measured by buildPage as a whole.
+                    if (rebuilds++ > 0) rebuilding = collector.begin('bundling')
+                  })
+                },
+              }]),
+          ...(onRebuild === undefined
+            ? []
+            : [{
+                name: 'threejam-rebuild-timeout',
+                setup: (build: esbuild.PluginBuild) => {
+                  build.onStart(() => {
+                    if (disposed || own !== generation || firstEnded !== undefined) return
+                    clearRebuild()
+                    rebuildTimer = setTimeout(() => void restart(own), Math.min(Math.ceil(bundleLimit(timeout) * 1000), 2 ** 31 - 1))
+                    rebuildTimer.unref()
+                  })
+                },
+              }]),
+          {
+            name: 'threejam-rebuild',
+            setup: (build) =>
+              void build.onEnd((result) => {
+                if (disposed || own !== generation) return
+                clearRebuild()
+                rebuilding?.end(result.errors.length > 0)
+                rebuilding = undefined
+                const errors = result.errors.map(formatMessage)
+                const why = errors.length === 0 ? undefined : errors.join('\n')
+                // esbuild rebuilds over and over while a file it reads can't be, failing the same way each time, and a repeat leaves the page as it was.
+                if (why !== undefined && why === failure) return
+                if (why === undefined && result.outputFiles) bundle = result.outputFiles[0].contents
+                failure = why
+                builds += 1
+                if (firstEnded !== undefined) firstEnded(result.errors)
+                else onRebuild?.(errors)
+                firstEnded = undefined
+              }),
+          },
+        ],
+    })
+  }
+  const started = create()
+  current = started
   // A page that follows saves takes its first build from watch mode, since a build before it would leave watch mode a first build of its own, whose end would read as a save.
   const built = started.then(async (context) => (onRebuild ? context.watch().then(() => first) : (await context.rebuild().catch((failed: esbuild.BuildFailure) => failed)).errors))
   const errors = await bundleWithin(built, timeLimit(timeout))
@@ -111,7 +160,11 @@ async function buildFirstPage({ dir, config, driver, onRebuild, timeout }: PageO
     get build() {
       return builds
     },
-    dispose: () => context.dispose(),
+    dispose: async () => {
+      disposed = true
+      clearRebuild()
+      await (await (current ?? Promise.resolve(context))).dispose()
+    },
   }
 }
 
@@ -119,22 +172,29 @@ async function buildFirstPage({ dir, config, driver, onRebuild, timeout }: PageO
 export function pageBuild({ files, driver, address }: { files: GameFiles; driver?: string; address: (name: string) => string }) {
   const driverFile = driver === undefined ? undefined : resolve(driver)
   const roots = confineRoots({ game: files.folder, driver: driverFile === undefined ? undefined : dirname(driverFile) })
-  const seeds = [files.game, ...(files.view === undefined ? [] : [files.view]), ...(driverFile === undefined ? [] : [driverFile])]
+  const seedsOf = (current: GameFiles): string[] => [current.game, ...(current.view === undefined ? [] : [current.view])]
   // The game's own modules load only when play runs them, as in the sandbox's bundle, so it can raise the guard first.
   const load = (file: string) => `() => require(${JSON.stringify(file)})`
-  const entry = [
+  // Each build looks for view.ts again, since a save can add or remove it while run watches the folder.
+  const entry = (current: GameFiles): string => [
     "import assets from 'threejam:assets'",
     `import { play } from ${JSON.stringify(engineFile(join('browser', 'client')))}`,
-    `const view = ${files.view ? load(files.view) : '() => ({})'}`,
+    `const view = ${current.view ? load(current.view) : '() => ({})'}`,
     `const driver = ${driverFile ? load(driverFile) : 'undefined'}`,
-    `play({ game: ${load(files.game)}, view, driver, assets, config: window.THREEJAM, realm: ${JSON.stringify(realmGlobals())} })`,
+    `play({ game: ${load(current.game)}, view, driver, assets, config: window.THREEJAM, realm: ${JSON.stringify(realmGlobals())} })`,
   ].join('\n')
   // A module in no folder, unlike stdin, which esbuild places in its resolveDir, so the import rule judges what the entry pulls in as the engine's.
   const page: esbuild.Plugin = {
     name: 'threejam-page',
     setup(build) {
       build.onResolve({ filter: /^threejam:page$/ }, () => ({ path: 'page', namespace: 'threejam' }))
-      build.onLoad({ filter: /^page$/, namespace: 'threejam' }, () => ({ contents: entry, loader: 'ts', resolveDir: files.folder }))
+      build.onLoad({ filter: /^page$/, namespace: 'threejam' }, () => {
+        try {
+          return { contents: entry(gameFiles(files.folder)), loader: 'ts', resolveDir: files.folder, watchDirs: [files.folder] }
+        } catch (error) {
+          return { errors: [{ text: error instanceof Error ? error.message : String(error) }], watchDirs: [files.folder] }
+        }
+      })
     },
   }
   const assets: esbuild.Plugin = {
@@ -163,7 +223,7 @@ export function pageBuild({ files, driver, address }: { files: GameFiles; driver
     alias: { [NAME]: engineFile('index') },
     logLevel: 'silent',
     // The shared import rule claims every import the other plugins leave, so it comes last.
-    plugins: [page, assets, confinePlugin({ roots, seeds })],
+    plugins: [page, assets, confinePlugin({ roots, seeds: seedsOf(files), driver: driverFile, refresh: () => seedsOf(gameFiles(files.folder)) })],
   } satisfies esbuild.BuildOptions
 }
 
@@ -232,9 +292,15 @@ function scriptTag(script: Script): string {
   switch (script.kind) {
     case 'file':
       return `<script type="module" src="${script.src}"></script>`
-    case 'inline':
+    case 'inline': {
+      // After <!-- and <script, the HTML parser doesn't end the script element at </script>, so such code goes in encoded.
+      if (script.code.includes('<!--') && /<script/i.test(script.code)) {
+        const encoded = Buffer.from(script.code, 'utf8').toString('base64')
+        return `<script type="module" src="data:text/javascript;charset=utf-8;base64,${encoded}"></script>`
+      }
       // A script element ends at the first </script, even one inside a string, and <\/script means the same to JavaScript.
       return `<script type="module">\n${script.code.replace(/<\/(script)/gi, '<\\/$1')}</script>`
+    }
     default: {
       const _exhaustive: never = script
       return _exhaustive
@@ -689,7 +755,12 @@ export async function* play({ dir, seed = randomInt(2 ** 31), window, record, ho
       server?.reload()
     },
   })
-  server = await serve({ page, token, onQuit: () => quit(), recording, host, port })
+  try {
+    server = await serve({ page, token, onQuit: () => quit(), recording, host, port })
+  } catch (error) {
+    await page.dispose()
+    throw error
+  }
   if (!isLoopback(host)) {
     const playtest = recording === undefined ? '' : ', or add to the playtest'
     process.stderr.write(`Warning: --host ${host} serves the game to other machines: anyone who can reach this one can open the page, read the game's code, images, and sounds, and end the session${playtest}. Leave out --host to serve this machine alone.\n`)

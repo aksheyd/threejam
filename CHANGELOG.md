@@ -9,6 +9,7 @@ Every release of [`threejam`](https://www.npmjs.com/package/threejam), newest fi
 - GLB animations with no keyframes, times that aren't a list of single numbers, or output values that don't match their keyframes are refused by every command. Previously sim accepted them, and the browser page failed or stopped responding.
 - `ctx.pick()` with an orthographic camera returns the distance from the camera's plane, as it does with a perspective camera. The distance is negative for a hit behind the camera. Previously it included the search distance behind the camera, which depended on `maxDistance`.
 - Plain arrays in game state refuse holes and extra properties, as typed lists do. Fill a sparse grid with `null`, or use an object, and keep extra data in separate fields.
+- Games and drivers import ThreeJam only as `threejam`. Replace imports of the engine's files by path with `threejam`, and keep each game and driver entry file inside its own folder, including when the entry is a symbolic link.
 - GLB models with malformed node transforms, cycles, nodes with more than one parent, mismatched mesh attributes, or invalid primitive modes are refused. sim, run, shot, and export refuse a game folder that holds any broken GLB, as `check` does; fix or remove the unused model.
 - A reconstructed library game whose callbacks are used by games in different folders with different files needs `{ folder }`, or `{ models }` and `{ assets }`, when it uses an image, sound file, or model.
 - Physics queries refuse masks outside the 32-bit range, ignored entries that are neither entities, names, `null`, nor `undefined`, and angles that are not finite. A move, impulse, or physics step whose result isn't finite fails.
@@ -44,6 +45,8 @@ Every release of [`threejam`](https://www.npmjs.com/package/threejam), newest fi
 
 - Very heavy bodies are pushed out of the objects they overlap, and joints hold them as they hold lighter bodies.
 - `Math.hypot` gives the same result in every browser during `start`, `update`, and drivers.
+- An unreadable game folder fails with `IO_ERROR` and `permission denied`, and an unreadable exported asset gives the same reason as `check`.
+- `new` recognizes a project whose `package.json` starts with a UTF-8 byte order mark, as Windows editors can write.
 - Moving platforms carry riders only along unlocked axes, respawned bodies drop forces queued before they respawned, and physics stops with an error when its result isn't finite.
 - Custom fields and nested data keep names such as `toString` and `__proto__`, and typed lists refuse holes.
 - A perspective camera needs a positive `near` whatever order its fields are set in, and a refused change of model leaves the previous model in place.
@@ -69,8 +72,15 @@ Every release of [`threejam`](https://www.npmjs.com/package/threejam), newest fi
 - GLB models whose nodes form a cycle or have more than one parent are refused.
 - Model bounds include initial morph weights, and switching an entity's model frees the materials and animation of the model it had.
 - Text wider than the largest texture the browser takes is drawn whole, and the browser resizes the canvas when only the device pixel ratio changes.
-- shot removes every temporary folder its Chrome made on Linux, even when Chrome is stopped.
+- run stops a rebuild after a save that runs past its time limit, shows why, and follows the next save.
+- On Linux and macOS, sim stops a game whose sandbox uses more than 2 GB of memory, counting typed arrays and other buffers periodically as the game runs, including short runs and buffers the game never writes to. On Node 22, the sandbox may miss memory added by resizing an `ArrayBuffer` if the game never writes to that memory.
+- Exported pages run games whose code holds `<!--` followed by `<script`.
 - sim, run, shot, and export refuse a broken GLB in the game folder, as `check` does.
+- Errors keep their phase when a game throws a value with no text or an error with a malformed stack, and long error messages are printed without a long pause.
+- Games and drivers import ThreeJam only as `threejam`, as documented, and each entry file must be in its own folder.
+- run shows view.ts when it is added while the game runs and stops using it when it is removed.
+- Errors in games whose folder is under node_modules name the line that failed.
+- shot removes every temporary folder its Chrome made on Linux, even when Chrome is stopped.
 
 ## [0.0.8](https://github.com/aksheyd/threejam/compare/v0.0.7...v0.0.8) - 2026-12-26
 

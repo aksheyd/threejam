@@ -341,7 +341,7 @@ test('a page bundles the files in its game\'s folder but refuses one from outsid
   const game = (line: string, value: string) =>
     writeFileSync(join(dir, 'game.ts'), `${line}\nimport { defineGame } from 'threejam'\n\nexport default defineGame({ entities: { dot: { w: 0.1, h: 0.1, label: ${value} } }, update() {} })\n`)
   const refused = (specifier: string, file: string) =>
-    new RegExp(`game\\.ts:1: can't bundle "${specifier.replaceAll('.', '\\.')}", which is .*${file.replaceAll('.', '\\.')}: a game may import only its own folder and ThreeJam's files$`)
+    new RegExp(`game\\.ts:1: can't bundle "${specifier.replaceAll('.', '\\.')}", which is .*${file.replaceAll('.', '\\.')}: a game may import only its own folder and 'threejam'$`)
 
   game("import { secret } from '../outside/secret.ts'", 'secret')
   await assert.rejects(buildPage({ dir, config: { mode: 'shot' } }), { name: 'BuildError', message: refused('../outside/secret.ts', 'outside/secret.ts') })
@@ -387,7 +387,7 @@ test("a page's driver may import from its own folder, but its game may not, as i
   writeFileSync(join(dir, 'game.ts'), `import { secret } from '../bot/secret.ts'\n${GAME.replace('w: 0.1,', 'w: 0.1, label: secret,')}`)
   await assert.rejects(buildPage({ dir, config: { mode: 'shot' }, driver }), {
     name: 'BuildError',
-    message: /game\.ts:1: can't bundle "\.\.\/bot\/secret\.ts", which is .*bot\/secret\.ts: a game may import only its own folder and ThreeJam's files$/,
+    message: /game\.ts:1: can't bundle "\.\.\/bot\/secret\.ts", which is .*bot\/secret\.ts: a game may import only its own folder and 'threejam'$/,
   })
 })
 

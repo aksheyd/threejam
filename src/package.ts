@@ -88,7 +88,8 @@ export function* manifestsAbove(folder: string): Generator<Manifest> {
 
 function readManifest(path: string): Record<string, unknown> | undefined {
   try {
-    const parsed: unknown = JSON.parse(readFileSync(path, 'utf8'))
+    // Windows editors can save UTF-8 with a byte order mark.
+    const parsed: unknown = JSON.parse(readFileSync(path, 'utf8').replace(/^\uFEFF/, ''))
     return typeof parsed === 'object' && parsed !== null && !Array.isArray(parsed) ? Object.fromEntries(Object.entries(parsed)) : undefined
   } catch {
     return undefined

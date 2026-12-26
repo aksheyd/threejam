@@ -3,6 +3,7 @@ import { readFileSync, readdirSync, statSync } from 'node:fs'
 import { join } from 'node:path'
 import { isImageFile, isModelFile, isSoundFile } from './assets.ts'
 import { GameError, IoError, show } from './errors.ts'
+import { reasonOf } from './fs-errors.ts'
 import { glbProblem, modelInfoOf, type ModelInfo, type Models } from './glb.ts'
 
 // Sorted, since folders list their files in a different order on each OS.
@@ -18,12 +19,7 @@ export function modelsIn(folder: string, assets: readonly string[], strict = fal
   for (const name of assets) {
     if (!isModelFile(name)) continue
     if (strict) {
-      let bytes: Buffer
-      try {
-        bytes = readFileSync(join(folder, name))
-      } catch (error) {
-        throw new IoError(`couldn't read model ${show(name)} in the game's folder: ${error instanceof Error ? error.message : String(error)}`)
-      }
+      const bytes = readModel(folder, name)
       try {
         out[name] = modelInfoOf(name, bytes)
       } catch (error) {
@@ -42,6 +38,14 @@ export function modelsIn(folder: string, assets: readonly string[], strict = fal
   return Object.freeze(out)
 }
 
+function readModel(folder: string, name: string): Buffer {
+  try {
+    return readFileSync(join(folder, name))
+  } catch (error) {
+    throw new IoError(`couldn't read model ${show(name)} in the game's folder: ${reasonOf(error)}`)
+  }
+}
+
 interface Cached {
   readonly stamp: string
   readonly assets: readonly string[]
@@ -50,17 +54,15 @@ interface Cached {
 }
 
 // Fails on a GLB in the folder that sim would refuse.
+export function modelProblemIn(folder: string, name: string): string | undefined {
+  return glbProblem(name, readModel(folder, name))
+}
+
 function checkModels(folder: string, assets: readonly string[]): void {
   const problems: string[] = []
   for (const name of assets) {
     if (!isModelFile(name)) continue
-    let bytes: Buffer
-    try {
-      bytes = readFileSync(join(folder, name))
-    } catch (error) {
-      throw new IoError(`couldn't read model ${show(name)} in the game's folder: ${error instanceof Error ? error.message : String(error)}`)
-    }
-    const problem = glbProblem(name, bytes)
+    const problem = modelProblemIn(folder, name)
     if (problem !== undefined) problems.push(problem)
   }
   if (problems.length > 0) throw new GameError(problems.join('; '))

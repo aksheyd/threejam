@@ -1,18 +1,19 @@
-import { ChildProcess, spawn, type ChildProcessWithoutNullStreams } from 'node:child_process'
+import type { InputOptions } from './input.ts'
+import { ChildProcess, execFile, spawn, type ChildProcessWithoutNullStreams } from 'node:child_process'
 import { subscribe } from 'node:diagnostics_channel'
+import { readFile } from 'node:fs/promises'
 import { setMaxListeners } from 'node:events'
 import { accessSync, closeSync, constants, existsSync, mkdtempSync, openSync, readFileSync, readSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { SourceMap } from 'node:module'
 import { availableParallelism, constants as osConstants, tmpdir, totalmem } from 'node:os'
 import { basename, delimiter, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { getSystemErrorMap } from 'node:util'
 import * as esbuild from 'esbuild'
 import { FILE_HEAD, fileProblem, isModelFile, isSoundFile } from './assets.ts'
 import { confinePlugin, confineRoots, real, within } from './confine.ts'
-import { assetsIn, modelsIn } from './folder.ts'
-import { BrowserError, BuildError, GameError, IoError, RunError, UsageError, show, type Phase } from './errors.ts'
-import { glbProblem } from './glb.ts'
+import { assetsIn, modelProblemIn, modelsIn } from './folder.ts'
+import { isSystemError, reasonOf, type SystemError } from './fs-errors.ts'
+import { BrowserError, BuildError, GameError, IoError, RunError, UsageError, errorText, show, type Phase } from './errors.ts'
 import { ENGINE, NAME, ROOT, TYPES, engineFile, manifestsAbove } from './package.ts'
 import { metrics } from './metrics.ts'
 import { SANDBOX, SANDBOX_METRICS, type Failure, type Place, type Reply, type Request, type Stage, type Thrown } from './sandbox.ts'
@@ -49,7 +50,15 @@ export function gameFiles(dir: string): GameFiles {
   const folder = resolve(dir)
   if (!existsSync(folder) || !statSync(folder).isDirectory()) throw new UsageError(`${named(dir)} isn't a folder`)
   const game = typescript(dir, 'game')
-  if (game === undefined) throw new UsageError(`${named(dir)} has no game.ts`)
+  if (game === undefined) {
+    // A folder that can't be searched hides its files from existsSync.
+    try {
+      accessSync(folder, constants.R_OK | constants.X_OK)
+    } catch (error) {
+      throw new IoError(`couldn't read ${named(dir)}: ${reasonOf(error)}`)
+    }
+    throw new UsageError(`${named(dir)} has no game.ts`)
+  }
   return { folder, game, view: typescript(dir, 'view'), assets: assetsIn(folder) }
 }
 
@@ -74,13 +83,7 @@ export function checkAssets(folder: string): void {
   const problems: string[] = []
   for (const name of assetsIn(folder)) {
     if (isModelFile(name)) {
-      let bytes: Buffer
-      try {
-        bytes = readFileSync(join(folder, name))
-      } catch (error) {
-        throw new IoError(`couldn't read model ${show(name)} in the game's folder: ${reasonOf(error)}`)
-      }
-      const problem = glbProblem(name, bytes)
+      const problem = modelProblemIn(folder, name)
       if (problem !== undefined) problems.push(problem)
       continue
     }
@@ -113,12 +116,8 @@ export class LimitError extends Error {
   }
 }
 
-export interface RunOptions {
+export interface RunOptions extends InputOptions {
   readonly ticks: number
-  readonly press?: readonly string[]
-  readonly hold?: readonly string[]
-  readonly pointer?: readonly string[]
-  readonly look?: readonly string[]
   readonly driver?: string
   readonly set?: readonly string[]
   readonly seed?: number
@@ -159,7 +158,13 @@ async function loadGame(dir: string, options: RunOptions & { readonly outcome?: 
     const request: Request = { ticks, press, hold, pointer, look, set, seed, every, until, only, clip, outcome, assets: files.assets, models, driver: options.driver }
     const reply = parseReply(await inChild({ code, request: JSON.stringify(request), timeout, cancel, every }))
     if (reply.ok) return reply
-    throw failed(reply.failure, map, seconds)
+    const error = failed(reply.failure, map, seconds)
+    const inner = error instanceof RunError ? error.cause : error
+    if (inner instanceof Error) {
+      const folders = [files.folder, ...(driver === undefined ? [] : [dirname(driver)])]
+      errorFolders.set(inner, [...new Set([...folders, ...folders.map(real)])])
+    }
+    throw error
   }
 }
 
@@ -290,13 +295,13 @@ function bundle(files: GameFiles, driver: string | undefined, seconds: number): 
 
 async function bundleGame(files: GameFiles, driver: string | undefined, seconds: number): Promise<{ code: string; map: SourceMap }> {
   const roots = confineRoots({ game: files.folder, driver: driver === undefined ? undefined : dirname(driver) })
-  const seeds = [files.game, ...(driver === undefined ? [] : [driver])]
+  const seeds = [files.game]
   const load = (file: string) => `() => require(${JSON.stringify(file)})`
   const entry = [
     `import { sandbox } from ${JSON.stringify(engineFile('sandbox'))}`,
     `sandbox({ game: ${load(files.game)}, driver: ${driver === undefined ? 'undefined' : load(driver)} })`,
   ].join('\n')
-  const plugins = [entryPlugin(entry), confinePlugin({ roots, seeds })]
+  const plugins = [entryPlugin(entry), confinePlugin({ roots, seeds, driver })]
   const build = esbuild
     .build({
       entryPoints: [ENTRY],
@@ -335,7 +340,7 @@ function entryPlugin(entry: string): esbuild.Plugin {
 }
 
 // The child process that runs the bundle. It starts as Node's -e script, so it uses nothing outside its own body: it makes a realm with the language and nothing else, runs the bundle in it, then the run with a time limit, and writes the reply.
-function child(settings: { key: string; bundle: string; metrics: string }): void {
+function child(settings: { key: string; bundle: string; metrics: string; memory: number }): void {
   'use strict'
   const vm = require('node:vm')
   const { types } = require('node:util')
@@ -345,6 +350,34 @@ function child(settings: { key: string; bundle: string; metrics: string }): void
   process.stdin.on('end', () => {
     const { code, request, timeout, metrics: collect } = JSON.parse(Buffer.concat(chunks).toString('utf8'))
     const realm = vm.createContext(vm.constants.DONT_CONTEXTIFY, { codeGeneration: { strings: false, wasm: false }, microtaskMode: 'afterEvaluate' })
+    const watchMemory = process.platform === 'linux' || process.platform === 'darwin'
+    const memoryFailure = '{"ok":false,"failure":{"kind":"memory"}}'
+    const v8Memory = require('node:v8')
+    // Resident memory leaves out buffers the game hasn't written to and pages the system compressed or swapped out.
+    const overAllocated = (): boolean => {
+      const stats: { used_heap_size: number; external_memory: number } = v8Memory.getHeapStatistics()
+      return stats.used_heap_size + stats.external_memory > settings.memory
+    }
+    if (watchMemory) {
+      const { performance } = require('node:perf_hooks')
+      let calls = 0
+      let last = performance.now()
+      Object.defineProperty(realm, 'threejamMemory', {
+        value: () => {
+          // Check every 16 calls, or sooner after a call that ran for 10 ms, to keep short ticks cheap.
+          calls++
+          const now: number = performance.now()
+          if (calls < 16 && now - last < 10) return
+          calls = 0
+          last = now
+          if (overAllocated()) {
+            require('node:fs').writeSync(1, memoryFailure)
+            process.exit(0)
+          }
+        },
+        configurable: true,
+      })
+    }
     // import() would hand game code an error made in this realm, whose constructors reach the process; the realm's own Error reaches nothing.
     const RealmError = realm.Error
     const importModuleDynamically = () => {
@@ -400,6 +433,8 @@ function child(settings: { key: string; bundle: string; metrics: string }): void
       reply = timedOut ? `{"ok":false,"failure":{"kind":"timeout","at":${where()}}}` : undefined
     }
     process.stdout.on('error', () => {})
+    // A short run can end before the parent reads its memory, so the child checks once more before it sends its result.
+    if (watchMemory && (overAllocated() || process.memoryUsage.rss() > settings.memory)) reply = memoryFailure
     const output = typeof reply === 'string' ? reply : '{"ok":false,"failure":{"kind":"lost"}}'
     if (collect === true) {
       let extra = ''
@@ -427,7 +462,7 @@ function child(settings: { key: string; bundle: string; metrics: string }): void
   })
 }
 
-const CHILD = `(${child.toString()})(${JSON.stringify({ key: SANDBOX, bundle: BUNDLE, metrics: SANDBOX_METRICS })})`
+const CHILD = `(${child.toString()})(${JSON.stringify({ key: SANDBOX, bundle: BUNDLE, metrics: SANDBOX_METRICS, memory: 2 * HEAP_MB * 1024 * 1024 })})`
 
 const SHELL = '/bin/sh'
 // The shell forks a watcher into the child's new process group, then becomes the child. Only this process holds the other end of the watcher's pipe, so it closes when this process ends, however it ends, and the watcher then removes the folder it was given, if any, and kills its group, which lasts as long as the watcher does, so the kill can't reach another process.
@@ -472,6 +507,30 @@ function runnable(file: string): boolean {
   }
 }
 
+// Twice the heap limit, so a game that uses its whole heap still has room for the engine and some buffers.
+const MAX_SANDBOX_BYTES = 2 * HEAP_MB * 1024 * 1024
+const MEMORY_EVERY_MS = 100
+
+async function residentBytes(pid: number): Promise<number | undefined> {
+  try {
+    if (process.platform === 'linux') {
+      const status = await readFile(`/proc/${pid}/status`, 'utf8')
+      const found = /^VmRSS:\s+(\d+)\s+kB$/m.exec(status)
+      const swapped = /^VmSwap:\s+(\d+)\s+kB$/m.exec(status)
+      return found === null ? undefined : (Number(found[1]) + (swapped === null ? 0 : Number(swapped[1]))) * 1024
+    }
+    return await new Promise((done) => {
+      execFile('/bin/ps', ['-o', 'rss=', '-p', String(pid)], { encoding: 'utf8', timeout: 1000 }, (error, stdout) => {
+        const kb = Number(stdout?.trim())
+        done(error || !Number.isFinite(kb) ? undefined : kb * 1024)
+      })
+    })
+  } catch {
+    // The process has ended, or the system doesn't show its memory.
+    return undefined
+  }
+}
+
 function inChild({ code, request, timeout, cancel, every }: { code: string; request: string; timeout: number; cancel?: AbortSignal; every?: number }): Promise<string> {
   return new Promise((done, fail) => {
     if (cancel?.aborted) return fail(new Error('the run was cancelled'))
@@ -493,6 +552,27 @@ function inChild({ code, request, timeout, cancel, every }: { code: string; requ
     const cancelled = () => stop(new Error('the run was cancelled'))
     cancel?.addEventListener('abort', cancelled)
     const timer = setTimeout(() => stop(new LimitError('TIMEOUT', `the game ran past the ${timeout / 1000} s time limit and had to be stopped; ${MORE_TIME}`)), timeout + GRACE_MS)
+    // V8's heap limit leaves out typed arrays and other buffers, so the parent also watches the whole process's memory.
+    let readingMemory = false
+    let memoryEnded = false
+    const memory = process.platform === 'linux' || process.platform === 'darwin'
+      ? setInterval(() => {
+          const pid = runner.pid
+          if (pid === undefined || readingMemory || memoryEnded) return
+          readingMemory = true
+          void residentBytes(pid).then((bytes) => {
+            readingMemory = false
+            if (!memoryEnded && bytes !== undefined && bytes > MAX_SANDBOX_BYTES) {
+              stop(gameFailure(`the game ran out of memory: the sandbox used more than ${MAX_SANDBOX_BYTES / 1024 / 1024} MB, counting typed arrays and other buffers; look for a list or a loop that keeps growing`))
+            }
+          })
+        }, MEMORY_EVERY_MS)
+      : undefined
+    memory?.unref()
+    const endMemory = () => {
+      memoryEnded = true
+      clearInterval(memory)
+    }
     runner.stdout.on('data', (chunk: Buffer) => {
       bytes += chunk.length
       if (collector !== undefined) {
@@ -528,11 +608,13 @@ function inChild({ code, request, timeout, cancel, every }: { code: string; requ
     runner.stdin.on('error', () => {})
     runner.once('error', (error) => {
       clearTimeout(timer)
+      endMemory()
       cancel?.removeEventListener('abort', cancelled)
       fail(new Error(`couldn't start the sandbox: ${error.message}`))
     })
     runner.once('close', (status, signal) => {
       clearTimeout(timer)
+      endMemory()
       cancel?.removeEventListener('abort', cancelled)
       if (stopped !== undefined) fail(stopped)
       else if (status === 0 && bytes > 0) {
@@ -587,6 +669,8 @@ function failed(failure: Failure, map: SourceMap, seconds: number): Error {
       return rebuilt(failure.thrown, map)
     case 'timeout':
       return new LimitError('TIMEOUT', `the game ran past the ${seconds} s time limit; ${MORE_TIME} (${placed(failure.at)})`)
+    case 'memory':
+      return gameFailure(`the game ran out of memory: the sandbox used more than ${MAX_SANDBOX_BYTES / 1024 / 1024} MB, counting typed arrays and other buffers; look for a list or a loop that keeps growing`)
     case 'lost':
       return gameFailure("the sandbox couldn't send the run back: the game changed built-in objects that ThreeJam's engine uses")
     default: {
@@ -653,6 +737,7 @@ function isFailure(value: unknown): value is Failure {
       return isThrown(value.thrown)
     case 'timeout':
       return isPlace(value.at)
+    case 'memory':
     case 'lost':
       return true
     default:
@@ -852,11 +937,29 @@ export function bundleWithin<T>(bundle: Promise<T>, timeout: number): Promise<T>
 }
 
 // Killing esbuild's service ends every bundle it has, as an MCP server's calls can share it, so it goes only once each of them has run past its limit; those then never settle.
+const afterReclaim: Array<() => void> = []
+
 function reclaim(): void {
   if (overdue.size === 0 || [...bundling].some((bundle) => !overdue.has(bundle))) return
   bundling.clear()
   overdue.clear()
   stopEsbuild()
+  for (const done of afterReclaim.splice(0)) done()
+}
+
+// Ends esbuild's service for a watched rebuild that ran past its time limit, once every other bundle has ended or run past its own limit.
+export function stopOverdueEsbuild(): Promise<void> {
+  return new Promise((done) => {
+    const stalled = Promise.resolve()
+    bundling.add(stalled)
+    overdue.add(stalled)
+    afterReclaim.push(done)
+    reclaim()
+  })
+}
+
+export function bundleLimit(timeout?: number): number {
+  return Math.max(bundleFloor, timeLimit(timeout))
 }
 
 // Ends this process as the signal would have, once what else listens for it, like shots cleaning up after it, is done and calls this again. On macOS and Linux the signal this process sends itself does that. On Windows a process can't send itself SIGHUP, and SIGINT or SIGTERM end it at once with 1, so there what else listens hears the signal from here, and once nothing does, the process exits with the code a shell gives a process the signal ended.
@@ -977,7 +1080,7 @@ export function describe(error: unknown): string {
   const inner = error instanceof RunError ? error.cause : error
   const where = locate(inner)
   const text = !(inner instanceof Error)
-    ? String(inner)
+    ? errorText(inner)
     : inner.name === 'GameError' || inner.name === 'Error'
       ? inner.message
       : `${inner.name}: ${inner.message}`
@@ -985,26 +1088,10 @@ export function describe(error: unknown): string {
   return error instanceof RunError ? `${line} (${during(error.phase, error.tick)})` : line
 }
 
-interface SystemError extends Error {
-  readonly code: string
-  readonly syscall: string
-  readonly errno?: unknown
-  readonly path?: unknown
-}
-
-// What Node's fs and child_process throw when the OS refuses, which names the system call and usually the path.
-export function isSystemError(error: unknown): error is SystemError {
-  return error instanceof Error && typeof Reflect.get(error, 'code') === 'string' && typeof Reflect.get(error, 'syscall') === 'string'
-}
+export { isSystemError, reasonOf }
 
 function systemMessage(error: SystemError): string {
   return `couldn't ${error.syscall}${typeof error.path === 'string' ? ` ${error.path.replaceAll(sep, '/')}` : ''}: ${reasonOf(error)}`
-}
-
-// What the OS said, like "permission denied", without the code and path Node puts around it.
-export function reasonOf(error: unknown): string {
-  if (!isSystemError(error)) return error instanceof Error ? error.message : String(error)
-  return (typeof error.errno === 'number' ? getSystemErrorMap().get(error.errno)?.[1] : undefined) ?? error.code
 }
 
 function during(phase: Phase, tick: number): string {
@@ -1034,13 +1121,31 @@ function buildMessage(failure: unknown): string {
 }
 
 // A frame reads "at name (place)" or "at place", where the place is a file URL or a path, which may hold spaces or a drive letter, then :line:column.
+const errorFolders = new WeakMap<Error, readonly string[]>()
+
 function locate(error: unknown): string | undefined {
-  const stack = error instanceof Error ? (error.stack ?? '') : ''
+  let stack = error instanceof Error ? (error.stack ?? '') : ''
+  const folders = error instanceof Error ? (errorFolders.get(error) ?? []) : []
+  if (error instanceof Error && typeof error.message === 'string' && error.message.includes('\n')) {
+    // The message itself can hold lines that look like stack frames.
+    const header = error.name === '' ? error.message : `${error.name}: ${error.message}`
+    if (stack.startsWith(header)) stack = stack.slice(header.length)
+  }
   for (const line of stack.split('\n')) {
     const match = /^\s*at (?:.*? \()?(.+?):(\d+):\d+\)?$/.exec(line)
     if (!match) continue
-    const file = match[1].startsWith('file://') ? fileURLToPath(match[1]) : match[1]
-    if (!isAbsolute(file) || file.startsWith(ENGINE + sep) || file.includes(`${sep}node_modules${sep}`)) continue
+    let file = match[1]
+    if (file.startsWith('file://')) {
+      // A game can throw an error with any stack; a frame that names no file says nothing about where it failed.
+      try {
+        file = fileURLToPath(file)
+      } catch {
+        continue
+      }
+    }
+    if (!isAbsolute(file) || file.startsWith(ENGINE + sep)) continue
+    const own = folders.some((folder) => within(folder, file) && !file.slice(folder.length).includes(`${sep}node_modules${sep}`))
+    if (!own && file.includes(`${sep}node_modules${sep}`)) continue
     return `${shownPath(file)}:${match[2]}`
   }
   return undefined
