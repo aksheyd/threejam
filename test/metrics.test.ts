@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
-import { ChildProcess } from 'node:child_process'
+import { ChildProcess, spawnSync } from 'node:child_process'
 import { subscribe, unsubscribe } from 'node:diagnostics_channel'
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { join, relative } from 'node:path'
 import { afterEach, test } from 'node:test'
 import pong from '../games/pong/game.ts'
@@ -9,8 +9,10 @@ import ragdoll from '../games/ragdoll/game.ts'
 import { RunError } from '../src/errors.ts'
 import { exportGame } from '../src/export.ts'
 import { runGame, runSeeds } from '../src/load.ts'
+import { replaceFile, saveFile } from '../src/output.ts'
 import { ROOT } from '../src/package.ts'
 import { buildPage, bundlePage, type PageOptions } from '../src/serve.ts'
+import { CLI, mcp, spawnCli } from './children.ts'
 import { Session, defineGame, simulate } from '../src/index.ts'
 import { metrics, parseMetrics, roundMetric, startMetrics, type MetricsReport } from '../src/metrics.ts'
 
@@ -528,6 +530,196 @@ test('sandbox metrics retrieval is bounded and keeps only sandbox metrics', asyn
     assert.deepEqual(collector.snapshot().stages, [])
     assert.equal(collector.merge({ version: 1, stages: [entry] }, 'sandbox'), true)
     assert.equal(collector.stop().stages[0]?.source, 'sandbox')
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('the CLI writes metrics to a separate file only when asked and leaves its output unchanged', () => {
+  const tmp = join(ROOT, 'test', '.tmp')
+  mkdirSync(tmp, { recursive: true })
+  const dir = mkdtempSync(join(tmp, 'metrics-cli-'))
+  try {
+    const file = join(dir, 'metrics.json')
+    const env = { ...process.env }
+    delete env.THREEJAM_METRICS
+    const run = (extra: Record<string, string>, game = 'games/pong') =>
+      spawnSync(process.execPath, [CLI, 'sim', game, '--ticks', '5', '--format', 'json'], { cwd: ROOT, encoding: 'utf8', env: { ...env, ...extra } })
+    const plain = run({})
+    assert.equal(plain.status, 0, plain.stderr)
+    assert.equal(existsSync(file), false)
+    const measured = run({ THREEJAM_METRICS: file })
+    assert.equal(measured.status, 0, measured.stderr)
+    assert.equal(measured.stdout, plain.stdout)
+    assert.equal(measured.stderr, plain.stderr)
+    const report = parseMetrics(JSON.parse(readFileSync(file, 'utf8')))
+    assert.deepEqual(report?.stages.map((stage) => `${stage.source}:${stage.stage}`), ['node:bundling', 'sandbox:startup', 'sandbox:simulation', 'sandbox:physics'])
+    const allowed = (min: number, max: number) => {
+      const values = new Set([0])
+      for (let power = min; power <= max; power *= 10) {
+        for (const multiplier of [1, 1.5, 2, 3, 4, 5, 6, 8]) {
+          const value = Number((multiplier * power).toPrecision(12))
+          if (value <= max) values.add(value)
+        }
+      }
+      return values
+    }
+    const times = allowed(0.001, 100000000)
+    const memory = allowed(1000, 100000000000)
+    const unexpected: string[] = []
+    for (const stage of report?.stages ?? []) {
+      for (const key of ['totalMs', 'minMs', 'maxMs'] as const) if (!times.has(stage[key])) unexpected.push(`${stage.source}:${stage.stage}.${key}=${stage[key]}`)
+      for (const reading of [stage.heap, stage.rss]) {
+        if (reading === null) continue
+        for (const key of ['peakBytes', 'deltaBytes', 'lastBytes'] as const) if (!memory.has(Math.abs(reading[key]))) unexpected.push(`${stage.source}:${stage.stage}.${key}=${reading[key]}`)
+      }
+    }
+    assert.deepEqual(unexpected, [])
+
+    rmSync(file)
+    const failed = run({ THREEJAM_METRICS: file }, join(dir, 'missing'))
+    assert.equal(failed.status, 1)
+    assert.deepEqual(parseMetrics(JSON.parse(readFileSync(file, 'utf8'))), { version: 1, stages: [] })
+
+    const unwritable = run({ THREEJAM_METRICS: join(dir, 'missing', 'metrics.json') })
+    assert.equal(unwritable.status, 1)
+    assert.equal(unwritable.stdout, plain.stdout)
+    assert.match(unwritable.stderr, /IO_ERROR: couldn't write performance metrics/)
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('the CLI creates private metrics files and keeps other output permissions', { skip: process.platform === 'win32' && 'Windows does not use POSIX file modes' }, () => {
+  const tmp = join(ROOT, 'test', '.tmp')
+  mkdirSync(tmp, { recursive: true })
+  const dir = mkdtempSync(join(tmp, 'metrics-permissions-'))
+  const mask = process.umask(0)
+  try {
+    const file = join(dir, 'metrics.json')
+    const previous = join(dir, 'previous.json')
+    const env: NodeJS.ProcessEnv = { ...process.env, THREEJAM_METRICS: file }
+    delete env.COMPLETE
+    const run = () => {
+      const result = spawnSync(process.execPath, [CLI, 'sim', 'games/pong', '--ticks', '1', '--only', 'ball', '--fields', 'x'], { cwd: ROOT, encoding: 'utf8', env })
+      assert.equal(result.status, 0, result.stderr)
+    }
+    const mode = (path: string) => statSync(path).mode & 0o777
+
+    run()
+    assert.equal(mode(file), 0o600)
+
+    writeFileSync(file, 'earlier report')
+    chmodSync(file, 0o666)
+    linkSync(file, previous)
+    run()
+
+    const output = join(dir, 'output.txt')
+    const replaced = join(dir, 'replaced.txt')
+    saveFile(output, 'output')
+    replaceFile(replaced, 'replaced')
+    assert.deepEqual({
+      metrics: mode(file),
+      previous: mode(previous),
+      previousContent: readFileSync(previous, 'utf8'),
+      output: mode(output),
+      replaced: mode(replaced),
+    }, {
+      metrics: 0o600,
+      previous: 0o666,
+      previousContent: 'earlier report',
+      output: 0o666,
+      replaced: 0o666,
+    })
+    assert.ok(parseMetrics(JSON.parse(readFileSync(file, 'utf8')))?.stages.length)
+  } finally {
+    process.umask(mask)
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('help and shell completion leave an existing metrics report unchanged', () => {
+  const tmp = join(ROOT, 'test', '.tmp')
+  mkdirSync(tmp, { recursive: true })
+  const dir = mkdtempSync(join(tmp, 'metrics-help-'))
+  try {
+    const file = join(dir, 'metrics.json')
+    writeFileSync(file, 'earlier report')
+    const env: NodeJS.ProcessEnv = { ...process.env, THREEJAM_METRICS: file }
+    delete env.COMPLETE
+    const calls: [string[], Record<string, string>][] = [
+      [[], {}],
+      [['--help'], {}],
+      [['sim', '--help'], {}],
+      [['sim', '-h'], {}],
+      [['completions', 'bash'], {}],
+      [['--json', 'completions', 'bash'], {}],
+      [['--format', 'json', 'threejam', 'completions', 'bash'], {}],
+      [['--json'], {}],
+      [['--version'], {}],
+      [['--llms'], {}],
+      [['--llms-full'], {}],
+      [['sim', '--schema'], {}],
+      [['--', 'sim', ''], { COMPLETE: 'bash' }],
+    ]
+    for (const [args, extra] of calls) {
+      const result = spawnSync(process.execPath, [CLI, ...args], { cwd: ROOT, encoding: 'utf8', env: { ...env, ...extra } })
+      assert.equal(result.status, 0, `${args.join(' ')}: ${result.stderr}`)
+      assert.equal(readFileSync(file, 'utf8'), 'earlier report', args.join(' '))
+    }
+    for (const [game, status] of [['games/pong', 0], ['games/missing', 1]] as const) {
+      writeFileSync(file, 'earlier report')
+      const result = spawnSync(process.execPath, [CLI, '--format', 'json', 'sim', game, '--ticks', '1'], { cwd: ROOT, encoding: 'utf8', env })
+      assert.equal(result.status, status, result.stderr)
+      assert.ok(parseMetrics(JSON.parse(readFileSync(file, 'utf8'))), game)
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('signals write the metrics report and end the process as they did before', { skip: process.platform === 'win32' && 'Windows ends a process without the same signals' }, async (t) => {
+  const tmp = join(ROOT, 'test', '.tmp')
+  mkdirSync(tmp, { recursive: true })
+  const dir = mkdtempSync(join(tmp, 'metrics-signal-'))
+  try {
+    for (const signal of ['SIGINT', 'SIGTERM', 'SIGHUP'] as const) {
+      const file = join(dir, `${signal}.json`)
+      writeFileSync(file, 'earlier report')
+      const server = mcp(t.signal, ROOT, { ...process.env, THREEJAM_METRICS: file })
+      try {
+        await server.ready
+        await server.request('tools/call', { name: 'sim', arguments: { dir: join(ROOT, 'games', 'pong'), ticks: 2 } })
+        server.kill(signal)
+        assert.deepEqual(await server.exited, [null, signal])
+        const report = parseMetrics(JSON.parse(readFileSync(file, 'utf8')))
+        assert.equal(report?.stages.find((stage) => stage.source === 'sandbox' && stage.stage === 'simulation')?.count, 2, signal)
+      } finally {
+        server.close()
+      }
+    }
+
+    // run still stops gently and exits normally.
+    const file = join(dir, 'run.json')
+    const run = spawnCli(['run', 'games/pong', '--serve-only'], t.signal, ROOT, { ...process.env, THREEJAM_METRICS: file })
+    const exited = new Promise<[number | null, NodeJS.Signals | null]>((done) => run.once('exit', (code, signal) => done([code, signal])))
+    try {
+      await new Promise<void>((done, fail) => {
+        let text = ''
+        const read = (chunk: Buffer) => {
+          text += chunk.toString()
+          if (text.includes('127.0.0.1')) done()
+        }
+        run.stdout.on('data', read)
+        run.stderr.on('data', read)
+        run.once('exit', () => fail(new Error(`run ended before serving: ${text}`)))
+      })
+      run.kill('SIGTERM')
+      assert.deepEqual(await exited, [0, null])
+      assert.ok(parseMetrics(JSON.parse(readFileSync(file, 'utf8'))))
+    } finally {
+      if (run.exitCode === null && run.signalCode === null) run.kill('SIGKILL')
+    }
   } finally {
     rmSync(dir, { recursive: true, force: true })
   }

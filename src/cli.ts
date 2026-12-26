@@ -3,10 +3,11 @@ import { randomInt } from 'node:crypto'
 import { isIP } from 'node:net'
 import { basename } from 'node:path'
 import { Cli, Errors, Formatter, z } from 'incur'
-import { FORMATS, commandLineRefusal } from './commandline.ts'
+import { FORMATS, commandLineRefusal, informationalCommandLine } from './commandline.ts'
 import { BrowserError, BuildError, GameError, IoError, RunError, UsageError, quote, shellWord, show, type Code } from './errors.ts'
 import { exportGame, exportPath, scriptAddress } from './export.ts'
 import { BUNDLE_FLOOR, DEFAULT_TIMEOUT, LimitError, MAX_TIMEOUT, checkAssets, describe, gameFiles, isSystemError, runGame, runSeeds, typecheck, type SeedRun } from './load.ts'
+import { collectMetricsFromEnv } from './metrics-output.ts'
 import { createGame } from './new.ts'
 import { VERSION, mcpCommand } from './package.ts'
 import { playtestFile } from './playtest.ts'
@@ -579,6 +580,8 @@ const commandLine = process.argv.slice(2)
 // incur's completion scripts call back at each Tab as COMPLETE=<shell> threejam -- <words>, which incur answers before it looks up any command.
 const refused = process.env.COMPLETE ? undefined : commandLineRefusal(commandLine)
 const helping = commandLine.includes('--help') || commandLine.includes('-h')
+// Informational invocations run no command, so they leave an earlier report as it is.
+if (!process.env.COMPLETE && !informationalCommandLine(commandLine)) collectMetricsFromEnv()
 if (refused !== undefined) printRefusal(refused, commandLine)
 else if (helping) cli.serve(commandLine, { stdout: (text) => process.stdout.write(numbered(text)) })
 else cli.serve()

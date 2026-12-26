@@ -33,10 +33,10 @@ export function saveFile(file: string, data: string | Uint8Array): void {
 }
 
 // Writes a new file beside the one named, then renames it into place: a link there is replaced rather than written through, and a write cut short leaves the file as it was.
-export function replaceFile(file: string, data: string | Uint8Array): void {
+export function replaceFile(file: string, data: string | Uint8Array, mode?: number): void {
   const beside = `${file}.${randomBytes(6).toString('hex')}.tmp`
   try {
-    writeFileSync(beside, data, { flag: 'wx' })
+    writeFileSync(beside, data, mode === undefined ? { flag: 'wx' } : { flag: 'wx', mode })
     renameSync(beside, file)
   } catch (error) {
     // Whatever was already at the name beside isn't this write's to remove.

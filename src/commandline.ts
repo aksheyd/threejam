@@ -47,6 +47,24 @@ export function commandLineRefusal(argv: readonly string[]): string | undefined 
   return looksUp ? commandRefusal(words) : undefined
 }
 
+const INFORMATIONAL = new Set(['--help', '-h', '--llms', '--llms-full', '--update', '--incur-update-check', '--schema'])
+
+// Whether the command line only prints help, a version, a manifest, a schema, or completions, and runs no command.
+export function informationalCommandLine(argv: readonly string[]): boolean {
+  if (argv.includes('--help') || argv.includes('-h')) return true
+  if (argv.includes('--mcp')) return false
+  const words: string[] = []
+  for (let i = 0; i < argv.length; i++) {
+    const [word, value] = [argv[i], argv[i + 1]]
+    if (INFORMATIONAL.has(word)) return true
+    if (VALUED.has(word) && value) i++
+    else if (word === '--version' && (value === undefined || value.startsWith('-'))) return true
+    else if (!GLOBAL.has(word)) words.push(word)
+  }
+  const at = words[0] === NAME ? 1 : 0
+  return words[at] === undefined || words[at] === 'completions'
+}
+
 // incur takes any number for --token-limit and --token-offset, but not a word or nothing.
 function valueRefusal(flag: string, value: string): string | undefined {
   if (flag === '--format') return FORMATS.some((format) => format === value) ? undefined : `--format: expected ${listed(FORMATS, 'or')}, got ${quote(value)}`
