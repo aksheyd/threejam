@@ -23,9 +23,18 @@ test('firing at a crate applies a physics impulse that knocks it back', () => {
 })
 
 test('a crate knocked over spins, and a new round puts every crate back at rest', () => {
-  const won = simulate(beacon, { ticks: 900, drive: autopilot, until: ({ world }) => world.game.state === 'won' })
+  const tipped = ['crates[0].angle=0.5', 'crates[0].y=1.2']
+  const { snapshots } = simulate(beacon, { ticks: 60, set: tipped, every: 1 })
+  const rates = snapshots.map((s) => Math.abs(Number(s.entities.find((e) => e.name === 'crates[0]')?.vAngle ?? 0)))
+  assert.ok(Math.max(...rates) > 0.5, `the crate spun at most ${Math.max(...rates)} rad/s`)
+  const settled = simulate(beacon, { ticks: 120, set: tipped }).world.crates[0]
+  assert.ok(Math.abs(settled.angle) < 0.05, `settled crate angle ${settled.angle}`)
+
+  const won = simulate(beacon, { ticks: 900, drive: autopilot, set: tipped, until: ({ world }) => world.game.state === 'won' })
+  assert.ok(Math.abs(won.world.crates[0].angle) < 0.05)
   const again = simulate(beacon, {
     ticks: won.tick + 2,
+    set: tipped,
     drive: (frame) => (frame.tick <= won.tick ? autopilot(frame) : frame.tick === won.tick + 2 ? ['Space'] : []),
   }).world
   assert.equal(again.game.state, 'play')

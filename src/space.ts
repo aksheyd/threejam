@@ -64,41 +64,6 @@ export function matrixOfQuat([x, y, z, w]: Quat): Mat3 {
   ]
 }
 
-export function quatOfMatrix(m: Mat3): Quat {
-  const trace = m[0] + m[4] + m[8]
-  let x: number
-  let y: number
-  let z: number
-  let w: number
-  if (trace > 0) {
-    const s = 0.5 / Math.sqrt(trace + 1)
-    w = 0.25 / s
-    x = (m[7] - m[5]) * s
-    y = (m[2] - m[6]) * s
-    z = (m[3] - m[1]) * s
-  } else if (m[0] > m[4] && m[0] > m[8]) {
-    const s = 2 * Math.sqrt(1 + m[0] - m[4] - m[8])
-    w = (m[7] - m[5]) / s
-    x = 0.25 * s
-    y = (m[1] + m[3]) / s
-    z = (m[2] + m[6]) / s
-  } else if (m[4] > m[8]) {
-    const s = 2 * Math.sqrt(1 + m[4] - m[0] - m[8])
-    w = (m[2] - m[6]) / s
-    x = (m[1] + m[3]) / s
-    y = 0.25 * s
-    z = (m[5] + m[7]) / s
-  } else {
-    const s = 2 * Math.sqrt(1 + m[8] - m[0] - m[4])
-    w = (m[3] - m[1]) / s
-    x = (m[2] + m[6]) / s
-    y = (m[5] + m[7]) / s
-    z = 0.25 * s
-  }
-  const len = Math.sqrt(x * x + y * y + z * z + w * w)
-  return [x / len, y / len, z / len, w / len]
-}
-
 // Where a part is in the world, from its entity's place and turn and its own offset and turn.
 export function attach(owner: Point3 & Turn, part: Point3 & Turn): Point3 & Turn {
   if (owner.yaw === 0 && owner.pitch === 0) {

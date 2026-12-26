@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { convexHit, type BoxShape, type CapsuleShape, type CylinderShape, type WorldShape } from '../src/gjk.ts'
+import { manifoldOf } from '../src/manifold.ts'
 import { matrixOf, type Mat3 } from '../src/space.ts'
 
 type Vec = [number, number, number]
@@ -10,8 +11,8 @@ const EMPTY = { minX: 0, minY: 0, minZ: 0, maxX: 0, maxY: 0, maxZ: 0 }
 function rng(seed: number) {
   let s = seed
   return () => {
-    s = (s * 1103515245 + 12345) % 2147483648
-    return s / 2147483648
+    s = (Math.imul(s, 1664525) + 1013904223) >>> 0
+    return s / 4294967296
   }
 }
 
@@ -98,7 +99,7 @@ for (const [ka, kb] of [
   ['capsule', 'box'],
 ] as const) {
   test(`GJK/EPA overlap and depth for ${ka}-${kb} agree with a sampled brute-force reference`, () => {
-    const r = rng(ka.length * 31 + kb.length * 7)
+    const r = rng(ka.length * 13 + kb.length * 29)
     for (let i = 0; i < 500; i++) {
       const a = shapes(r, ka, [0, 0, 0])
       const b = shapes(r, kb, [r() * 2 - 1, r() * 2 - 1, r() * 2 - 1])
@@ -144,4 +145,22 @@ test('GJK/EPA tells rotated edges 1e-4 apart from 1e-4 overlapping', () => {
     if (gap < 0) assert.equal(hit, null)
     else assert.ok(hit !== null && Math.abs(hit.depth - 1e-4) < 5e-5, `depth ${hit?.depth}`)
   }
+})
+
+test('every point of a box or cylinder manifold has its own id', () => {
+  const r = rng(17)
+  let multi = 0
+  for (let i = 0; i < 600; i++) {
+    const a = box([0, 0, 0], [0.4 + r() * 0.5, 0.4 + r() * 0.5, 0.4 + r() * 0.5], turn(r))
+    const at: Vec = [(r() - 0.5) * 1.2, (r() - 0.5) * 1.2, (r() - 0.5) * 1.2]
+    const b = i % 3 === 0 ? box(at, [0.3 + r() * 0.5, 0.3 + r() * 0.5, 0.3 + r() * 0.5], turn(r)) : cylinder(at, 0.3 + r() * 0.4, 0.3 + r() * 0.4, turn(r))
+    const c = i % 3 === 2 ? cylinder([0, 0, 0], 0.5, 0.4, turn(r)) : a
+    const hit = convexHit(c, b)
+    if (hit === null) continue
+    const m = manifoldOf(c, b, hit)
+    const ids = m.points.map((p) => p.id)
+    assert.equal(new Set(ids).size, ids.length, `ids ${ids.join(', ')}`)
+    if (ids.length > 1) multi++
+  }
+  assert.ok(multi > 100, `${multi} manifolds with several points`)
 })

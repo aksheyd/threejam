@@ -35,7 +35,10 @@ function single(hit: Hit, id = 0): Manifold {
 function finish(nx: number, ny: number, nz: number, points: ContactPoint[], hit: Hit): Manifold {
   if (points.length === 0) return single(hit)
   const reduced = reduce(points, nx, ny, nz)
-  reduced.sort((p, q) => p.id - q.id)
+  reduced.sort((p, q) => p.id - q.id || p.depth - q.depth)
+  for (let i = 1; i < reduced.length; i++) {
+    if (reduced[i].id <= reduced[i - 1].id) reduced[i] = { ...reduced[i], id: reduced[i - 1].id + 1 }
+  }
   let depth = 0
   for (const p of reduced) if (p.depth > depth) depth = p.depth
   return { nx, ny, nz, points: reduced, depth }
@@ -81,6 +84,14 @@ function reduce(points: ContactPoint[], nx: number, ny: number, nz: number): Con
   return out
 }
 
+// The id of a corner a clip makes, from the clip edge and the polygon edge it cuts.
+function clipId(edge: number, from: number, to: number): number {
+  let h = Math.imul(edge ^ 0x9e3779b9, 0x85ebca6b)
+  h = Math.imul(h ^ (h >>> 13) ^ from, 0xc2b2ae35)
+  h = Math.imul(h ^ (h >>> 16) ^ to, 0x27d4eb2f)
+  return ((h ^ (h >>> 15)) >>> 0) | 0x8000
+}
+
 // Sutherland-Hodgman: keeps the part of the polygon where (p - o) · n <= 0.
 function clipPlane(poly: readonly Corner[], ox: number, oy: number, oz: number, nx: number, ny: number, nz: number, edge: number): Corner[] {
   const out: Corner[] = []
@@ -93,7 +104,7 @@ function clipPlane(poly: readonly Corner[], ox: number, oy: number, oz: number, 
     if (dc <= 0) out.push(cur)
     if ((dc < 0 && dn > 0) || (dc > 0 && dn < 0)) {
       const t = dc / (dc - dn)
-      out.push({ x: cur.x + (next.x - cur.x) * t, y: cur.y + (next.y - cur.y) * t, z: cur.z + (next.z - cur.z) * t, id: (edge << 8) | (cur.id & 0xff) })
+      out.push({ x: cur.x + (next.x - cur.x) * t, y: cur.y + (next.y - cur.y) * t, z: cur.z + (next.z - cur.z) * t, id: clipId(edge, cur.id, next.id) })
     }
   }
   return out

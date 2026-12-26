@@ -139,10 +139,10 @@ function conjQ(a: Q): Q {
   return [0 - a[0], 0 - a[1], 0 - a[2], a[3]]
 }
 
-// The error of the current relative rotation from rest, in a's frame, as conj(rest) * rel.
+// The error of the current relative rotation from rest, in a's frame, as rel * conj(rest).
 function relError(j: Joint): Q {
   const rel = mulQ(conjQ(quatOfBody(j.a)), quatOfBody(j.b))
-  let e = mulQ(conjQ(j.rest), rel)
+  let e = mulQ(rel, conjQ(j.rest))
   if (e[3] < 0) e = [0 - e[0], 0 - e[1], 0 - e[2], 0 - e[3]]
   return e
 }
@@ -237,7 +237,7 @@ const va = [0, 0, 0]
 const vb = [0, 0, 0]
 
 function velocityA(j: Joint, r: Vec): number[] {
-  return pointVelocity(j.a, r[0], r[1], r[2], va, j.a.turns || (j.b?.turns ?? false))
+  return pointVelocity(j.a, r[0], r[1], r[2], va, j.a.kinematic)
 }
 
 function velocityB(j: Joint, r: Vec): number[] {
@@ -247,10 +247,10 @@ function velocityB(j: Joint, r: Vec): number[] {
     vb[2] = 0
     return vb
   }
-  return pointVelocity(j.b, r[0], r[1], r[2], vb, j.a.turns || j.b.turns)
+  return pointVelocity(j.b, r[0], r[1], r[2], vb, j.b.kinematic)
 }
 
-function angularVelocity(b: Body | undefined, out: number[], other: Body): number[] {
+function angularVelocity(b: Body | undefined, out: number[]): number[] {
   if (b === undefined) {
     out[0] = 0
     out[1] = 0
@@ -260,7 +260,7 @@ function angularVelocity(b: Body | undefined, out: number[], other: Body): numbe
   out[0] = b.wx
   out[1] = b.wy
   out[2] = b.wz
-  if (b.turns || other.turns) {
+  if (b.kinematic) {
     out[0] += b.kwx
     out[1] += b.kwy
     out[2] += b.kwz
@@ -398,8 +398,8 @@ function angularRow(j: Joint, slot: number, nx: number, ny: number, nz: number, 
     j.cache[index] = 0
     return
   }
-  const wa = angularVelocity(j.a, va, j.a)
-  const wb = angularVelocity(j.b, vb, j.a)
+  const wa = angularVelocity(j.a, va)
+  const wb = angularVelocity(j.b, vb)
   const c = (wa[0] - wb[0]) * nx + (wa[1] - wb[1]) * ny + (wa[2] - wb[2]) * nz
   const old = j.cache[index]
   let lambda = 0 - (c + bias) / k
@@ -429,13 +429,27 @@ export function solveVelocity(j: Joint, rows: Rows, dt: number): void {
     const soft = init.stiffness ?? 1
     const old = j.cache[0]
     let next = old
-    if (len >= j.max && len <= j.min) next = old + 0 - c / k
-    else if (len >= j.max) next = Math.min(0, old + (0 - c) / k)
-    else if (len <= j.min) next = Math.max(0, old + (0 - c) / k)
+    // A soft joint is a damped spring: gamma and bias are fixed for the substep, so more iterations settle on the same impulse.
+    let gamma = 0
+    let bias = 0
+    if (soft < 1) {
+      const omega = 2 * Math.PI * 8 * soft * soft + 2 * Math.PI * 0.5 * soft
+      const mass = 1 / k
+      const spring = mass * omega * omega
+      const damper = 2 * 0.7 * mass * omega
+      gamma = omega > 0 ? 1 / (dt * (damper + dt * spring)) : 0
+      const err = len > j.max ? len - j.max : len < j.min ? len - j.min : 0
+      bias = err * dt * spring * gamma
+    }
+    const kk = k + gamma
+    const pull = 0 - (c + bias + gamma * old) / kk
+    if (soft <= 0) next = 0
+    else if (len >= j.max && len <= j.min) next = old + pull
+    else if (len >= j.max) next = Math.min(0, old + pull)
+    else if (len <= j.min) next = Math.max(0, old + pull)
     else if (c > toMax) next = Math.min(0, old + (toMax - c) / k)
     else if (c < 0 - toMin) next = Math.max(0, old + (0 - toMin - c) / k)
     else next = 0
-    next = old + (next - old) * soft
     const lambda = next - old
     j.cache[0] = next
     j.cache[9] = n[0]
@@ -539,8 +553,8 @@ function limitRow(j: Joint, slot: number, n: Vec, value: number, lo: number, hi:
     j.cache[index] = 0
     return
   }
-  const wa = angularVelocity(j.a, va, j.a)
-  const wb = angularVelocity(j.b, vb, j.a)
+  const wa = angularVelocity(j.a, va)
+  const wb = angularVelocity(j.b, vb)
   const c = (wa[0] - wb[0]) * n[0] + (wa[1] - wb[1]) * n[1] + (wa[2] - wb[2]) * n[2]
   const old = j.cache[index]
   // The turn the bodies may still make this step before reaching each limit.
@@ -558,7 +572,6 @@ function limitRow(j: Joint, slot: number, n: Vec, value: number, lo: number, hi:
   } else {
     // Within the range, let go.
     next = 0
-    if (old < 0 && c + toLo < 0) next = old
   }
   j.cache[index] = next
   const lambda = next - old
@@ -574,8 +587,8 @@ function motorRow(j: Joint, n: Vec, speed: number, most: number): void {
     j.cache[8] = 0
     return
   }
-  const wa = angularVelocity(j.a, va, j.a)
-  const wb = angularVelocity(j.b, vb, j.a)
+  const wa = angularVelocity(j.a, va)
+  const wb = angularVelocity(j.b, vb)
   const c = (wa[0] - wb[0]) * n[0] + (wa[1] - wb[1]) * n[1] + (wa[2] - wb[2]) * n[2]
   const old = j.cache[8]
   const next = Math.min(most, Math.max(0 - most, old + (speed - c) / k))
@@ -612,10 +625,8 @@ export function solvePosition(j: Joint, bias: number, maxMove: number, turn: (b:
   // Angular first.
   if (init.kind === 'fixed') {
     const e = relError(j)
-    // Error of b relative to a at rest, in a's frame; turn a toward b.
-    const restQ = mulQ(j.rest, [e[0], e[1], e[2], 0])
-    const inA = mulQ(restQ, conjQ(j.rest))
-    const w = rotate(rotOf(j.a), 2 * inA[0], 2 * inA[1], 2 * inA[2], [0, 0, 0])
+    // Error of b relative to a in a's frame; turn a toward b.
+    const w = rotate(rotOf(j.a), 2 * e[0], 2 * e[1], 2 * e[2], [0, 0, 0])
     for (let axis = 0; axis < 3; axis++) {
       const n: Vec = [axis === 0 ? 1 : 0, axis === 1 ? 1 : 0, axis === 2 ? 1 : 0]
       const err = clampAngle(w[0] * n[0] + w[1] * n[1] + w[2] * n[2]) * bias
@@ -669,8 +680,8 @@ export function solvePosition(j: Joint, bias: number, maxMove: number, turn: (b:
     const len = Math.sqrt(ex * ex + ey * ey + ez * ez)
     const n = len > 1e-9 ? vec(ex / len, ey / len, ez / len) : vec(1, 0, 0)
     const err = len > j.max ? j.max - len : len < j.min ? j.min - len : 0
-    if (err === 0) return
-    const soft = (init.stiffness ?? 1) * bias
+    if (err === 0 || (init.stiffness ?? 1) < 1) return
+    const soft = bias
     const c = Math.max(0 - maxMove, Math.min(maxMove, err * soft))
     const k = effective(j.a, n[0], n[1], n[2], rA[0], rA[1], rA[2]) + (j.b === undefined ? 0 : effective(j.b, n[0], n[1], n[2], rB[0], rB[1], rB[2]))
     if (k <= 1e-12) return

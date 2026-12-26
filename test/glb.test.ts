@@ -143,13 +143,21 @@ test('an explicit folder or models wins over discovery, and a game that needs mo
   const info = modelInfoOf('hero.glb', readFileSync(join(dir, 'hero.glb')))
   const bare = { entities: { hero: { model: 'hero.glb', rigidbody: 'dynamic' as const, collider: 'box' as const } }, update() {} }
   assert.throws(() => new NodeSession(bare), (e: unknown) => e instanceof UsageError && /no folder was found/.test(e.message))
-  const found = new NodeSession(bare, { folder: dir })
-  found.start()
-  found.step([])
-  assert.ok(Number.isFinite(found.world.hero.y))
+  const probe = (models?: { readonly [name: string]: typeof info }) =>
+    nodeSimulate(
+      {
+        entities: { hero: { model: 'hero.glb', rigidbody: 'static' as const, collider: 'box' as const }, out: { x: 0, y: 0, z: 0, top: 0 } },
+        update(w, ctx) {
+          w.out.top = ctx.raycast({ x: 0, y: 5, z: 0 }, { x: 0, y: -1, z: 0 }, { filter: (n) => n === 'hero' })?.point.y ?? -1
+        },
+      },
+      { ticks: 1, folder: dir, ...(models === undefined ? {} : { models }) },
+    ).world.out.top
+  assert.ok(Math.abs(probe() - info.bounds.max.y) < 1e-9, `folder top ${probe()}`)
+  const other = { ...info, bounds: { min: { x: -1, y: -1, z: -1 }, max: { x: 1, y: 1, z: 1 }, size: { x: 2, y: 2, z: 2 } } }
+  assert.ok(Math.abs(probe({ 'hero.glb': other }) - 1) < 1e-9, `models top ${probe({ 'hero.glb': other })}`)
   const cli = (await runGame(join(ROOT, 'games', 'ragdoll'), { ticks: 1 })).snapshots[0].entities
   const ragdoll = Reflect.get(await import(pathToFileURL(join(ROOT, 'games', 'ragdoll', 'game.ts')).href), 'default') as Parameters<typeof nodeSimulate>[0]
-  const other = { ...info, bounds: { min: { x: -1, y: -1, z: -1 }, max: { x: 1, y: 1, z: 1 }, size: { x: 2, y: 2, z: 2 } } }
   const explicit = nodeSimulate(ragdoll, { ticks: 1, models: { 'hero.glb': other }, assets: ['hero.glb'] }).snapshots[0].entities
   assert.notDeepEqual(explicit, cli)
   // A model without a default collider is fine until a pick reads its bounds.
@@ -250,4 +258,74 @@ test('sparse accessors decode, quantized bounds scale, skinned bounds follow joi
     cbin,
   )
   assert.throws(() => parseGlb('c.glb', cubic), /CUBICSPLINE/)
+})
+
+test('a game spread into a variant keeps the folder of the file that defined it', async () => {
+  const dir = join(ROOT, 'games', 'skyhop')
+  const game = Reflect.get(await import(pathToFileURL(join(dir, 'game.ts')).href), 'default') as Parameters<typeof nodeSimulate>[0]
+  const spread = { ...game }
+  assert.deepEqual(nodeSimulate(spread, { ticks: 60 }).snapshots[0].entities, nodeSimulate(game, { ticks: 60 }).snapshots[0].entities)
+  const variant = { ...game, entities: { ...game.entities } }
+  assert.deepEqual(nodeSimulate(variant, { ticks: 60 }).snapshots[0].entities, (await runGame(dir, { ticks: 60 })).snapshots[0].entities)
+})
+
+test('a broken GLB in the folder fails Node simulate as it fails sim', () => {
+  const hero = readFileSync(join(ROOT, 'games', 'skyhop', 'hero.glb'))
+  const dir = tempDir({ 'hero.glb': hero.subarray(0, hero.byteLength - 20) })
+  const game = defineGame({ entities: { hero: { model: 'hero.glb', rigidbody: 'dynamic' as const, collider: 'box' as const } }, update() {} })
+  assert.throws(() => checkAssets(dir), /truncated/)
+  assert.throws(() => nodeSimulate(game, { ticks: 1, folder: dir }), /truncated/)
+  assert.throws(() => new NodeSession(game, { folder: dir }), /truncated/)
+})
+
+test('accessors without a bufferView are capped, and accessors need known componentType, count, and type', () => {
+  const base = (accessor: Record<string, unknown>) =>
+    meshGlb({ accessors: [accessor], meshes: [{ primitives: [{ attributes: { POSITION: 0 } }] }], nodes: [{ mesh: 0 }] }, new Uint8Array(0))
+  assert.throws(() => parseGlb('m.glb', base({ componentType: 5126, count: 1 << 26, type: 'MAT4' })), /has no bufferView/)
+  assert.doesNotThrow(() => parseGlb('m.glb', base({ componentType: 5126, count: 3, type: 'VEC3', min: [0, 0, 0], max: [0, 0, 0] })))
+  assert.throws(() => parseGlb('m.glb', base({ componentType: 5126, count: 3, type: 'constructor' })), /unknown componentType or type/)
+  assert.throws(() => parseGlb('m.glb', base({ componentType: 'toString', count: 3, type: 'VEC3' })), /unknown componentType or type/)
+  for (const missing of ['componentType', 'count', 'type']) {
+    const acc: Record<string, unknown> = { componentType: 5126, count: 3, type: 'VEC3' }
+    delete acc[missing]
+    assert.throws(() => parseGlb('m.glb', base(acc)), /needs a componentType, a count, and a type/, missing)
+  }
+})
+
+test('skins, nodes, and indices that name what the file lacks are refused', () => {
+  const bin = new Uint8Array(36 + 8 + 64)
+  bin.set(f32([0, 0, 0, 1, 0, 0, 0, 1, 0]), 0)
+  bin.set(new Uint8Array([0, 1, 2, 0, 0, 1, 3, 0]), 36)
+  bin.set(f32([1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1]), 44)
+  const model = (change: Record<string, unknown>, prim: Record<string, unknown> = {}) =>
+    meshGlb(
+      {
+        buffers: [{ byteLength: bin.byteLength }],
+        bufferViews: [
+          { buffer: 0, byteOffset: 0, byteLength: 36 },
+          { buffer: 0, byteOffset: 36, byteLength: 4 },
+          { buffer: 0, byteOffset: 40, byteLength: 4 },
+          { buffer: 0, byteOffset: 44, byteLength: 64 },
+        ],
+        accessors: [
+          { bufferView: 0, componentType: 5126, count: 3, type: 'VEC3', min: [0, 0, 0], max: [1, 1, 0] },
+          { bufferView: 1, componentType: 5121, count: 3, type: 'SCALAR' },
+          { bufferView: 2, componentType: 5121, count: 3, type: 'SCALAR' },
+          { bufferView: 3, componentType: 5126, count: 1, type: 'MAT4' },
+        ],
+        meshes: [{ primitives: [{ attributes: { POSITION: 0 }, indices: 1, ...prim }] }],
+        nodes: [{ mesh: 0, skin: 0, children: [1] }, {}],
+        skins: [{ joints: [1], inverseBindMatrices: 3 }],
+        ...change,
+      },
+      bin,
+    )
+  assert.doesNotThrow(() => parseGlb('m.glb', model({})))
+  assert.throws(() => parseGlb('m.glb', model({}, { indices: 2 })), /index 3 past its 3 vertices/)
+  assert.throws(() => parseGlb('m.glb', model({ skins: [{ joints: [1, 2], inverseBindMatrices: 3 }] })), /joint that is not a node/)
+  assert.throws(() => parseGlb('m.glb', model({ skins: [{ joints: [0, 1], inverseBindMatrices: 3 }] })), /inverseBindMatrices/)
+  assert.throws(() => parseGlb('m.glb', model({ skins: [{ joints: [1], inverseBindMatrices: 0 }] })), /inverseBindMatrices/)
+  assert.throws(() => parseGlb('m.glb', model({ skins: [{}] })), /needs a list of joints/)
+  assert.throws(() => parseGlb('m.glb', model({ nodes: [{ mesh: 0, skin: 4 }] })), /skin it does not have/)
+  assert.throws(() => parseGlb('m.glb', model({ nodes: [{ children: [9] }] })), /child that is not a node/)
 })

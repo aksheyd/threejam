@@ -2061,7 +2061,7 @@ test('a skinned GLB whose bones share a name animates, and embedded PNG, JPEG, a
   assert.deepEqual(first[1], [0, 0, 0])
   assert.deepEqual(later[0], [0, 0, 0])
   assert.deepEqual(later[1], [255, 0, 0])
-  for (const p of first.slice(2)) assert.ok(p.some((c) => c > 20), `texture pixel ${p}`)
+  for (const [i, p] of first.slice(2).entries()) assert.ok(p[0] >= 248 && p[1] <= 8 && p[2] <= 8, `${samples[i][1]} pixel ${p}, want the sample's red`)
 })
 
 test('normal, metallic-roughness, emissive, and occlusion maps, samplers, CUBICSPLINE, and morph weights change what the page draws', { skip: !chrome && 'needs Chrome' }, async (t) => {
@@ -2261,4 +2261,26 @@ test('run --record with pointer lock writes pointerDelta changes and replays to 
   const drive: unknown = Reflect.get(await import(pathToFileURL(join(ROOT, record)).href), 'default')
   assert.ok(isDrive(drive))
   assert.deepEqual(simulate(game, { ticks: played.tick, seed: 3, drive }).snapshots[0].entities, played.entities)
+})
+
+test('a later morph target keeps its normals when the first target has none', { skip: !chrome && 'needs Chrome' }, async (t) => {
+  const morph = (tilted: boolean) => {
+    const k = new GlbBuilder()
+    k.json.materials = [{ pbrMetallicRoughness: { baseColorFactor: [0.6, 0.6, 0.6, 1], metallicFactor: 0, roughnessFactor: 1 } }]
+    const zero = k.floats(Array(12).fill(0), 'VEC3', { min: [0, 0, 0], max: [0, 0, 0] })
+    const turn = k.floats(Array(4).fill(tilted ? [0.9, 0, -0.7] : [0, 0, 0]).flat(), 'VEC3')
+    k.json.meshes = [{ primitives: [{ ...k.quad(0.4, 0), targets: [{ POSITION: zero }, { POSITION: zero, NORMAL: turn }] }], weights: [0, 1] }]
+    k.json.nodes = [{ mesh: 0 }]
+    k.json.scenes = [{ nodes: [0] }]
+    return k.build()
+  }
+  const game = modelGame(
+    [
+      { model: 'flat.glb', x: -0.7 },
+      { model: 'tilt.glb', x: 0.7 },
+    ],
+    "sun: { light: 'sun', yaw: 0, pitch: 0, power: 1 }, sky: { light: 'ambient', power: 0.1 }",
+  )
+  const [[flat, tilt]] = await frames(t, game, { 'flat.glb': morph(false), 'tilt.glb': morph(true) }, [0], [at(-0.7, 0), at(0.7, 0)])
+  assert.ok(tilt[0] + tilt[1] + tilt[2] < flat[0] + flat[1] + flat[2] - 20, `tilt ${tilt} flat ${flat}`)
 })

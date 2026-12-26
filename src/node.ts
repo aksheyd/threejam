@@ -9,6 +9,7 @@ import { defineGame as defineGameBase, isGroup, type Entities, type Game } from 
 
 export * from './index.ts'
 
+const FOLDER = Symbol.for('threejam.folder')
 const FOLDERS = new WeakMap<object, string>()
 
 interface CallSite {
@@ -45,8 +46,26 @@ function callerFolder(skip: (...args: never[]) => unknown): string | undefined {
 
 export function defineGame<E extends Entities>(game: Game<E>): Game<E> {
   const folder = callerFolder(defineGame)
-  if (folder !== undefined && typeof game === 'object' && game !== null) FOLDERS.set(game, folder)
+  if (folder !== undefined && typeof game === 'object' && game !== null) {
+    // An enumerable symbol survives { ...game }.
+    if (Object.isExtensible(game)) Object.defineProperty(game, FOLDER, { value: folder, enumerable: true, configurable: true })
+    FOLDERS.set(game, folder)
+    for (const fn of [game.start, game.update]) if (typeof fn === 'function' && !FOLDERS.has(fn)) FOLDERS.set(fn, folder)
+  }
   return defineGameBase(game)
+}
+
+function folderOf(game: Game): string | undefined {
+  if (typeof game !== 'object' || game === null) return undefined
+  const marked = (game as { readonly [FOLDER]?: unknown })[FOLDER]
+  if (typeof marked === 'string') return marked
+  const known = FOLDERS.get(game)
+  if (known !== undefined) return known
+  for (const fn of [game.update, game.start]) {
+    const of = typeof fn === 'function' ? FOLDERS.get(fn) : undefined
+    if (of !== undefined) return of
+  }
+  return undefined
 }
 
 function usable(folder: string | undefined): string | undefined {
@@ -101,11 +120,12 @@ function withFolder<E extends Entities, O extends engine.SessionOptions>(game: G
     if (typeof options.folder !== 'string' || usable(resolve(options.folder)) === undefined) throw new UsageError(`folder ${show(options.folder)} isn't a folder`)
     folder = resolve(options.folder)
   } else {
-    folder = usable(FOLDERS.get(game))
+    folder = usable(folderOf(game as Game))
   }
   if (folder !== undefined) {
     if (options.models !== undefined && options.assets !== undefined) return options
     const files = folderFiles(folder)
+    if (options.models === undefined) files.check()
     return {
       ...options,
       assets: options.assets ?? files.assets,

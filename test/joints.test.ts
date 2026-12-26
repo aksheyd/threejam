@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { Session, defineGame, simulate, type Entities, type Joints } from '../src/index.ts'
+import { matrixOf } from '../src/space.ts'
 
 const floor = { x: 0, y: -0.5, z: 0, w: 20, h: 1, d: 20, shape: 'box' as const, rigidbody: 'static' as const, collider: 'box' as const, friction: 0.8 }
 const box = (x: number, y: number, z: number, s = 0.5) => ({ x, y, z, w: s, h: s, d: s, shape: 'box' as const, rigidbody: 'dynamic' as const, collider: 'box' as const })
@@ -63,16 +64,25 @@ test('a hinge pendulum swings with its period, holds its limits, and reaches its
 
 test('a ball joint holds its swing cone and twist limits, and a distance joint its slack and most length', () => {
   const ball = defineGame({
-    entities: { arm: { ...box(0, 1, 0, 0.2), vx: 2, vYaw: 3 }, read: { x: 0, y: 0, z: 0, swing: 0, twist: 0 } },
+    entities: { arm: { ...box(0, 1, 0, 0.2), vx: 2, vYaw: 3 }, read: { x: 0, y: 0, z: 0, swing: 0, twist: 0, poseSwing: 0, poseTwist: 0 } },
     joints: { b: { kind: 'ball', a: 'arm', anchor: { x: 0, y: 2, z: 0 }, axis: { x: 0, y: 1, z: 0 }, swing: 0.4, twist: [-0.2, 0.2] } },
     update(w, ctx) {
       w.read.swing = Math.max(w.read.swing, ctx.joints.b.swing)
       w.read.twist = Math.max(w.read.twist, Math.abs(ctx.joints.b.twist))
+      const m = matrixOf(w.arm)
+      w.read.poseSwing = Math.max(w.read.poseSwing, Math.acos(Math.max(-1, Math.min(1, m[4]))))
+      const x = m[0]
+      const z = m[6]
+      w.read.poseTwist = Math.max(w.read.poseTwist, Math.abs(Math.atan2(z, x)))
     },
   })
   const r = simulate(ball, { ticks: 300 }).world.read
   assert.ok(r.swing < 0.43, `swing ${r.swing}`)
   assert.ok(r.twist < 0.23, `twist ${r.twist}`)
+  assert.ok(r.poseSwing < 0.43, `pose swing ${r.poseSwing}`)
+  assert.ok(r.poseSwing > 0.3, `the arm swung ${r.poseSwing}`)
+  assert.ok(Math.abs(r.poseSwing - r.swing) < 0.02, `pose swing ${r.poseSwing} vs ${r.swing}`)
+  assert.ok(r.poseTwist < 0.23, `pose twist ${r.poseTwist}`)
 
   const rope = defineGame({
     entities: { weight: box(0, 1.5, 0) },
@@ -126,6 +136,9 @@ test('linked bodies do not collide unless collide is true; hidden bodies suspend
         w.a.vYaw = 0
         w.a.vPitch = 0
         w.a.vAngle = 0
+        w.a.yaw = 0
+        w.a.pitch = 0
+        w.a.angle = 0
         ctx.joints.f.relink()
         ctx.joints.f.enabled = true
       }
@@ -134,8 +147,13 @@ test('linked bodies do not collide unless collide is true; hidden bodies suspend
   const t = simulate(toggle, { ticks: 120, every: 1 }).snapshots
   const off = t[59].entities
   assert.ok(Number(off[0].y) < Number(off[1].y) - 0.2)
+  const at = t[60].entities
   const on = t[120].entities
-  assert.ok(Math.abs(Number(on[0].x) - Number(on[1].x)) < 1.5)
+  const apart = (s: typeof at) => Math.hypot(Number(s[1].x) - Number(s[0].x), Number(s[1].y) - Number(s[0].y), Number(s[1].z) - Number(s[0].z))
+  const turn = (s: typeof at) => Number(s[1].angle ?? 0) - Number(s[0].angle ?? 0)
+  assert.ok(Math.abs(apart(on) - apart(at)) < 0.01, `apart ${apart(on)} vs ${apart(at)}`)
+  assert.ok(Math.abs(turn(on) - turn(at)) < 0.01, `turn ${turn(on)} vs ${turn(at)}`)
+  assert.ok(Number(on[0].y) < 1.9, 'the relinked pair fell')
 })
 
 test('a hinge on a position-locked body stays finite, and joint state changes only in start and update', () => {
@@ -180,4 +198,114 @@ test('joint declarations are checked where the game loads', () => {
   for (const [joints, message] of cases) {
     assert.throws(() => new Session(defineGame({ entities, joints: joints as Joints, update() {} })), message)
   }
+})
+
+const turnMatrix = (e: { readonly yaw: number; readonly pitch: number; readonly angle: number }) => matrixOf(e)
+
+// The turn of a relative to b from their rest pose, as a rotation about an axis given in a's rest frame.
+function relativeTurn(a: { readonly yaw: number; readonly pitch: number; readonly angle: number }, a0: typeof a, b: typeof a, b0: typeof a, axis: readonly [number, number]): number {
+  const ma = turnMatrix(a)
+  const ma0 = turnMatrix(a0)
+  const mb = turnMatrix(b)
+  const mb0 = turnMatrix(b0)
+  // ra = mb0ᵀ ma0 and r = mbᵀ ma, then the error raᵀ r.
+  const mul = (x: readonly number[], y: readonly number[]) => [0, 1, 2].flatMap((i) => [0, 1, 2].map((j) => x[i * 3] * y[j] + x[i * 3 + 1] * y[3 + j] + x[i * 3 + 2] * y[6 + j]))
+  const t = (x: readonly number[]) => [0, 1, 2].flatMap((i) => [0, 1, 2].map((j) => x[j * 3 + i]))
+  const err = mul(t(mul(t(mb0), ma0)), mul(t(mb), ma))
+  const [u, v] = axis
+  return Math.atan2(err[v * 3 + u], err[u * 3 + u])
+}
+
+test('hinge and ball joints read and limit the real turn when b is rotated from a at rest', () => {
+  const arm0 = { ...box(0.5, 1, 0), yaw: 0, pitch: 0, angle: 0 }
+  const base0 = { ...box(0, 1, 0), rigidbody: 'static' as const, yaw: Math.PI / 2, pitch: 0, angle: 0 }
+  const hinge = defineGame({
+    entities: { arm: arm0, base: base0, read: { x: 0, y: 0, z: 0, pose: 0, readout: 0 } },
+    joints: { h: { kind: 'hinge', a: 'arm', b: 'base', anchor: { x: 0, y: 1, z: 0 }, axis: { x: 0, y: 0, z: 1 }, limit: [-0.3, 0.3] } },
+    update(w, ctx) {
+      const pose = relativeTurn(w.arm, arm0, w.base, base0, [0, 1])
+      w.read.pose = Math.max(w.read.pose, Math.abs(pose))
+      assert.ok(Math.abs(pose - ctx.joints.h.angle) < 0.03, `hinge pose ${pose} vs readout ${ctx.joints.h.angle}`)
+      w.read.readout = ctx.joints.h.angle
+    },
+  })
+  const h = simulate(hinge, { ticks: 200 }).world
+  assert.ok(h.read.pose < 0.33 && h.read.pose > 0.25, `hinge pose ${h.read.pose}`)
+  assert.ok(Math.abs(Math.abs(h.read.readout) - 0.3) < 0.03, `hinge readout ${h.read.readout}`)
+
+  const bob0 = { ...box(0, 1, 0, 0.2), yaw: 0, pitch: 0, angle: 0, gravityScale: 0 }
+  const top0 = { ...box(0, 2, 0, 0.2), rigidbody: 'static' as const, yaw: 0, pitch: 1.2, angle: 0 }
+  const ball = defineGame({
+    entities: { bob: { ...bob0, vYaw: 2 }, top: top0, read: { x: 0, y: 0, z: 0, pose: 0, swing: 0 } },
+    joints: { b: { kind: 'ball', a: 'bob', b: 'top', anchor: { x: 0, y: 1.5, z: 0 }, axis: { x: 0, y: 1, z: 0 }, twist: [-0.4, 0.4], swing: 0.5 } },
+    update(w, ctx) {
+      // Bob's x in its own rest frame, turned about y.
+      const pose = 0 - relativeTurn(w.bob, bob0, w.top, top0, [0, 2])
+      w.read.pose = Math.max(w.read.pose, Math.abs(pose))
+      assert.ok(Math.abs(pose - ctx.joints.b.twist) < 0.03, `twist pose ${pose} vs readout ${ctx.joints.b.twist}`)
+      w.read.swing = Math.max(w.read.swing, ctx.joints.b.swing)
+    },
+  })
+  const b = simulate(ball, { ticks: 120 }).world
+  assert.ok(b.read.pose > 0.35 && b.read.pose < 0.43, `twist pose ${b.read.pose}`)
+  assert.ok(b.read.swing < 0.02, `swing ${b.read.swing}`)
+})
+
+test('distance joint stiffness below 1 makes a softer spring, and 0 holds nothing', () => {
+  const sag = (stiffness: number) => {
+    const game = defineGame({
+      entities: { weight: { ...box(0, 0, 0), angularDrag: 5 } },
+      joints: { d: { kind: 'distance', a: 'weight', anchor: { x: 0, y: 1, z: 0 }, anchorA: { x: 0, y: 0, z: 0 }, length: 1, stiffness } },
+      update() {},
+    })
+    return 0 - simulate(game, { ticks: 300 }).world.weight.y
+  }
+  const rigid = sag(1)
+  const firm = sag(0.6)
+  const soft = sag(0.2)
+  assert.ok(rigid < 0.005, `rigid ${rigid}`)
+  assert.ok(firm > 0.005 && firm > rigid + 0.005, `firm ${firm} vs rigid ${rigid}`)
+  assert.ok(soft > firm * 2 && soft < 2, `soft ${soft} vs firm ${firm}`)
+  assert.ok(sag(0) > 10)
+})
+
+test('a joint named __proto__ is in ctx.joints', () => {
+  const joints = JSON.parse('{"__proto__": {"kind": "fixed", "a": "a"}}') as Joints
+  const game = defineGame({
+    entities: { a: box(0, 1, 0), read: { x: 0, y: 0, z: 0, n: 0 } },
+    joints,
+    update(w, ctx) {
+      w.read.n = Object.keys(ctx.joints).length
+    },
+  })
+  assert.equal(simulate(game, { ticks: 1 }).world.read.n, 1)
+})
+
+test('a kinematic joint partner wakes and carries the sleeping body it is joined to', () => {
+  for (const flipped of [false, true]) {
+    const game = defineGame({
+      entities: { floor, rider: box(0, 0.25, 0), mover: { ...box(0, 1.5, 0), rigidbody: 'kinematic' as const } },
+      joints: { f: flipped ? { kind: 'fixed', a: 'mover', b: 'rider' } : { kind: 'fixed', a: 'rider', b: 'mover' } },
+      update(w, ctx) {
+        if (ctx.tick > 120) w.mover.x += 0.02
+      },
+    })
+    const r = simulate(game, { ticks: 180, every: 1 }).snapshots
+    assert.ok(Math.abs(Number(r[120].entities[1].x)) < 0.01)
+    const end = r[180].entities[1]
+    assert.ok(Math.abs(Number(end.x) - Number(r[180].entities[2].x)) < 0.05, `rider x ${end.x} vs mover ${r[180].entities[2].x}`)
+  }
+})
+
+test('a rotation-locked body joined to a moving kinematic body follows it', () => {
+  const game = defineGame({
+    entities: { rider: { ...box(0, 1, 0), lockRotation: true, gravityScale: 0 }, mover: { ...box(0, 2, 0), rigidbody: 'kinematic' as const } },
+    joints: { f: { kind: 'fixed', a: 'rider', b: 'mover' } },
+    update(w) {
+      w.mover.x += 0.03
+    },
+  })
+  const r = simulate(game, { ticks: 60 }).world
+  assert.ok(Math.abs(r.rider.x - r.mover.x) < 0.05, `rider ${r.rider.x} mover ${r.mover.x}`)
+  assert.ok(Math.abs(r.rider.vx - 1.8) < 0.1, `rider vx ${r.rider.vx}`)
 })

@@ -30,6 +30,7 @@ export interface Body {
   invILocal: [number, number, number]
   invI: M3
   dynamic: boolean
+  kinematic: boolean
   // Whether the body can turn at all.
   turns: boolean
   lx: boolean
@@ -44,10 +45,8 @@ export interface Body {
   kwz: number
 }
 
-export const ZERO_M3: readonly number[] = [0, 0, 0, 0, 0, 0, 0, 0, 0]
-
 // The inverse inertia in the world: R · diag(inv) · Rᵀ.
-export function worldInertia(b: Body, locked: readonly (readonly [number, number, number])[]): void {
+export function worldInertia(b: Body): void {
   const r = b.rot
   const [ix, iy, iz] = b.invILocal
   const m = b.invI
@@ -59,14 +58,6 @@ export function worldInertia(b: Body, locked: readonly (readonly [number, number
     for (let j = 0; j < 3; j++) {
       m[i * 3 + j] = r[i * 3] * ix * r[j * 3] + r[i * 3 + 1] * iy * r[j * 3 + 1] + r[i * 3 + 2] * iz * r[j * 3 + 2]
     }
-  }
-  if (locked.length === 0) return
-  // Remove the locked directions, one after another: P = I - d dᵀ.
-  for (const d of locked) {
-    const p = [1 - d[0] * d[0], 0 - d[0] * d[1], 0 - d[0] * d[2], 0 - d[1] * d[0], 1 - d[1] * d[1], 0 - d[1] * d[2], 0 - d[2] * d[0], 0 - d[2] * d[1], 1 - d[2] * d[2]]
-    const t = [0, 0, 0, 0, 0, 0, 0, 0, 0]
-    for (let i = 0; i < 3; i++) for (let j = 0; j < 3; j++) t[i * 3 + j] = p[i * 3] * m[j] + p[i * 3 + 1] * m[3 + j] + p[i * 3 + 2] * m[6 + j]
-    for (let i = 0; i < 3; i++) for (let j = 0; j < 3; j++) m[i * 3 + j] = t[i * 3] * p[j] + t[i * 3 + 1] * p[3 + j] + t[i * 3 + 2] * p[6 + j]
   }
 }
 

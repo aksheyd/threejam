@@ -191,6 +191,7 @@ export function parseGlb(name: string, bytes: Uint8Array): ParsedGlb {
   validateSelfContained(where, doc, binBytes)
   const bin = binBytes ?? new Uint8Array(0)
   validateAccessors(where, doc, bin)
+  validateStructure(where, doc, bin)
   const animations = readAnimations(where, doc, bin)
   const bounds = readBounds(where, doc, bin)
   return { json: doc, bin, info: Object.freeze({ animations: Object.freeze(animations), bounds }) }
@@ -286,13 +287,14 @@ function validateAccessors(where: string, doc: GlbDocument, bin: Uint8Array): vo
   for (const [i, raw] of accessors.entries()) {
     if (!isRecord(raw)) throw new GameError(`${where} has an invalid accessor ${i}`)
     const acc: GlbAccessor = raw
-    if (acc.componentType === undefined || acc.count === undefined || acc.type === undefined) continue
+    if (acc.componentType === undefined || acc.count === undefined || acc.type === undefined) throw new GameError(`${where} accessor ${i} needs a componentType, a count, and a type`)
+    if (!Object.hasOwn(COMPONENT_SIZES, acc.componentType) || !Object.hasOwn(TYPE_COMPONENTS, acc.type)) throw new GameError(`${where} accessor ${i} has an unknown componentType or type`)
     const size = COMPONENT_SIZES[acc.componentType]
     const comps = TYPE_COMPONENTS[acc.type]
-    if (size === undefined || comps === undefined) throw new GameError(`${where} accessor ${i} has an unknown componentType or type`)
     if (!int(acc.count)) throw new GameError(`${where} accessor ${i} has an invalid count`)
     const elem = size * comps
     if (acc.bufferView !== undefined) viewRange(i, 'its values', acc.bufferView, acc.byteOffset, undefined, acc.count, elem)
+    else if (acc.count * comps > ZEROS_MOST) throw new GameError(`${where} accessor ${i} has no bufferView and ${acc.count} elements, more than ${ZEROS_MOST / comps}`)
     const sparse = acc.sparse
     if (sparse !== undefined) {
       if (!isRecord(sparse) || !int(sparse.count) || sparse.count < 1 || sparse.count > acc.count || !isRecord(sparse.indices) || !isRecord(sparse.values)) {
@@ -330,6 +332,74 @@ function validateAccessors(where: string, doc: GlbDocument, bin: Uint8Array): vo
   }
 }
 
+// Rejects nodes, skins, meshes, and indices that name things the file does not have.
+function validateStructure(where: string, doc: GlbDocument, bin: Uint8Array): void {
+  const view = new DataView(bin.buffer, bin.byteOffset, bin.byteLength)
+  const list = (value: unknown, what: string): readonly unknown[] => {
+    if (value === undefined) return []
+    if (!Array.isArray(value)) throw new GameError(`${where} has an invalid ${what} list`)
+    return value
+  }
+  const nodes = list(doc.nodes, 'nodes')
+  const skins = list(doc.skins, 'skins')
+  const meshes = list(doc.meshes, 'meshes')
+  const accessors = list(doc.accessors, 'accessors')
+  const ref = (value: unknown, count: number) => int(value) && value < count
+  for (const [i, node] of nodes.entries()) {
+    if (!isRecord(node)) throw new GameError(`${where} has an invalid node ${i}`)
+    if (node.children !== undefined) {
+      for (const child of list(node.children, `children of node ${i}`)) if (!ref(child, nodes.length)) throw new GameError(`${where} node ${i} has a child that is not a node`)
+    }
+    if (node.mesh !== undefined && !ref(node.mesh, meshes.length)) throw new GameError(`${where} node ${i} names a mesh it does not have`)
+    if (node.skin !== undefined && !ref(node.skin, skins.length)) throw new GameError(`${where} node ${i} names a skin it does not have`)
+    if (node.weights !== undefined && !list(node.weights, `weights of node ${i}`).every((w) => typeof w === 'number')) throw new GameError(`${where} node ${i} has invalid weights`)
+  }
+  for (const [i, skin] of skins.entries()) {
+    if (!isRecord(skin) || !Array.isArray(skin.joints) || skin.joints.length === 0) throw new GameError(`${where} skin ${i} needs a list of joints`)
+    if (!skin.joints.every((j) => ref(j, nodes.length))) throw new GameError(`${where} skin ${i} has a joint that is not a node`)
+    if (skin.skeleton !== undefined && !ref(skin.skeleton, nodes.length)) throw new GameError(`${where} skin ${i} has a skeleton that is not a node`)
+    if (skin.inverseBindMatrices !== undefined) {
+      const acc = ref(skin.inverseBindMatrices, accessors.length) ? (accessors[skin.inverseBindMatrices as number] as GlbAccessor) : undefined
+      if (acc === undefined || acc.type !== 'MAT4' || acc.componentType !== 5126 || (acc.count ?? 0) < skin.joints.length) {
+        throw new GameError(`${where} skin ${i} needs inverseBindMatrices that are MAT4 floats, one per joint`)
+      }
+    }
+  }
+  for (const [i, mesh] of meshes.entries()) {
+    if (!isRecord(mesh) || !Array.isArray(mesh.primitives)) continue
+    if (mesh.weights !== undefined && !list(mesh.weights, `weights of mesh ${i}`).every((w) => typeof w === 'number')) throw new GameError(`${where} mesh ${i} has invalid weights`)
+    for (const prim of mesh.primitives) {
+      if (!isRecord(prim)) continue
+      const attributes = prim.attributes
+      if (attributes !== undefined) {
+        if (!isRecord(attributes)) throw new GameError(`${where} mesh ${i} has invalid attributes`)
+        for (const value of Object.values(attributes)) if (!ref(value, accessors.length)) throw new GameError(`${where} mesh ${i} has an attribute that is not an accessor`)
+      }
+      if (prim.indices !== undefined) {
+        const acc = ref(prim.indices, accessors.length) ? (accessors[prim.indices as number] as GlbAccessor) : undefined
+        if (acc === undefined || acc.type !== 'SCALAR' || (acc.componentType !== 5121 && acc.componentType !== 5123 && acc.componentType !== 5125)) {
+          throw new GameError(`${where} mesh ${i} has indices that are not unsigned integers`)
+        }
+        const pos = isRecord(attributes) && ref(attributes.POSITION, accessors.length) ? (accessors[attributes.POSITION as number] as GlbAccessor) : undefined
+        const indices = pos === undefined ? undefined : readIndices(doc, view, prim.indices as number)
+        if (indices !== undefined && pos !== undefined) {
+          for (const index of indices) if (index >= (pos.count ?? 0)) throw new GameError(`${where} mesh ${i} has an index ${index} past its ${pos.count ?? 0} vertices`)
+        }
+      }
+      if (prim.targets !== undefined) {
+        for (const target of list(prim.targets, `targets of mesh ${i}`)) {
+          if (!isRecord(target)) throw new GameError(`${where} mesh ${i} has an invalid morph target`)
+          for (const value of Object.values(target)) if (!ref(value, accessors.length)) throw new GameError(`${where} mesh ${i} has a morph target that is not an accessor`)
+        }
+      }
+    }
+  }
+  for (const [i, scene] of list(doc.scenes, 'scenes').entries()) {
+    if (!isRecord(scene)) throw new GameError(`${where} has an invalid scene ${i}`)
+    for (const node of list(scene.nodes, `nodes of scene ${i}`)) if (!ref(node, nodes.length)) throw new GameError(`${where} scene ${i} names a node it does not have`)
+  }
+}
+
 function readComponent(view: DataView, type: number, off: number, normalized: boolean): number {
   switch (type) {
     case 5126:
@@ -357,8 +427,22 @@ function readComponent(view: DataView, type: number, off: number, normalized: bo
   }
 }
 
+// The most values an accessor with no bufferView may hold, since nothing in the file bounds it.
+const ZEROS_MOST = 1 << 22
+
 // An accessor's values as floats, its sparse values laid over the rest, and normalized integers scaled to their range.
 export function readAccessor(doc: GlbDocument, bin: DataView, index: number): Float32Array | undefined {
+  const out = readValues(doc, bin, index, true)
+  return out === undefined ? undefined : Float32Array.from(out)
+}
+
+// An unsigned integer accessor's values, as they are stored.
+export function readIndices(doc: GlbDocument, bin: DataView, index: number): Uint32Array | undefined {
+  const out = readValues(doc, bin, index, false)
+  return out === undefined ? undefined : Uint32Array.from(out)
+}
+
+function readValues(doc: GlbDocument, bin: DataView, index: number, scale: boolean): Float64Array | undefined {
   const raw = doc.accessors?.[index]
   if (!isRecord(raw)) return undefined
   const acc: GlbAccessor = raw
@@ -366,8 +450,8 @@ export function readAccessor(doc: GlbDocument, bin: DataView, index: number): Fl
   const comps = TYPE_COMPONENTS[acc.type] ?? 1
   const size = COMPONENT_SIZES[acc.componentType] ?? 4
   const views = doc.bufferViews ?? []
-  const out = new Float32Array(acc.count * comps)
-  const normalized = acc.normalized === true
+  const out = new Float64Array(acc.count * comps)
+  const normalized = scale && acc.normalized === true
   if (acc.bufferView !== undefined) {
     const bv = views[acc.bufferView]
     if (bv === undefined) return undefined

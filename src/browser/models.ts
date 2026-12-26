@@ -1,6 +1,6 @@
 import * as THREE from 'three'
 import { isModelFile } from '../assets.ts'
-import { COMPONENT_SIZES, TYPE_COMPONENTS, parseGlb, readAccessor, type GlbDocument, type ModelInfo, type ParsedGlb } from '../glb.ts'
+import { TYPE_COMPONENTS, parseGlb, readAccessor, readIndices, type GlbDocument, type ModelInfo, type ParsedGlb } from '../glb.ts'
 import type { Assets } from './assets.ts'
 
 export interface LoadedModel {
@@ -475,7 +475,7 @@ function buildGeometry(doc: GlbDoc, view: DataView, prim: GlbPrimitive): THREE.B
   }
   put('WEIGHTS_0', 'skinWeight', 4)
   if (prim.indices !== undefined) {
-    const idx = readIndexAccessor(doc, view, prim.indices)
+    const idx = readIndexAccessor(doc, view, prim.indices, geometry.getAttribute('position')?.count ?? 0)
     if (idx) geometry.setIndex(new THREE.BufferAttribute(idx, 1))
   }
   if (!geometry.getAttribute('normal')) geometry.computeVertexNormals()
@@ -488,23 +488,24 @@ function buildGeometry(doc: GlbDoc, view: DataView, prim: GlbPrimitive): THREE.B
       const p = target.POSITION !== undefined ? read(target.POSITION) : undefined
       positions.push(new THREE.BufferAttribute(p ?? new Float32Array(count * 3), 3))
       const n = target.NORMAL !== undefined ? read(target.NORMAL) : undefined
-      if (n) normals.push(new THREE.BufferAttribute(n, 3))
-      else if (normals.length > 0) normals.push(new THREE.BufferAttribute(new Float32Array(count * 3), 3))
+      normals.push(new THREE.BufferAttribute(n ?? new Float32Array(count * 3), 3))
     }
     geometry.morphAttributes.position = positions
-    if (normals.length === targets.length) geometry.morphAttributes.normal = normals
+    if (targets.some((t) => t.NORMAL !== undefined)) geometry.morphAttributes.normal = normals
     geometry.morphTargetsRelative = true
   }
   return geometry
 }
 
-function readIndexAccessor(doc: GlbDoc, view: DataView, accessorIndex: number): Uint16Array | Uint32Array | undefined {
+function readIndexAccessor(doc: GlbDoc, view: DataView, accessorIndex: number, vertices: number): Uint16Array | Uint32Array | undefined {
   const acc = doc.accessors?.[accessorIndex]
   if (!acc || acc.count === undefined || acc.componentType === undefined) return undefined
-  const arr = readAccessor(doc as GlbDocument, view, accessorIndex)
+  const arr = readIndices(doc as GlbDocument, view, accessorIndex)
   if (!arr) return undefined
-  if (acc.componentType === 5125 && COMPONENT_SIZES[5125] === 4) return Uint32Array.from(arr)
-  return Uint16Array.from(arr)
+  let most = 0
+  for (const i of arr) if (i > most) most = i
+  if (arr.length > 0 && most >= vertices) throw new Error(`an index of ${most} is past the ${vertices} vertices`)
+  return acc.componentType === 5125 ? arr : Uint16Array.from(arr)
 }
 
 export function cloneModel(model: LoadedModel): THREE.Group {

@@ -97,11 +97,14 @@ interface BodyState extends Body {
   spawns: number
   key: string
   wxw: Written
-  locked: readonly (readonly [number, number, number])[]
+  locked: readonly boolean[] | undefined
   asleep: boolean
   still: number
   island: BodyState
   touching: Set<number>
+  disturbed: boolean
+  carried: boolean
+  euler: [number, number, number]
   kprev: { readonly x: number; readonly y: number; readonly z: number; readonly cx: number; readonly cy: number; readonly cz: number; readonly q: [number, number, number, number] } | undefined
 }
 
@@ -118,11 +121,12 @@ function newBody(entity: Stored): BodyState {
     invMass: 0, imx: 0, imy: 0, imz: 0,
     invILocal: [0, 0, 0],
     invI: [0, 0, 0, 0, 0, 0, 0, 0, 0],
-    dynamic: false, turns: false, lx: false, ly: false, lz: false,
+    dynamic: false, kinematic: false, turns: false, lx: false, ly: false, lz: false,
     kvx: 0, kvy: 0, kvz: 0, kwx: 0, kwy: 0, kwz: 0,
     synced: false, seen: e.visible, solid: false, spawns: entity.spawns.count, key: '',
     wxw: { x: 0, y: 0, z: 0, yaw: 0, pitch: 0, angle: 0, vYaw: 0, vPitch: 0, vAngle: 0, vx: 0, vy: 0, vz: 0 },
-    locked: [], asleep: false, still: 0, island: UNSET, touching: new Set(), kprev: undefined,
+    locked: undefined, asleep: false, still: 0, island: UNSET, touching: new Set(), kprev: undefined,
+    disturbed: false, carried: false, euler: [e.yaw, e.pitch, e.angle],
   }
   b.island = b
   return b
@@ -228,7 +232,11 @@ function worldToRates(e: { readonly yaw: number; readonly pitch: number }, wx: n
 // Below this cosine of the pitch, yaw and angle turn about nearly the same line.
 const GIMBAL = 1e-3
 
-// The yaw, pitch, and angle of a rotation, with yaw and angle kept nearest the previous ones.
+function nearest(v: number, to: number): number {
+  return v + TAU * Math.round((to - v) / TAU)
+}
+
+// The yaw, pitch, and angle of a rotation, of the two equivalent forms the one nearest the previous angles.
 function physicsTurn(m: Mat3, prev: { readonly yaw: number; readonly pitch: number; readonly angle: number }): { readonly yaw: number; readonly pitch: number; readonly angle: number } {
   const pitch = asin(Math.max(-1, Math.min(1, 0 - m[5])))
   let yaw: number
@@ -240,9 +248,38 @@ function physicsTurn(m: Mat3, prev: { readonly yaw: number; readonly pitch: numb
     yaw = atan2(m[2], m[8])
     angle = atan2(m[3], m[4])
   }
-  yaw += TAU * Math.round((prev.yaw - yaw) / TAU)
-  angle += TAU * Math.round((prev.angle - angle) / TAU)
-  return { yaw, pitch, angle }
+  const one = { yaw: nearest(yaw, prev.yaw), pitch: nearest(pitch, prev.pitch), angle: nearest(angle, prev.angle) }
+  const two = { yaw: nearest(yaw + Math.PI, prev.yaw), pitch: nearest(Math.PI - pitch, prev.pitch), angle: nearest(angle + Math.PI, prev.angle) }
+  const far = (t: { readonly yaw: number; readonly pitch: number; readonly angle: number }) => Math.abs(t.yaw - prev.yaw) + Math.abs(t.pitch - prev.pitch) + Math.abs(t.angle - prev.angle)
+  return far(two) + 1e-9 < far(one) ? two : one
+}
+
+// The Euler axes of yaw, pitch, and angle as columns of A, A⁻¹, and which rates may change.
+function eulerBasis(yaw: number, pitch: number, locked: readonly boolean[]): [number[], number[], boolean[]] {
+  const cy = cos(yaw)
+  const sy = sin(yaw)
+  const cp = cos(pitch)
+  const sp = sin(pitch)
+  const free = [!locked[0], !locked[1], !locked[2]]
+  if (Math.abs(cp) < GIMBAL) {
+    // Yaw and angle turn about one line here, so one lock holds both.
+    if (!free[0] || !free[2]) {
+      free[0] = false
+      free[2] = false
+    }
+    free[2] = false
+    // A turns yaw and pitch rates; the angle axis is the line itself.
+    return [
+      [0, cy, 0, 1, 0, 0 - sp, 0, 0 - sy, 0],
+      [0, 1, 0, cy, 0, 0 - sy, 0, 0, 0],
+      free,
+    ]
+  }
+  return [
+    [0, cy, sy * cp, 1, 0, 0 - sp, 0, 0 - sy, cy * cp],
+    [(sy * sp) / cp, 1, (cy * sp) / cp, cy, 0, 0 - sy, sy / cp, 0, cy / cp],
+    free,
+  ]
 }
 
 function tangents(nx: number, ny: number, nz: number): [Vec3, Vec3] {
@@ -460,7 +497,7 @@ export class PhysicsWorld {
         const b = init.b === undefined ? undefined : this.#jointBody(name, init.b)
         const joint = newJoint(name, init, this.#bodyOf(a), b === undefined ? undefined : this.#bodyOf(b))
         this.#jointList.push(joint)
-        states[name] = this.#jointState(joint)
+        Object.defineProperty(states, name, { value: this.#jointState(joint), enumerable: true })
       }
     }
     this.#jointStates = Object.freeze(states)
@@ -683,6 +720,10 @@ export class PhysicsWorld {
     this.link()
     if (this.#legacy()) {
       this.#torques.clear()
+      for (const b of this.#bodies.values()) {
+        if (b.kprev !== undefined) b.kprev = undefined
+        if (b.synced && b.entity.engine.rigidbody === 'dynamic' && b.asleep) this.#wake(b)
+      }
       this.#legacyStep(dt)
       return
     }
@@ -1002,8 +1043,11 @@ export class PhysicsWorld {
     const ratesChanged = !b.synced || e.vYaw !== b.wxw.vYaw || e.vPitch !== b.wxw.vPitch || e.vAngle !== b.wxw.vAngle
     const key = `${e.mass}|${e.w}|${e.h}|${e.d}|${e.collider}|${e.model}|${e.colliderSize?.x}|${e.colliderSize?.y}|${e.colliderSize?.z}|${e.colliderOffset.x}|${e.colliderOffset.y}|${e.colliderOffset.z}|${e.rigidbody}|${e.lockRotation}|${e.lockRotationX}|${e.lockRotationY}|${e.lockRotationZ}|${e.lockPositionX}|${e.lockPositionY}|${e.lockPositionZ}|${e.gravityScale}|${e.trigger}`
     const shapeChanged = key !== b.key
-    if (b.synced && (poseChanged || ratesChanged || shapeChanged || e.vx !== b.wxw.vx || e.vy !== b.wxw.vy || e.vz !== b.wxw.vz)) this.#wake(b)
+    const edited = poseChanged || ratesChanged || shapeChanged || e.vx !== b.wxw.vx || e.vy !== b.wxw.vy || e.vz !== b.wxw.vz
+    if (b.synced && edited) this.#wake(b)
+    b.disturbed = fresh || (b.synced && (poseChanged || shapeChanged))
     b.dynamic = dynamic
+    b.kinematic = e.rigidbody === 'kinematic'
     b.turns = turns
     b.lx = e.lockPositionX
     b.ly = e.lockPositionY
@@ -1017,6 +1061,9 @@ export class PhysicsWorld {
       b.oy = center[1]
       b.oz = center[2]
       b.q = [...quatOf(e)]
+      b.euler[0] = e.yaw
+      b.euler[1] = e.pitch
+      b.euler[2] = e.angle
       b.rot = matrixOf(e)
       const r = b.rot
       b.cx = e.x + r[0] * b.ox + r[1] * b.oy + r[2] * b.oz
@@ -1070,6 +1117,7 @@ export class PhysicsWorld {
     b.asleep = false
     b.still = 0
     b.synced = false
+    b.kprev = undefined
     const order = b.entity.order
     for (const key of [...this.#warm.keys()]) {
       const [i, j] = key.split(':')
@@ -1080,33 +1128,56 @@ export class PhysicsWorld {
 
   #inertia(b: BodyState): void {
     const e = b.entity.engine
-    const locked: (readonly [number, number, number])[] = []
-    if (b.turns && (e.lockRotationX || e.lockRotationY || e.lockRotationZ)) {
-      const cy = cos(e.yaw)
-      const sy = sin(e.yaw)
-      const cp = cos(e.pitch)
-      const sp = sin(e.pitch)
-      if (e.lockRotationY) locked.push([0, 1, 0])
-      if (e.lockRotationX) locked.push([cy, 0, 0 - sy])
-      if (e.lockRotationZ) locked.push([sy * cp, 0 - sp, cy * cp])
+    b.locked = b.turns && (e.lockRotationX || e.lockRotationY || e.lockRotationZ) ? [e.lockRotationY, e.lockRotationX, e.lockRotationZ] : undefined
+    if (b.locked !== undefined) {
+      b.euler[0] = e.yaw
+      b.euler[1] = e.pitch
+      b.euler[2] = e.angle
     }
-    b.locked = locked
-    worldInertia(b, locked)
-    if (locked.length > 0) this.#holdLocks(b)
+    this.#worldInertia(b)
+    if (b.locked !== undefined) this.#holdLocks(b)
   }
 
-  // Takes the locked directions out of a body's spin.
-  #holdLocks(b: BodyState): void {
-    for (const d of b.locked) {
-      const along = b.wx * d[0] + b.wy * d[1] + b.wz * d[2]
-      b.wx -= along * d[0]
-      b.wy -= along * d[1]
-      b.wz -= along * d[2]
+  // The world inverse inertia, with the locked Euler rates taken out.
+  #worldInertia(b: BodyState): void {
+    worldInertia(b)
+    const locked = b.locked
+    if (locked === undefined) return
+    const [A, Ainv, free] = eulerBasis(b.euler[0], b.euler[1], locked)
+    const m = b.invI
+    // r = A⁻¹ m A⁻ᵀ, with the locked rates' rows and columns cleared, then m = A r Aᵀ.
+    const t = [0, 0, 0, 0, 0, 0, 0, 0, 0]
+    for (let i = 0; i < 3; i++) for (let j = 0; j < 3; j++) t[i * 3 + j] = Ainv[i * 3] * m[j] + Ainv[i * 3 + 1] * m[3 + j] + Ainv[i * 3 + 2] * m[6 + j]
+    const r = [0, 0, 0, 0, 0, 0, 0, 0, 0]
+    for (let i = 0; i < 3; i++) {
+      for (let j = 0; j < 3; j++) {
+        if (!free[i] || !free[j]) continue
+        r[i * 3 + j] = t[i * 3] * Ainv[j * 3] + t[i * 3 + 1] * Ainv[j * 3 + 1] + t[i * 3 + 2] * Ainv[j * 3 + 2]
+      }
     }
+    for (let i = 0; i < 3; i++) for (let j = 0; j < 3; j++) t[i * 3 + j] = A[i * 3] * r[j] + A[i * 3 + 1] * r[3 + j] + A[i * 3 + 2] * r[6 + j]
+    for (let i = 0; i < 3; i++) for (let j = 0; j < 3; j++) m[i * 3 + j] = t[i * 3] * A[j * 3] + t[i * 3 + 1] * A[j * 3 + 1] + t[i * 3 + 2] * A[j * 3 + 2]
+  }
+
+  // Takes the locked Euler rates out of a body's spin.
+  #holdLocks(b: BodyState): void {
+    const locked = b.locked
+    if (locked === undefined) return
+    const e = { yaw: b.euler[0], pitch: b.euler[1], vYaw: 0, vPitch: 0, vAngle: 0 }
+    const rates = worldToRates(e, b.wx, b.wy, b.wz)
+    const [, , free] = eulerBasis(b.euler[0], b.euler[1], locked)
+    e.vYaw = free[0] ? rates[0] : 0
+    e.vPitch = free[1] ? rates[1] : 0
+    e.vAngle = free[2] ? rates[2] : 0
+    const w = ratesToWorld(e)
+    b.wx = w[0]
+    b.wy = w[1]
+    b.wz = w[2]
   }
 
   #writeRates(b: BodyState): void {
     const e = b.entity.engine
+    if (b.locked !== undefined) this.#holdLocks(b)
     const rates = worldToRates(e, b.wx, b.wy, b.wz)
     e.vYaw = rates[0] + 0
     e.vPitch = rates[1] + 0
@@ -1140,12 +1211,21 @@ export class PhysicsWorld {
       b.solid = solid
     }
 
+    // A static or kinematic body the game moved or changed wakes what touched it and what is joined to it.
+    for (const b of bodies) {
+      b.carried = false
+      if (b.dynamic || !b.disturbed) continue
+      for (const other of bodies) if (other.dynamic && other.touching.has(b.entity.order)) this.#wake(other)
+      for (const joint of this.#jointList) if (joint.a === b || joint.b === b) this.#wakeJoint(joint)
+    }
+
     // Kinematic motion since the last tick.
     for (const b of bodies) {
       const e = b.entity.engine
       b.kvx = b.kvy = b.kvz = b.kwx = b.kwy = b.kwz = 0
       if (e.rigidbody !== 'kinematic') {
         this.#prevKinematic.delete(b.entity)
+        b.kprev = undefined
         continue
       }
       const prev = b.kprev
@@ -1164,6 +1244,7 @@ export class PhysicsWorld {
               rider.cx += dx
               rider.cy += dy
               rider.cz += dz
+              rider.carried = true
             }
           }
         }
@@ -1208,6 +1289,23 @@ export class PhysicsWorld {
     }
     const joints = this.#jointList.filter((j) => j.enabled && j.linked && j.a.entity.engine.visible && (j.b === undefined || j.b.entity.engine.visible))
 
+    // What touched or was joined to an awake body last tick wakes with it, before bodies move apart.
+    const byOrder = new Map(bodies.map((b) => [b.entity.order, b]))
+    const stack = bodies.filter((b) => b.dynamic && !b.asleep)
+    const reach = (other: BodyState | undefined) => {
+      if (other === undefined || !other.dynamic || !other.asleep) return
+      this.#wake(other)
+      stack.push(other)
+    }
+    while (stack.length > 0) {
+      const b = stack.pop() as BodyState
+      for (const order of b.touching) reach(byOrder.get(order))
+      for (const joint of joints) {
+        if (joint.a === b) reach(joint.b as BodyState | undefined)
+        else if (joint.b === b) reach(joint.a)
+      }
+    }
+
     // Gravity, forces, and torques wake.
     for (const b of bodies) {
       const e = b.entity.engine
@@ -1251,7 +1349,7 @@ export class PhysicsWorld {
       }
       for (const b of bodies) {
         if (!b.dynamic || !b.turns) continue
-        if (b.locked.length > 0) this.#holdLocks(b)
+        if (b.locked !== undefined) this.#holdLocks(b)
         const w = Math.sqrt(b.wx * b.wx + b.wy * b.wy + b.wz * b.wz)
         if (w > MAX_SPIN) {
           const k = MAX_SPIN / w
@@ -1290,7 +1388,7 @@ export class PhysicsWorld {
         e.vy = b.vy + 0
         e.vz = b.vz + 0
         if (b.turns) {
-          const t = physicsTurn(b.rot, e)
+          const t = b.locked !== undefined ? { yaw: b.euler[0], pitch: b.euler[1], angle: b.euler[2] } : physicsTurn(b.rot, e)
           e.yaw = t.yaw + 0
           e.pitch = t.pitch + 0
           e.angle = t.angle + 0
@@ -1379,6 +1477,22 @@ export class PhysicsWorld {
   #turn(b: BodyState, x: number, y: number, z: number): void {
     const angle = Math.sqrt(x * x + y * y + z * z)
     if (angle === 0) return
+    if (b.locked !== undefined) {
+      const e = { yaw: b.euler[0], pitch: b.euler[1], angle: b.euler[2] }
+      const rates = worldToRates(e, x, y, z)
+      const [, , free] = eulerBasis(e.yaw, e.pitch, b.locked)
+      if (free[0]) e.yaw += rates[0]
+      if (free[1]) e.pitch += rates[1]
+      if (free[2]) e.angle += rates[2]
+      b.euler[0] = e.yaw
+      b.euler[1] = e.pitch
+      b.euler[2] = e.angle
+      b.q = [...quatOf(e)]
+      b.rot = matrixOfQuat(b.q)
+      this.#worldInertia(b)
+      this.#holdLocks(b)
+      return
+    }
     const half = angle / 2
     const s = sin(half) / angle
     const dx = x * s
@@ -1400,7 +1514,7 @@ export class PhysicsWorld {
     b.q[2] = nz
     b.q[3] = nw
     b.rot = matrixOfQuat(b.q)
-    worldInertia(b, b.locked)
+    worldInertia(b)
   }
 
   #shapeOf(b: BodyState): WorldShape {
@@ -1462,6 +1576,11 @@ export class PhysicsWorld {
           continue
         }
         if (a.asleep || b.asleep) {
+          // A collider that arrives overlapping a sleeping body wakes it.
+          if (!this.#prevContacts.has(key)) {
+            if (a.asleep) this.#wake(a)
+            if (b.asleep) this.#wake(b)
+          }
           const m = manifoldOf(sa, sb, hit)
           const deep = deepest(m)
           nowContacts.set(key, Object.freeze({ phase: this.#prevContacts.has(key) ? 'stay' : 'enter', a: a.entity.name, b: b.entity.name, normal: pt(m.nx, m.ny, m.nz), point: pt(deep.px, deep.py, deep.pz), depth: m.depth }))
@@ -1492,7 +1611,7 @@ export class PhysicsWorld {
     const old = this.#warm.get(key)
     const cache: WarmCache = new Map()
     const [t1, t2] = tangents(m.nx, m.ny, m.nz)
-    const kinematic = a.turns || b.turns
+    const kinematic = (a.kinematic && !b.carried) || (b.kinematic && !a.carried)
     const points: SolvePoint[] = m.points.map((p) => {
       const rA: Vec3 = [p.px - a.cx, p.py - a.cy, p.pz - a.cz]
       const rB: Vec3 = [p.px - b.cx, p.py - b.cy, p.pz - b.cz]
@@ -1547,16 +1666,18 @@ export class PhysicsWorld {
     for (const b of bodies) if (b.dynamic) b.island = find(b)
     const awake = new Set<BodyState>()
     for (const b of bodies) {
-      if (!b.dynamic) continue
-      const moving = !b.asleep && (b.vx * b.vx + b.vy * b.vy + b.vz * b.vz > SLEEP_SPEED * SLEEP_SPEED || b.wx * b.wx + b.wy * b.wy + b.wz * b.wz > SLEEP_SPIN * SLEEP_SPIN)
-      if (moving || (!b.asleep && !b.turns)) awake.add(b.island)
+      if (b.dynamic && !b.asleep) awake.add(b.island)
     }
-    // A kinematic body that moves wakes what it touches.
+    // A kinematic body that moves wakes what it touches and what is joined to it.
     for (const b of bodies) {
-      if (b.dynamic || b.entity.engine.rigidbody !== 'kinematic') continue
+      if (b.dynamic || !b.kinematic) continue
       const moving = b.kvx !== 0 || b.kvy !== 0 || b.kvz !== 0 || b.kwx !== 0 || b.kwy !== 0 || b.kwz !== 0
       if (!moving) continue
       for (const other of bodies) if (other.dynamic && other.touching.has(b.entity.order)) awake.add(other.island)
+      for (const j of joints) {
+        if (j.a === b && j.b !== undefined && j.b.dynamic) awake.add((j.b as BodyState).island)
+        if (j.b === b && j.a.dynamic) awake.add(j.a.island)
+      }
     }
     for (const b of bodies) {
       if (b.dynamic && b.asleep && awake.has(b.island)) this.#wake(b)
@@ -1597,7 +1718,7 @@ export class PhysicsWorld {
     e.y = b.cy - (r[3] * b.ox + r[4] * b.oy + r[5] * b.oz) + 0
     e.z = b.cz - (r[6] * b.ox + r[7] * b.oy + r[8] * b.oz) + 0
     if (b.turns) {
-      const t = physicsTurn(b.rot, e)
+      const t = b.locked !== undefined ? { yaw: b.euler[0], pitch: b.euler[1], angle: b.euler[2] } : physicsTurn(b.rot, e)
       e.yaw = t.yaw + 0
       e.pitch = t.pitch + 0
       e.angle = t.angle + 0

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { defineGame, simulate, type Context, type Entities, type EntityState } from '../src/index.ts'
+import { defineGame, group, simulate, spawn, type Context, type Entities, type EntityState } from '../src/index.ts'
 
 const floor = { x: 0, y: -0.5, z: 0, w: 20, h: 1, d: 20, shape: 'box' as const, rigidbody: 'static' as const, collider: 'box' as const, friction: 0.8 }
 const box = (x: number, y: number, z: number, s = 0.8) => ({ x, y, z, w: s, h: s, d: s, shape: 'box' as const, rigidbody: 'dynamic' as const, collider: 'box' as const, friction: 0.7 })
@@ -235,31 +235,136 @@ test('an orthographic pick hits entities in front of and behind the camera plane
 
 test('a pooled body spawned again starts without the last life spin or contact caches', () => {
   const pooled = defineGame({
-    entities: { floor, crate: { ...box(0, 1.5, 0), angle: 0.4, visible: false } },
+    entities: { floor, crates: group(1, () => ({ ...box(0, 1.5, 0), angle: 0.4, visible: false })) },
     update(w, ctx) {
-      if (ctx.tick === 1 || ctx.tick === 200) {
-        w.crate.x = 0
-        w.crate.y = 1.5
-        w.crate.z = 0
-        w.crate.angle = 0.4
-        w.crate.yaw = 0
-        w.crate.pitch = 0
-        w.crate.vx = 0
-        w.crate.vy = 0
-        w.crate.vz = 0
-        w.crate.vYaw = 0
-        w.crate.vPitch = 0
-        w.crate.vAngle = 0
-        w.crate.visible = true
-      }
-      if (ctx.tick === 190) w.crate.visible = false
+      if (ctx.tick === 200) w.crates[0].visible = false
+      if (ctx.tick === 1 || ctx.tick === 200) spawn(w.crates)
     },
   })
   const { snapshots } = simulate(pooled, { ticks: 260, every: 1 })
   const y = (tick: number) => Number(snapshots[tick].entities[1].y)
   const angle = (tick: number) => Number(snapshots[tick].entities[1].angle ?? 0)
+  assert.ok(Math.abs(angle(120)) < 1e-3, 'the first life tipped flat')
   for (let k = 0; k < 40; k++) {
     assert.equal(y(200 + k), y(1 + k), `y at ${k}`)
     assert.equal(angle(200 + k), angle(1 + k), `angle at ${k}`)
   }
+})
+
+test('a respawned kinematic platform does not fling what it appears in', () => {
+  const make = (respawn: boolean) =>
+    defineGame({
+      entities: {
+        floor,
+        crate: box(0, 0.4, 0),
+        pads: group(1, () => ({ ...box(0, 0.7, 0, 1), rigidbody: 'kinematic' as const, visible: false })),
+      },
+      update(w, ctx) {
+        if (respawn) {
+          if (ctx.tick === 1) spawn(w.pads, { x: 6, y: 3 })
+          if (ctx.tick === 30) {
+            w.pads[0].visible = false
+            spawn(w.pads)
+          }
+        } else if (ctx.tick === 30) spawn(w.pads)
+      },
+    })
+  const first = simulate(make(false), { ticks: 31 }).world.crate
+  const again = simulate(make(true), { ticks: 31 }).world.crate
+  assert.ok(Math.abs(again.vx - first.vx) < 1e-9 && Math.abs(again.vy - first.vy) < 1e-9 && Math.abs(again.vYaw - first.vYaw) < 1e-9, `respawned ${again.vy}, ${again.vYaw} vs ${first.vy}, ${first.vYaw}`)
+})
+
+test('a kinematic body moved while the linear solver ran does not fling its rider on return', () => {
+  const game = defineGame({
+    entities: {
+      floor,
+      lift: { ...box(0, 0.1, 0, 2), h: 0.2, rigidbody: 'kinematic' as const, friction: 1 },
+      rider: { ...box(0, 0.6, 0), friction: 1, lockRotation: true },
+      other: { ...box(6, 1, 0), lockRotation: true },
+    },
+    update(w, ctx) {
+      if (ctx.tick === 1) w.other.lockRotation = false
+      if (ctx.tick === 60) w.other.lockRotation = true
+      if (ctx.tick === 61) w.lift.x = 0.5
+      if (ctx.tick === 70) w.other.lockRotation = false
+    },
+  })
+  const r = simulate(game, { ticks: 72 }).world.rider
+  assert.ok(Math.abs(r.vx) < 1e-9, `rider vx ${r.vx}`)
+})
+
+test('sleeping stacks and supports wake when a support moves, goes away, or a collider appears', () => {
+  const stack = defineGame({
+    entities: { floor, low: box(0, 0.4, 0), high: box(0, 1.2, 0) },
+    update(w, ctx) {
+      if (ctx.tick === 150) w.floor.visible = false
+    },
+  })
+  const s = simulate(stack, { ticks: 180 }).world
+  assert.ok(s.low.y < -0.5 && s.high.y < 0.5, `low ${s.low.y} high ${s.high.y}`)
+
+  const moved = defineGame({
+    entities: { floor, low: box(0, 0.4, 0), high: box(0, 1.2, 0) },
+    update(w, ctx) {
+      if (ctx.tick === 150) w.floor.y = -5
+    },
+  })
+  const m = simulate(moved, { ticks: 180 }).world
+  assert.ok(m.low.y < -0.5 && m.high.y < 0.5, `moved low ${m.low.y} high ${m.high.y}`)
+
+  const arrived = defineGame({
+    entities: { floor, crate: box(0, 0.4, 0), pad: { ...box(0, 0.9, 0, 1), rigidbody: 'kinematic' as const, visible: false } },
+    update(w, ctx) {
+      if (ctx.tick === 150) w.pad.visible = true
+    },
+  })
+  const a = simulate(arrived, { ticks: 160 }).world.crate
+  assert.ok(Math.abs(a.y - 0.4) > 0.05 || Math.abs(a.x) > 0.05 || Math.abs(a.z) > 0.05, `crate stayed at ${a.x}, ${a.y}, ${a.z}`)
+})
+
+test('lockRotationX, Y, and Z hold pitch, yaw, and angle while the body spins about the others', () => {
+  const cases = [
+    { lock: { lockRotationX: true }, rates: { vYaw: 3, vAngle: 2.5 }, field: 'pitch' },
+    { lock: { lockRotationY: true }, rates: { vPitch: 3, vAngle: 3 }, field: 'yaw' },
+    { lock: { lockRotationZ: true }, rates: { vYaw: 2.5, vPitch: 3 }, field: 'angle' },
+    { lock: { lockRotationX: true, lockRotationY: true }, rates: { vAngle: 3 }, field: 'both' },
+  ] as const
+  for (const c of cases) {
+    const game = defineGame({
+      entities: { b: { ...box(0, 0, 0), gravityScale: 0, angularDrag: 0, yaw: 0.4, pitch: 0.5, angle: -0.3, ...c.rates, ...c.lock } },
+      update() {},
+    })
+    const { snapshots } = simulate(game, { ticks: 60, every: 1 })
+    let turned = 0
+    for (const snap of snapshots) {
+      const b = snap.entities[0]
+      const held = (f: 'yaw' | 'pitch' | 'angle', v: number) => assert.equal(Number(b[f] ?? 0), v, `${c.field} lock: ${f} at ${snap.tick}`)
+      if ('lockRotationX' in c.lock) held('pitch', 0.5)
+      if ('lockRotationY' in c.lock) held('yaw', 0.4)
+      if ('lockRotationZ' in c.lock) held('angle', -0.3)
+      if (!('lockRotationX' in c.lock)) turned = Math.max(turned, Math.abs(Number(b.pitch) - 0.5))
+      if (!('lockRotationY' in c.lock)) turned = Math.max(turned, Math.abs(Number(b.yaw) - 0.4))
+      if (!('lockRotationZ' in c.lock)) turned = Math.max(turned, Math.abs(Number(b.angle) + 0.3))
+    }
+    assert.ok(turned > 0.5, `${c.field} lock: the body turned ${turned}`)
+  }
+})
+
+test('a pitch spin that crosses π/2 keeps yaw and angle continuous', () => {
+  const game = defineGame({
+    entities: { b: { ...box(0, 0, 0), gravityScale: 0, angularDrag: 0, vPitch: 2 } },
+    update() {},
+  })
+  const { snapshots } = simulate(game, { ticks: 200, every: 1 })
+  let prev = { yaw: 0, pitch: 0, angle: 0 }
+  let most = 0
+  for (const snap of snapshots) {
+    const b = snap.entities[0]
+    const now = { yaw: Number(b.yaw ?? 0), pitch: Number(b.pitch ?? 0), angle: Number(b.angle ?? 0) }
+    assert.ok(Math.abs(now.yaw - prev.yaw) < 0.1 && Math.abs(now.angle - prev.angle) < 0.1, `jumped at ${snap.tick}: ${JSON.stringify(prev)} to ${JSON.stringify(now)}`)
+    assert.ok(Math.abs(now.pitch - prev.pitch) < 0.1, `pitch jumped at ${snap.tick}`)
+    most = Math.max(most, now.pitch)
+    prev = now
+  }
+  assert.ok(most > Math.PI, `pitch reached ${most}`)
 })
