@@ -5,9 +5,10 @@ import { accessSync, constants, mkdtempSync, statSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join, sep } from 'node:path'
 import { finished } from 'node:stream/promises'
-import type { Browser, Page } from 'puppeteer-core'
+import type { Browser, CDPSession, Page } from 'puppeteer-core'
 import { BrowserError, GameError, IoError, UsageError, quote } from './errors.ts'
 import { LimitError, STOPS, endBy, gameFailure, isSystemError, timeLimit } from './load.ts'
+import { metrics } from './metrics.ts'
 import { makeFolder, saveFile } from './output.ts'
 import { NO_DEVTOOLS_PORT, buildPage, chromeEnv, endGroup, findChrome, howEnded, killGroup, removeProfile, removeSocketFolders, serve, socketFolder, socketFolders, tmpdirHint, type Server } from './serve.ts'
 import type { ResetOptions } from './browser/client.ts'
@@ -137,26 +138,36 @@ export function shoot(options: ShotOptions): Promise<string[]> {
 }
 
 async function drawFrames({ dir, at, out, seed, press, hold, pointer, look, driver, set, timeout: given }: ShotOptions, killer: AbortController): Promise<string[]> {
+  const collector = metrics.collector
   const timeout = timeLimit(given)
   const paths = framePaths(out, at)
   const chrome = findChrome()
   if (!chrome) throw new BrowserError('shot needs Chrome or Chromium, or Edge on Windows; set CHROME_PATH to its executable')
-  const page = await buildPage({ dir, config: { mode: 'shot' }, driver, timeout })
+  const page = await buildPage({ dir, config: collector === undefined ? { mode: 'shot' } : { mode: 'shot', metrics: true }, driver, timeout })
   let server: Server | undefined
   let browser: Browser | undefined
   let stuck = false
+  let tab: Page | undefined
+  let cdp: CDPSession | undefined
   // A profile of shot's own, so that it and the socket it links to go after Chrome, however Chrome stopped, and that socket's folder as the link named it once Chrome had started.
   let profile: string | undefined
   let socket: string | undefined
   try {
     const { PuppeteerError } = await import('puppeteer-core')
-    server = await serve({ page })
-    profile = mkdtempSync(join(tmpdir(), 'threejam-chrome-'))
-    browser = await launchChrome(chrome, { profile, protocolTimeout: callLimit(timeout), signal: killer.signal })
-    socket = socketFolder(profile)
-    const tab = await unlessKilled(killer.signal, browser.newPage())
-    await tab.setViewport({ width: 800, height: 600, deviceScaleFactor: 1 })
-    const crashed = pageFailure(tab)
+    const startup = collector?.begin('startup')
+    try {
+      server = await serve({ page })
+      profile = mkdtempSync(join(tmpdir(), 'threejam-chrome-'))
+      browser = await launchChrome(chrome, { profile, protocolTimeout: callLimit(timeout), signal: killer.signal, ...(collector === undefined ? {} : { switches: ['--enable-precise-memory-info'] }) })
+      socket = socketFolder(profile)
+      tab = await unlessKilled(killer.signal, browser.newPage())
+      await tab.setViewport({ width: 800, height: 600, deviceScaleFactor: 1 })
+    } catch (error) {
+      startup?.end(true)
+      throw error
+    }
+    const opened = tab
+    const crashed = pageFailure(opened)
     // The game and its view.ts run as the page loads and in reset and advanceTo, which share one time limit; screenshots and saving them don't count.
     let spent = 0
     const limited = async <T>(when: string, work: Promise<T>): Promise<T> => {
@@ -184,14 +195,45 @@ async function drawFrames({ dir, at, out, seed, press, hold, pointer, look, driv
           throw error instanceof PuppeteerError ? error : gameFailure(firstLine(error))
         }),
       )
-    await limited('as it loaded', openPage(tab, server.url, { timeout: 0 }))
-    await limited('as it loaded', tab.waitForFunction('window.engine !== undefined', { timeout: 0 }))
+    try {
+      await limited('as it loaded', openPage(opened, server.url, { timeout: 0 }))
+      await limited('as it loaded', opened.waitForFunction('window.engine !== undefined', { timeout: 0 }))
+    } catch (error) {
+      startup?.end(true)
+      throw error
+    }
+    startup?.end()
+    if (collector !== undefined) {
+      try {
+        cdp = await opened.createCDPSession()
+      } catch {
+        // Screenshots still record their time when the browser's memory can't be read.
+      }
+    }
     const reset: ResetOptions = { seed: seed ?? 0, ticks: Math.max(...at), press, hold, pointer, look, set, drive: driver !== undefined }
-    await inPage('drawing tick 0', tab.evaluate((options) => window.engine.reset(options), reset))
+    await inPage('drawing tick 0', opened.evaluate((options) => window.engine.reset(options), reset))
     for (const path of paths) makeFolder(dirname(path))
     for (const [i, tick] of at.entries()) {
-      await inPage(`drawing tick ${tick}`, tab.evaluate((t) => window.engine.advanceTo(t), tick))
-      saveFile(paths[i], await tab.screenshot({ type: 'png', clip: { x: 0, y: 0, width: 800, height: 600 } }))
+      await inPage(`drawing tick ${tick}`, opened.evaluate((t) => window.engine.advanceTo(t), tick))
+      if (collector === undefined) {
+        saveFile(paths[i], await opened.screenshot({ type: 'png', clip: { x: 0, y: 0, width: 800, height: 600 } }))
+      } else {
+        // The screenshot is taken in Chrome, so its memory is the page's heap.
+        let heap = collector.samplesNext('screenshots', 'browser') ? await browserHeap(cdp) : null
+        let ended: number | undefined
+        const span = collector.begin('screenshots', { now: () => ended ?? performance.now(), heap: () => heap, rss: () => null }, 'browser')
+        let failed = false
+        try {
+          saveFile(paths[i], await opened.screenshot({ type: 'png', clip: { x: 0, y: 0, width: 800, height: 600 } }))
+        } catch (error) {
+          failed = true
+          throw error
+        } finally {
+          ended = performance.now()
+          if (span.sampled) heap = await browserHeap(cdp)
+          span.end(failed)
+        }
+      }
     }
     return paths
   } catch (error) {
@@ -199,10 +241,47 @@ async function drawFrames({ dir, at, out, seed, press, hold, pointer, look, driv
     if (known || isSystemError(error)) throw error
     throw new BrowserError(`Chrome failed while drawing the game: ${firstLine(error)}`)
   } finally {
+    if (collector !== undefined && tab !== undefined && !stuck && !killer.signal.aborted) {
+      try {
+        const text: unknown = await withDeadline(tab.evaluate(() => {
+          const read: unknown = Reflect.get(window, 'THREEJAM_PAGE_METRICS')
+          const value: unknown = typeof read === 'function' ? Reflect.apply(read, undefined, []) : undefined
+          return value
+        }), 2000)
+        if (typeof text === 'string') collector.merge(JSON.parse(text), 'browser')
+      } catch {
+        // A page that crashed or closed has no metrics to give back.
+      }
+    }
     await closeChrome(browser, killer, { stuck: stuck || killer.signal.aborted })
     server?.close()
     await page.dispose()
     if (profile !== undefined) removeProfile(profile, socket)
+  }
+}
+
+async function browserHeap(cdp: CDPSession | undefined): Promise<number | null> {
+  if (cdp === undefined) return null
+  try {
+    const usage = await withDeadline(cdp.send('Runtime.getHeapUsage'), 2000)
+    return typeof usage?.usedSize === 'number' ? usage.usedSize : null
+  } catch {
+    return null
+  }
+}
+
+// Metrics never hold up a shot for long: a page that doesn't answer gives none.
+async function withDeadline<T>(work: Promise<T>, ms: number): Promise<T | undefined> {
+  let timer: ReturnType<typeof setTimeout> | undefined
+  try {
+    return await Promise.race([
+      work,
+      new Promise<undefined>((resolve) => {
+        timer = setTimeout(() => resolve(undefined), ms)
+      }),
+    ])
+  } finally {
+    clearTimeout(timer)
   }
 }
 

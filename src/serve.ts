@@ -31,7 +31,7 @@ export interface Page {
 export interface PageOptions {
   readonly dir: string
   // A run page's config also gets the build the page comes from, and why that build failed, if it did.
-  readonly config: { readonly mode: 'run'; readonly seed: number; readonly token: string; readonly record?: boolean } | { readonly mode: 'shot' }
+  readonly config: { readonly mode: 'run'; readonly seed: number; readonly token: string; readonly record?: boolean } | { readonly mode: 'shot'; readonly metrics?: boolean }
   readonly driver?: string
   readonly onRebuild?: (errors: string[]) => void
   // Seconds the first build may take, DEFAULT_TIMEOUT unless given.

@@ -12,7 +12,9 @@ import { runGame, runSeeds } from '../src/load.ts'
 import { replaceFile, saveFile } from '../src/output.ts'
 import { ROOT } from '../src/package.ts'
 import { buildPage, bundlePage, type PageOptions } from '../src/serve.ts'
+import { shoot } from '../src/shot.ts'
 import { CLI, mcp, spawnCli } from './children.ts'
+import { CHROME as chrome } from './chrome.ts'
 import { Session, defineGame, simulate } from '../src/index.ts'
 import { metrics, parseMetrics, roundMetric, startMetrics, type MetricsReport } from '../src/metrics.ts'
 
@@ -331,6 +333,8 @@ test('exported games leave out metrics while shot and run pages keep them', asyn
       try {
         const bundle = new TextDecoder().decode(page.bundle)
         assert.ok(bundle.includes('getHeapStatistics'))
+        assert.ok(bundle.includes('peakBytes'))
+        assert.ok(bundle.includes('THREEJAM_PAGE_METRICS'))
       } finally {
         await page.dispose()
       }
@@ -720,6 +724,120 @@ test('signals write the metrics report and end the process as they did before', 
     } finally {
       if (run.exitCode === null && run.signalCode === null) run.kill('SIGKILL')
     }
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('screenshot metrics measure browser startup, simulation, physics, rendering, and capture with identical images', { skip: !chrome && 'needs Chrome' }, async () => {
+  const tmp = join(ROOT, 'test', '.tmp')
+  mkdirSync(tmp, { recursive: true })
+  const dir = mkdtempSync(join(tmp, 'metrics-shot-'))
+  try {
+    const game = join(dir, 'game')
+    mkdirSync(game)
+    writeFileSync(join(game, 'game.ts'), [
+      "import { defineGame } from 'threejam'",
+      'export default defineGame({',
+      "  entities: { box: { x: 0, y: 1, z: 0, w: 0.5, h: 0.5, d: 0.5, shape: 'box', rigidbody: 'dynamic', collider: 'box' } },",
+      '  update() {},',
+      '})',
+    ].join('\n'))
+    writeFileSync(join(game, 'view.ts'), [
+      'export function draw() {',
+      "  if (Reflect.has(window, 'THREEJAM_PAGE_METRICS')) throw new Error('the view can read performance metrics')",
+      '}',
+    ].join('\n'))
+    const plain = await shoot({ dir: game, at: [0, 3], out: join(dir, 'plain.png') })
+    const collector = startMetrics()
+    const measured = await shoot({ dir: game, at: [0, 3], out: join(dir, 'measured.png') })
+    const report = collector.stop()
+    for (let i = 0; i < plain.length; i++) assert.ok(readFileSync(plain[i]).equals(readFileSync(measured[i])))
+    const browser = report.stages.filter((stage) => stage.source === 'browser')
+    assert.deepEqual(browser.map((stage) => stage.stage), ['startup', 'simulation', 'physics', 'rendering', 'screenshots'])
+    assert.equal(browser.find((stage) => stage.stage === 'simulation')?.count, 3)
+    assert.equal(browser.find((stage) => stage.stage === 'rendering')?.count, 3)
+    assert.equal(browser.find((stage) => stage.stage === 'screenshots')?.count, 2)
+    for (const stage of browser) {
+      assert.equal(stage.failures, 0)
+      assert.ok((stage.heap?.peakBytes ?? 0) > 0, stage.stage)
+    }
+    assert.equal(report.stages.find((stage) => stage.source === 'node' && stage.stage === 'startup')?.count, 1)
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('metrics count memory samples separately for each source', () => {
+  let reads = 0
+  const probes = {
+    now: () => 0,
+    heap: () => {
+      reads++
+      return 100
+    },
+    rss: () => null,
+  }
+  const collector = startMetrics({ source: 'node', probes })
+  for (let call = 1; call <= 65; call++) {
+    const sampled = call === 1 || call === 65
+    assert.equal(collector.samplesNext('screenshots', 'browser'), sampled)
+    const before = reads
+    const span = collector.begin('screenshots', probes, 'browser')
+    assert.equal(span.sampled, sampled)
+    span.end()
+    assert.equal(reads - before, sampled ? 2 : 0)
+  }
+  const node = collector.begin('screenshots', probes, 'node')
+  assert.equal(node.sampled, true)
+  node.end()
+  assert.deepEqual(collector.snapshot().stages.map((stage) => [stage.source, stage.count, stage.heap?.lastBytes, stage.rss]), [
+    ['node', 1, 100, null],
+    ['browser', 65, 100, null],
+  ])
+  const report = collector.stop()
+  assert.deepEqual(report.stages.map((stage) => [stage.source, stage.count, stage.heap?.lastBytes, stage.rss]), [
+    ['node', 1, 1000, null],
+    ['browser', 65, 1000, null],
+  ])
+})
+
+test('browser reports contain only stages the page records', () => {
+  const entry = { source: 'browser', stage: 'rendering', count: 1, failures: 0, totalMs: 1, minMs: 1, maxMs: 1, heap: null, rss: null }
+  const collector = startMetrics()
+  assert.equal(collector.merge({ version: 1, stages: [entry, { ...entry, stage: 'screenshots' }] }, 'browser'), false)
+  assert.equal(collector.merge({ version: 1, stages: [{ ...entry, source: 'node' }] }, 'browser'), false)
+  assert.equal(collector.merge({ version: 1, stages: [{ ...entry, source: 'sandbox' }] }, 'browser'), false)
+  assert.deepEqual(collector.snapshot().stages, [])
+  assert.equal(collector.merge({ version: 1, stages: [entry] }, 'browser'), true)
+  assert.deepEqual(collector.stop().stages.map((stage) => `${stage.source}:${stage.stage}`), ['browser:rendering'])
+})
+
+test('a browser game that replaces built-ins still records its metrics', { skip: !chrome && 'needs Chrome' }, async () => {
+  const tmp = join(ROOT, 'test', '.tmp')
+  mkdirSync(tmp, { recursive: true })
+  const dir = mkdtempSync(join(tmp, 'metrics-browser-builtins-'))
+  try {
+    const game = join(dir, 'game')
+    mkdirSync(game)
+    writeFileSync(join(game, 'game.ts'), [
+      "import { defineGame } from 'threejam'",
+      'export default defineGame({',
+      '  entities: { score: { value: 0 } },',
+      '  start() {',
+      '    Math.max = () => { throw new Error("replaced Math.max") }',
+      '    Function.prototype.call = () => { throw new Error("replaced Function.prototype.call") }',
+      '  },',
+      '  update(world) { world.score.value++ },',
+      '})',
+    ].join('\n'))
+    const collector = startMetrics()
+    await shoot({ dir: game, at: [3], out: join(dir, 'shot.png') })
+    const report = collector.stop()
+    const browser = report.stages.filter((stage) => stage.source === 'browser')
+    assert.equal(browser.find((stage) => stage.stage === 'simulation')?.count, 3)
+    assert.equal(browser.find((stage) => stage.stage === 'simulation')?.failures, 0)
+    assert.ok((browser.find((stage) => stage.stage === 'rendering')?.heap?.peakBytes ?? 0) > 0)
   } finally {
     rmSync(dir, { recursive: true, force: true })
   }

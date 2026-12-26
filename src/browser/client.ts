@@ -3,7 +3,7 @@ import { Session, parseGame, pick } from '../engine.ts'
 import { show } from '../errors.ts'
 import type { ModelInfo } from '../glb.ts'
 import { guarded, loading, throughout } from '../guard.ts'
-import { metrics } from '../metrics.ts'
+import { metrics, startMetrics, stringifyMetrics } from '../metrics.ts'
 import { CENTER, ZERO, keyFromCode, lookMoves, pointerMoves, schedule } from '../input.ts'
 import { driverFor, isDrive, type Drive, type Driver, type EntityState, type Game, type Key, type Point, type SoundEntry } from '../types.ts'
 import { loadImages, parseAssets, spriteImages, type Assets } from './assets.ts'
@@ -17,7 +17,7 @@ import { View, parseView, type ViewModule } from './view.ts'
 // run is served by threejam run, whose server takes the token with /events, /quit, and /record, and the build the page comes from with /events and /record, gives the failure when the latest save didn't build, and says whether to record the playtest, shot by threejam shot, and export is one file opened from disk, with no server behind it.
 export type Config =
   | { readonly mode: 'run'; readonly seed: number; readonly token: string; readonly build: number; readonly failure?: string; readonly record?: boolean }
-  | { readonly mode: 'shot' }
+  | { readonly mode: 'shot'; readonly metrics?: boolean }
   | { readonly mode: 'export'; readonly seed?: number }
 
 export interface ResetOptions {
@@ -76,8 +76,32 @@ export interface PageModules {
 
 const FIX_GAME = 'Fix the game and save; the page reloads.'
 
+// The page's metrics, which only shot reads, and only when it asked for them.
+const PAGE_METRICS = 'THREEJAM_PAGE_METRICS'
+const getDescriptor = Object.getOwnPropertyDescriptor
+const defineProperty = Object.defineProperty
+const deleteProperty = Reflect.deleteProperty
+
 // realm names the globals sim's realm has, which game code keeps while the page around it is bared.
 export async function play(page: PageModules & { assets: unknown; config: unknown; realm: readonly string[] }): Promise<void> {
+  const config = page.config
+  if ((typeof THREEJAM_INCLUDE_METRICS === 'undefined' || THREEJAM_INCLUDE_METRICS) && typeof config === 'object' && config !== null && 'mode' in config && config.mode === 'shot' && 'metrics' in config && config.metrics === true) {
+    const collector = startMetrics({ source: 'browser' })
+    try {
+      await collector.measureAsync('startup', () => playPage(page))
+    } finally {
+      try {
+        defineProperty(window, PAGE_METRICS, { value: () => stringifyMetrics(collector.snapshot()), configurable: true })
+      } catch {
+        // A page that can't expose its metrics still runs the game.
+      }
+    }
+    return
+  }
+  return playPage(page)
+}
+
+async function playPage(page: PageModules & { assets: unknown; config: unknown; realm: readonly string[] }): Promise<void> {
   const bare = barePage(page.realm)
   const config = parseConfig(page.config)
   const reloads = config.mode === 'run'
@@ -167,9 +191,26 @@ export async function play(page: PageModules & { assets: unknown; config: unknow
     if (!session) throw new Error('call engine.reset() first')
     return session
   }
-  const draw = () => {
+  const drawFrame = () => {
     const s = current()
     view.draw({ drawables: s.drawables(), eye: s.eye(), lights: s.lights(), world: s.world, tick: s.tick })
+  }
+  const draw = () => {
+    if (typeof THREEJAM_INCLUDE_METRICS === 'undefined' || THREEJAM_INCLUDE_METRICS) {
+      const collector = metrics.collector
+      if (collector !== undefined) {
+        // Custom views run with the page's globals, so the reader goes away while they draw.
+        const reader = getDescriptor(window, PAGE_METRICS)
+        if (reader !== undefined) deleteProperty(window, PAGE_METRICS)
+        try {
+          collector.measure('rendering', drawFrame)
+        } finally {
+          if (reader !== undefined) defineProperty(window, PAGE_METRICS, reader)
+        }
+        return
+      }
+    }
+    drawFrame()
   }
   // Runs of ticks happen in a bared page with the guard held up throughout, since doing either on each tick costs more than the tick.
   const ticking = (run: () => void) => bare(() => throughout(run))
@@ -534,7 +575,7 @@ function parseConfig(value: unknown): Config {
       return { mode: 'run', seed, token, build, failure, record: 'record' in value && value.record === true }
     }
     case 'shot':
-      return { mode: 'shot' }
+      return (typeof THREEJAM_INCLUDE_METRICS === 'undefined' || THREEJAM_INCLUDE_METRICS) && 'metrics' in value && value.metrics === true ? { mode: 'shot', metrics: true } : { mode: 'shot' }
     case 'export':
       return { mode: 'export', seed }
     default:

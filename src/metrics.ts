@@ -108,9 +108,9 @@ export class MetricsCollector {
     if (startupRecorded) this.#track(source, 'startup').started = 1
   }
 
-  begin(stage: MetricStage, probes: MetricProbes = this.#probes): MetricSpan {
+  begin(stage: MetricStage, probes: MetricProbes = this.#probes, source: MetricSource = this.source): MetricSpan {
     try {
-      const track = this.#track(this.source, stage)
+      const track = this.#track(source, stage)
       const sampled = track.started++ % MEMORY_INTERVAL === 0
       const heap = sampled ? probes.heap() : null
       const rss = sampled ? probes.rss() : null
@@ -121,13 +121,18 @@ export class MetricsCollector {
         end: (failed = false) => {
           if (ended) return
           ended = true
-          this.#finish(track, this.source, stage, probes, started, sampled, heap, rss, failed)
+          this.#finish(track, source, stage, probes, started, sampled, heap, rss, failed)
         },
       }
     } catch {
       // A measurement that can't start leaves the work to run unmeasured.
       return UNRECORDED
     }
+  }
+
+  // For callers that read memory asynchronously before they begin a call.
+  samplesNext(stage: MetricStage, source: MetricSource = this.source): boolean {
+    return (this.#tracks[source]?.[stage]?.started ?? 0) % MEMORY_INTERVAL === 0
   }
 
   measure<T>(stage: MetricStage, work: () => T): T {
@@ -196,7 +201,11 @@ export class MetricsCollector {
     const report = parseMetrics(value)
     if (report === undefined) return false
     if (expected !== undefined) {
-      for (let i = 0; i < report.stages.length; i++) if (report.stages[i].source !== expected) return false
+      for (let i = 0; i < report.stages.length; i++) {
+        const stage = report.stages[i]
+        // Only the host records screenshots; a page records its own startup, simulation, physics, and rendering.
+        if (stage.source !== expected || (expected === 'browser' && stage.stage === 'screenshots')) return false
+      }
     }
     for (let i = 0; i < report.stages.length; i++) {
       const stage = report.stages[i]
