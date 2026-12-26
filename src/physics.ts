@@ -1181,16 +1181,13 @@ export class PhysicsWorld {
     const dx = b.wx - b.rated[0]
     const dy = b.wy - b.rated[1]
     const dz = b.wz - b.rated[2]
-    for (let i = 0; i < 3; i++) {
-      b.rates[i] += Ainv[i * 3] * dx + Ainv[i * 3 + 1] * dy + Ainv[i * 3 + 2] * dz
-      if (!free[i]) b.rates[i] = 0
-    }
+    for (let i = 0; i < 3; i++) b.rates[i] += Ainv[i * 3] * dx + Ainv[i * 3 + 1] * dy + Ainv[i * 3 + 2] * dz
     // Both yaw and angle free at gimbal: angle's rate moves into yaw's.
     if (!locked[0] && !locked[2] && !free[2]) {
       const sp = sin(b.euler[1])
       b.rates[0] -= b.rates[2] * sp
-      b.rates[2] = 0
     }
+    for (let i = 0; i < 3; i++) if (!free[i]) b.rates[i] = 0
     const w = ratesToWorld({ yaw: b.euler[0], pitch: b.euler[1], vYaw: b.rates[0], vPitch: b.rates[1], vAngle: b.rates[2] })
     b.wx = b.rated[0] = w[0]
     b.wy = b.rated[1] = w[1]

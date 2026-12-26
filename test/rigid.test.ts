@@ -425,3 +425,20 @@ test('turning a rotation lock on mid-run keeps the other rates', () => {
   assert.ok(Math.abs(Number(after.vPitch) - Number(before.vPitch)) < 1e-6, `pitch rate ${before.vPitch} to ${after.vPitch}`)
   assert.ok(Math.abs(Number(after.vAngle) - Number(before.vAngle)) < 1e-6, `angle rate ${before.vAngle} to ${after.vAngle}`)
 })
+
+test('a pitch-locked box near pitch π/2 keeps the spin of its free angle', () => {
+  for (const pitch of [1.4, 1.57, 1.7]) {
+    const game = defineGame({
+      entities: { b: { ...box(0, 0, 0), gravityScale: 0, angularDrag: 0, pitch, vAngle: 3, lockRotationX: true } },
+      update() {},
+    })
+    const { snapshots } = simulate(game, { ticks: 30, every: 1 })
+    const start = snapshots[1].entities[0]
+    const end = snapshots[30].entities[0]
+    const spin = Math.hypot(Number(end.vYaw ?? 0), Number(end.vAngle ?? 0))
+    assert.ok(Math.abs(spin - 3) < 0.2, `pitch ${pitch}: spin ${spin}`)
+    const turned = Math.abs(Number(end.yaw ?? 0) - Number(start.yaw ?? 0)) + Math.abs(Number(end.angle ?? 0) - Number(start.angle ?? 0))
+    assert.ok(Math.abs(turned - (3 * 29) / 60) < 0.2, `pitch ${pitch}: turned ${turned}`)
+    assert.equal(Number(end.pitch), pitch)
+  }
+})
