@@ -7,7 +7,7 @@ import { test } from 'node:test'
 import { pathToFileURL } from 'node:url'
 import { sandboxEnv } from '../src/load.ts'
 import { ROOT, VERSION } from '../src/package.ts'
-import { findChrome } from '../src/serve.ts'
+import { findChrome } from '../src/chrome.ts'
 import { CLI, mcp, reached, spawnCli, type Reply } from './children.ts'
 import { TMP, folder, game, made, slowCheck } from './games.ts'
 

@@ -438,7 +438,7 @@ class CubicSplineInterpolant extends THREE.Interpolant {
     return result
   }
 
-  copySampleValue_(index: number): Samples {
+  override copySampleValue_(index: number): Samples {
     const result = this.resultBuffer
     const values = this.sampleValues
     const size = this.valueSize

@@ -11,7 +11,8 @@ import { pathToFileURL } from 'node:url'
 import { exportGame } from '../src/export.ts'
 import { ROOT } from '../src/package.ts'
 import { Recording } from '../src/playtest.ts'
-import { NO_DEVTOOLS_PORT, buildPage, openWindow, pageHosts, removeProfile, removeSocketFolders, serve, socketFolders, type AppWindow } from '../src/serve.ts'
+import { buildPage, pageHosts, serve } from '../src/serve.ts'
+import { NO_DEVTOOLS_PORT, openWindow, removeProfile, removeSocketFolders, socketFolders, type AppWindow } from '../src/chrome.ts'
 import { closeChrome, launchChrome, openPage } from '../src/shot.ts'
 import { CHROME as chrome, testChrome } from './chrome.ts'
 import { CLI, reached, spawnCli } from './children.ts'
@@ -610,7 +611,7 @@ test("on Linux, a TMPDIR too long for Chrome's socket gets shot and run's window
   const script = [
     "import { readdirSync } from 'node:fs'",
     `import { shoot } from ${JSON.stringify(pathToFileURL(join(ROOT, 'src', 'shot.ts')).href)}`,
-    `import { openWindow } from ${JSON.stringify(pathToFileURL(join(ROOT, 'src', 'serve.ts')).href)}`,
+    `import { openWindow } from ${JSON.stringify(pathToFileURL(join(ROOT, 'src', 'chrome.ts')).href)}`,
     `await shoot(${JSON.stringify({ dir: 'games/pong', at: [1], out: join(dir, 'frame.png') })}).catch((error) => console.log(error.message))`,
     `console.log(JSON.stringify(readdirSync(${JSON.stringify(temp)})))`,
     "await openWindow('http://127.0.0.1:9/')?.exited",

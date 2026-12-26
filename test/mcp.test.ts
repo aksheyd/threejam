@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, symlinkSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { delimiter, join, relative, sep } from 'node:path'
 import { test } from 'node:test'
@@ -23,6 +23,33 @@ test('the MCP server reports the package version, offers every command but run, 
     assert.equal(await ballX(), 3)
     writeFileSync(join(ROOT, dir, 'game.ts'), game({ fields: 'x: 0, y: 0, w: 0.1, h: 0.1, speed: 2', update: 'world.ball.x += world.ball.speed' }))
     assert.equal(await ballX(), 6)
+  } finally {
+    server.close()
+  }
+})
+
+test('MCP tools refuse arguments they lack before running, alongside concurrent valid calls with request metadata', async (t) => {
+  const parent = mkdtempSync(join(TMP, 'extra-mcp-'))
+  made.push(parent)
+  const server = mcp(t.signal)
+  try {
+    await server.ready
+    const tools = (await server.request('tools/list', {})).result?.tools ?? []
+    assert.equal(tools.length, 5)
+    for (const tool of tools) assert.equal(tool.inputSchema?.additionalProperties, false)
+    const dir = join(parent, 'game')
+    const [created, unknown, valid] = await Promise.all([
+      server.request('tools/call', { name: 'new', arguments: { dir, extra: true } }),
+      server.request('tools/call', { name: 'sim', arguments: { dir: 'games/pong', ticks: 1, seedd: 5, pres: ['Space@1'] } }),
+      server.request('tools/call', { name: 'sim', arguments: { dir: 'games/pong', ticks: 1, only: 'ball', fields: 'x' }, _meta: { progressToken: 'valid' } }),
+    ])
+    assert.equal(created.result?.isError, true)
+    assert.equal(created.result?.content?.[0]?.text, 'USAGE: new has no argument "extra"; its arguments are dir')
+    assert.equal(existsSync(dir), false)
+    assert.equal(unknown.result?.isError, true)
+    assert.match(unknown.result?.content?.[0]?.text ?? '', /^USAGE: sim has no arguments "seedd", "pres"; its arguments are dir, ticks,/)
+    assert.notEqual(valid.result?.isError, true)
+    assert.match(valid.result?.content?.[0]?.text ?? '', /"ball"/)
   } finally {
     server.close()
   }

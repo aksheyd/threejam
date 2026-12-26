@@ -46,7 +46,7 @@ jobs:
 
       - name: Find the runner's own Chrome without CHROME_PATH
         run: |
-          node --input-type=module -e "const { findChrome } = await import('./src/serve.ts'); const chrome = findChrome(); console.log(chrome ?? 'no Chrome found'); if (!chrome) process.exitCode = 1"
+          node --input-type=module -e "const { findChrome } = await import('./src/chrome.ts'); const chrome = findChrome(); console.log(chrome ?? 'no Chrome found'); if (!chrome) process.exitCode = 1"
         env:
           CHROME_PATH: ''
 

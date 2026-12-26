@@ -169,6 +169,7 @@ export function schedule({ press, hold, ticks, clip }: ScheduleOptions): (tick: 
       const match = /^(\d+)(-(\d*))?$/.exec(part.trim())
       if (!match) throw new UsageError(`--hold ${quote(value)}: "${part}" should be a tick like 30, a span like 30-90, or an open span like 30-`)
       const first = tickIn('--hold', value, match[1], limit)
+      if (clip && match[3] === '' && first > ticks) continue
       const last = match[2] === undefined ? first : match[3] === '' ? ticks : Number(match[3])
       if (last < first) throw new UsageError(`--hold ${quote(value)}: span ${part} ends before it starts`)
       spans.push({ key, first, last: Math.min(last, Math.max(ticks, first)) })
@@ -301,6 +302,7 @@ export function lookMoves({ look, ticks, clip }: LookOptions): (tick: number) =>
       const span = /^(\d+)(-(\d*))?$/.exec(part.trim())
       if (!span) throw new UsageError(`--look ${quote(value)}: "${part}" should be a tick like 1, a span like 1-10, or an open span like 1-`)
       const first = tickIn('--look', value, span[1], limit)
+      if (clip && span[3] === '' && first > ticks) continue
       const last = span[2] === undefined ? first : span[3] === '' ? ticks : Number(span[3])
       if (last < first) throw new UsageError(`--look ${quote(value)}: span ${part} ends before it starts`)
       add(first, Math.min(last, ticks))

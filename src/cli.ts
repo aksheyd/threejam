@@ -1,16 +1,18 @@
 #!/usr/bin/env node
+import type { InputOptions } from './input.ts'
 import { randomInt } from 'node:crypto'
 import { isIP } from 'node:net'
 import { basename } from 'node:path'
 import { Cli, Errors, Formatter, z } from 'incur'
-import { FORMATS, commandLineRefusal, informationalCommandLine } from './commandline.ts'
+import { answered, callArguments, watchCancellation } from './cancellation.ts'
+import { FORMATS, commandLineRefusal, extraArgumentsRefusal, informationalCommandLine, unknownArgumentsRefusal, type CommandInput } from './commandline.ts'
 import { BrowserError, BuildError, GameError, IoError, RunError, UsageError, quote, shellWord, show, type Code } from './errors.ts'
 import { exportGame, exportPath, scriptAddress } from './export.ts'
 import { BUNDLE_FLOOR, DEFAULT_TIMEOUT, LimitError, MAX_TIMEOUT, checkAssets, describe, gameFiles, isSystemError, runGame, runSeeds, typecheck, type SeedRun } from './load.ts'
 import { collectMetricsFromEnv } from './metrics-output.ts'
 import { createGame } from './new.ts'
 import { VERSION, mcpCommand } from './package.ts'
-import { playtestFile } from './playtest.ts'
+import { checkRecordingPlace, playtestFile } from './playtest.ts'
 import { parseSeeds, summarize, type SeedRow, type Summary } from './seeds.ts'
 import { bundlePage, play } from './serve.ts'
 import { endShots, framePaths, halted, parseTicks, shoot, unlessStopped } from './shot.ts'
@@ -113,15 +115,25 @@ if (serving) process.stdin.once('close', () => setTimeout(shutDown, 2000).unref(
 // The MCP SDK writes each answer to stdout whole, and gives some before ThreeJam runs, which unlessStopped never sees: a list of the tools, a ping, a call to a tool it lacks, and a refusal of a call whose arguments don't fit the tool's schema, which has no code. So that refusal gets the code every other failure starts with as it's written, and once shots are stopping nothing is written, as no call answers then.
 const SDK_REFUSAL = 'Input validation error: '
 if (serving) {
+  watchCancellation()
   const write = process.stdout.write.bind(process.stdout)
-  process.stdout.write = (chunk: string | Uint8Array, ...rest: unknown[]): boolean => halted() || Reflect.apply(write, process.stdout, [typeof chunk === 'string' ? coded(chunk) : chunk, ...rest])
+  process.stdout.write = (chunk: string | Uint8Array, ...rest: unknown[]): boolean => {
+    answered(typeof chunk === 'string' ? chunk : Buffer.from(chunk.buffer, chunk.byteOffset, chunk.byteLength).toString('utf8'))
+    return halted() || Reflect.apply(write, process.stdout, [typeof chunk === 'string' ? coded(chunk) : chunk, ...rest])
+  }
 }
 
 function coded(json: string): string {
-  if (!json.includes(SDK_REFUSAL)) return json
+  if (!json.includes(SDK_REFUSAL) && !json.includes('"inputSchema"')) return json
   try {
     const message: unknown = JSON.parse(json)
     const result = isRecord(message) ? message.result : undefined
+    if (isRecord(result) && Array.isArray(result.tools)) {
+      for (const tool of result.tools) {
+        if (isRecord(tool) && isRecord(tool.inputSchema)) tool.inputSchema.additionalProperties = false
+      }
+      return `${JSON.stringify(message)}\n`
+    }
     const content: unknown = isRecord(result) && result.isError === true && Array.isArray(result.content) ? result.content[0] : undefined
     if (!isRecord(content) || typeof content.text !== 'string' || !content.text.startsWith(SDK_REFUSAL)) return json
     // The SDK joins the issues, each a field's name and what was wrong, with commas, which ThreeJam's messages hold too, so a comma joins two only before a name and its colon.
@@ -142,7 +154,12 @@ function failure(error: unknown) {
 }
 
 function oneLine(message: string): string {
-  return message.replace(/\s*\n\s*/g, ' ')
+  if (!message.includes('\n')) return message
+  const parts = message.split('\n')
+  return parts.map((part, i) => {
+    const start = i === 0 ? part : part.trimStart()
+    return i === parts.length - 1 ? start : start.trimEnd()
+  }).filter((part, i) => part !== '' || i === 0 || i === parts.length - 1).join(' ')
 }
 
 // An MCP client sees only a failed call's message, so there the message starts with the code.
@@ -173,6 +190,10 @@ function codeOf(error: unknown): Code {
 // To 4 decimal places, which is easier to read than 0.11895782559369941; --exact prints numbers as --until compares them.
 function rounded(value: Value): Value {
   if (typeof value === 'number') {
+    // Multiplying a large whole number by 10,000 can change it or overflow.
+    if (Number.isInteger(value)) return value === 0 ? 0 : value
+    // Past this, multiplying by 10,000 loses more precision than rounding keeps.
+    if (Math.abs(value) >= Number.MAX_SAFE_INTEGER / 1e4) return value
     const round = Math.round(value * 1e4) / 1e4
     return Object.is(round, -0) ? 0 : round
   }
@@ -181,11 +202,7 @@ function rounded(value: Value): Value {
   return value
 }
 
-interface Inputs {
-  readonly press?: readonly string[]
-  readonly hold?: readonly string[]
-  readonly pointer?: readonly string[]
-  readonly look?: readonly string[]
+interface Inputs extends InputOptions {
   readonly driver?: string
   readonly set?: readonly string[]
   readonly seed?: number
@@ -280,7 +297,7 @@ function shown(entities: readonly EntityState[], { fields, exact }: { fields: st
     .map((field) => field.trim())
     .filter(Boolean)
   for (const field of wanted ?? []) {
-    if (!entities.some((entity) => field in entity)) throw new UsageError(`--fields "${field}" isn't a field of any printed entity`)
+    if (!entities.some((entity) => Object.hasOwn(entity, field))) throw new UsageError(`--fields "${field}" isn't a field of any printed entity`)
   }
   return entities.map((entity) => {
     const kept = Object.entries(entity).filter(([field]) => field !== 'name' && (wanted === undefined || wanted.includes(field)))
@@ -318,6 +335,10 @@ const cli = Cli.create('threejam', {
   // incur parses the flags inside this, so its parse and validation errors become USAGE failures like every other.
   .use(async (c, next) => {
     try {
+      if (serving) {
+        const unknown = unknownArgumentsRefusal(c.command, callArguments(), commandInputs().get(c.command))
+        if (unknown !== undefined) return c.error(failed('USAGE', unknown))
+      }
       await next()
     } catch (error) {
       if (!(error instanceof Errors.ParseError || error instanceof Errors.ValidationError)) throw error
@@ -516,6 +537,7 @@ const cli = Cli.create('threejam', {
       const seed = c.options.seed ?? randomInt(2 ** 31)
       try {
         const record = c.options.record === undefined ? undefined : playtestFile(c.options.record)
+        if (record !== undefined) checkRecordingPlace(record, c.args.dir)
         // A game that can't start would otherwise give its player a page with nothing on it.
         await runGame(c.args.dir, { ticks: 1, seed })
         yield* play({ dir: c.args.dir, seed, window: !c.options.serveOnly, record, host: c.options.host, port: c.options.port })
@@ -579,6 +601,17 @@ const cli = Cli.create('threejam', {
     },
   })
 
+// incur keeps each command's arguments and options here, so the checks for extra arguments read the same definitions.
+function commandInputs(): Map<string, CommandInput> {
+  const inputs = new Map<string, CommandInput>()
+  const commands = Cli.toCommands.get(cli)
+  for (const [name, entry] of commands ?? []) {
+    if ('_alias' in entry || '_group' in entry || '_fetch' in entry) continue
+    inputs.set(name, entry)
+  }
+  return inputs
+}
+
 // A refusal printed as incur prints a failure: one line for a person at a terminal, and otherwise in the format the command line asks for.
 function printRefusal(message: string, argv: readonly string[]): void {
   const at = argv.indexOf('--format')
@@ -601,14 +634,42 @@ function numbered(text: string): string {
   return [...lines.slice(0, start + 1), ...table, ...(end === -1 ? [] : lines.slice(end))].join('\n')
 }
 
+function structuredSkills(argv: readonly string[]): boolean {
+  const at = argv[0] === 'threejam' && (argv[1] === 'skills' || argv[1] === 'skill') ? 1 : 0
+  if ((argv[at] !== 'skills' && argv[at] !== 'skill') || argv[at + 1] !== 'add') return false
+  return argv.some((word, i) => word === '--json' || word === '--full-output' || (word === '--format' && argv[i + 1] !== undefined) || word.startsWith('--format='))
+}
+
 const commandLine = process.argv.slice(2)
 // incur's completion scripts call back at each Tab as COMPLETE=<shell> threejam -- <words>, which incur answers before it looks up any command.
-const refused = process.env.COMPLETE ? undefined : commandLineRefusal(commandLine)
+const refused = process.env.COMPLETE ? undefined : (commandLineRefusal(commandLine) ?? extraArgumentsRefusal(commandLine, commandInputs()))
 const helping = commandLine.includes('--help') || commandLine.includes('-h')
 // Informational invocations run no command, so they leave an earlier report as it is.
 if (!process.env.COMPLETE && !informationalCommandLine(commandLine)) collectMetricsFromEnv()
 if (refused !== undefined) printRefusal(refused, commandLine)
 else if (helping) cli.serve(commandLine, { stdout: (text) => process.stdout.write(numbered(text)) })
+else if (structuredSkills(commandLine)) {
+  // incur writes its progress for a person before the structured answer; the answer alone goes to stdout.
+  let progress = 0
+  cli.serve(commandLine, {
+    stdout: (text) => {
+      // incur writes "Syncing...", clears that line, and then writes the list of skills, each as a write of its own.
+      if (progress === 0 && text === 'Syncing...') {
+        progress = 1
+        process.stderr.write(text)
+      } else if (progress === 1 && text === '\r\x1b[K') {
+        progress = 2
+        process.stderr.write(text)
+      } else if (progress === 2) {
+        progress = 0
+        process.stderr.write(text)
+      } else {
+        progress = 0
+        process.stdout.write(text)
+      }
+    },
+  })
+}
 else cli.serve()
 
 export default cli

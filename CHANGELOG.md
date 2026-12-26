@@ -8,6 +8,7 @@ Every release of [`threejam`](https://www.npmjs.com/package/threejam), newest fi
 
 - GLB animations with no keyframes, times that aren't a list of single numbers, or output values that don't match their keyframes are refused by every command. Previously sim accepted them, and the browser page failed or stopped responding.
 - `ctx.pick()` with an orthographic camera returns the distance from the camera's plane, as it does with a perspective camera. The distance is negative for a hit behind the camera. Previously it included the search distance behind the camera, which depended on `maxDistance`.
+- The CLI refuses extra positional arguments, and MCP tools refuse arguments they don't have, with `USAGE` before running the command. Remove the extra arguments, and repeat a flag for each of several values, like `--press Space@1 --press W@1`.
 - Plain arrays in game state refuse holes and extra properties, as typed lists do. Fill a sparse grid with `null`, or use an object, and keep extra data in separate fields.
 - Games and drivers import ThreeJam only as `threejam`. Replace imports of the engine's files by path with `threejam`, and keep each game and driver entry file inside its own folder, including when the entry is a symbolic link.
 - GLB models with malformed node transforms, cycles, nodes with more than one parent, mismatched mesh attributes, or invalid primitive modes are refused. sim, run, shot, and export refuse a game folder that holds any broken GLB, as `check` does; fix or remove the unused model.
@@ -54,7 +55,6 @@ Every release of [`threejam`](https://www.npmjs.com/package/threejam), newest fi
 
 - An unreadable game folder fails with `IO_ERROR` and `permission denied`, and an unreadable exported asset gives the same reason as `check`.
 - `new` recognizes a project whose `package.json` starts with a UTF-8 byte order mark, as Windows editors can write.
-- Moving platforms carry riders only along unlocked axes, respawned bodies drop forces queued before they respawned, and physics stops with an error when its result isn't finite.
 - Custom fields and nested data keep names such as `toString` and `__proto__`, and typed lists refuse holes.
 - A perspective camera needs a positive `near` whatever order its fields are set in, and a refused change of model leaves the previous model in place.
 - Entities and their nested data refuse changes to their prototype and attempts to make them non-extensible.
@@ -97,7 +97,18 @@ Every release of [`threejam`](https://www.npmjs.com/package/threejam), newest fi
 - A mouse button and a finger on the screen hold `Mouse` independently, and `engine.reset()` drops a tap that was released before the reset while keeping keys that are still held.
 - Pressing Esc again after ending a run shows one notice and ends the session once.
 - A watched page reports a deleted `game.ts` once.
+- An MCP client that cancels a call stops that call's simulations, including its seeds.
+- A cancelled or stopped export or screenshot writes no file, and a screenshot removes Chrome's folders even when closing its page fails.
+- shot drops open-ended `--hold` and `--look` spans that start after the captured tick, as it does other input after that tick.
+- check reports type errors in paths that hold a carriage return or a line separator, and sim keeps large fractional numbers.
+- new removes a file it could only partly write and finds the project behind a linked folder, run saves a playtest to a file with a long name, and skills add prints only structured data when asked for it.
+- sim prints large whole numbers as they are, and `--fields` refuses a name that no printed entity has.
+- Moving platforms carry riders only along unlocked axes, respawned bodies drop forces queued before they respawned, and physics stops with an error when its result isn't finite.
+- Saving over a file keeps its permissions, run refuses to record into the game's game.ts or view.ts, and export reports an unreadable image as IO_ERROR.
+- new writes only new files and removes the ones it wrote if it fails, and makes a standalone project under an unrelated folder whose package.json is named threejam.
 - shot removes every temporary folder its Chrome made on Linux, even when Chrome is stopped.
+- export and shot replace output files in one step, so another process reads either the previous file or the complete new one. Symbolic links still lead to the file that is written.
+- On Windows, stopping a screenshot no longer prints a `taskkill` error when a browser process has already ended.
 
 ## [0.0.8](https://github.com/aksheyd/threejam/compare/v0.0.7...v0.0.8) - 2026-12-26
 

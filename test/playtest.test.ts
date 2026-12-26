@@ -161,6 +161,31 @@ test("a page's recorder starts each session with every key up, so a key still he
   }
 })
 
+test('resetting or stopping a recording replaces the previous session before another tick runs', async () => {
+  const { page, kept, url, close } = await recording()
+  const fetching = globalThis.fetch
+  globalThis.fetch = (input: string | URL | Request, init?: RequestInit) => fetching(new URL(String(input), url), init)
+  try {
+    const recorder = new Recorder({ token: TOKEN, build: page.build })
+    recorder.start(1)
+    recorder.add(1, ['W'], CENTER)
+    const sending = recorder.flush()
+    recorder.start(2)
+    await sending
+    await recorder.flush()
+    assert.deepEqual({ seed: kept.latest(page.build)?.seed, ticks: kept.latest(page.build)?.ticks }, { seed: 2, ticks: 0 })
+    recorder.add(1, [], CENTER)
+    await recorder.flush()
+    assert.equal(kept.latest(page.build)?.ticks, 1)
+    recorder.stop()
+    await recorder.flush()
+    assert.equal(kept.latest(page.build)?.ticks, 0)
+  } finally {
+    globalThis.fetch = fetching
+    await close()
+  }
+})
+
 test('a playtest of thousands of ticks that each move the pointer passes the type check that check and a new project use', async () => {
   const dir = folder({})
   const file = join(dir, 'playtest.ts')

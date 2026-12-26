@@ -73,7 +73,7 @@ export interface Reply {
   readonly result?: {
     readonly serverInfo?: { readonly version: string }
     readonly instructions?: string
-    readonly tools?: ReadonlyArray<{ readonly name: string; readonly inputSchema?: { readonly properties?: Record<string, { readonly description?: string }> } }>
+    readonly tools?: ReadonlyArray<{ readonly name: string; readonly inputSchema?: { readonly additionalProperties?: boolean; readonly properties?: Record<string, { readonly description?: string }> } }>
     readonly content?: ReadonlyArray<{ readonly text: string }>
     readonly isError?: boolean
   }
@@ -86,13 +86,20 @@ export function mcp(signal: AbortSignal, cwd = ROOT, env?: NodeJS.ProcessEnv) {
   const waiting = new Map<number, (reply: Reply) => void>()
   let buffered = ''
   let next = 1
+  const replies: Reply[] = []
+  let errors = ''
+  server.stderr.setEncoding('utf8')
+  server.stderr.on('data', (chunk: string) => void (errors = (errors + chunk).slice(-4000)))
   server.stdout.setEncoding('utf8')
   server.stdout.on('data', (chunk: string) => {
     const lines = (buffered + chunk).split('\n')
     buffered = lines.pop() ?? ''
     for (const line of lines.filter((l) => l.trim())) {
       const reply: Reply = JSON.parse(line)
-      if (reply.id !== undefined) waiting.get(reply.id)?.(reply)
+      if (reply.id !== undefined) {
+        if (reply.id !== 1) replies.push(reply)
+        waiting.get(reply.id)?.(reply)
+      }
     }
   })
   const send = (message: object) => server.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', ...message })}\n`)
@@ -106,5 +113,5 @@ export function mcp(signal: AbortSignal, cwd = ROOT, env?: NodeJS.ProcessEnv) {
     send({ method: 'notifications/initialized' })
     return reply
   })
-  return { ready, request, notify: (method: string, params: object) => send({ method, params }), close: () => stopTree(server), kill: (signal: NodeJS.Signals) => server.kill(signal), end: () => server.stdin.end(), exited, pid: server.pid }
+  return { ready, request, details: () => `replies: ${JSON.stringify(replies)}; stderr: ${errors}; server exit: ${server.exitCode ?? server.signalCode ?? 'running'}`, notify: (method: string, params: object) => send({ method, params }), close: () => stopTree(server), kill: (signal: NodeJS.Signals) => server.kill(signal), end: () => server.stdin.end(), exited, pid: server.pid }
 }

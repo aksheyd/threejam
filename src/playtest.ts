@@ -1,6 +1,6 @@
 // A playtest that run records with --record: the input of each tick a person plays on run's page, which the page sends run as it goes, and the driver file run saves it as, which sim, shot, and simulate replay exactly.
-import { accessSync, closeSync, constants, existsSync, fstatSync, lstatSync, openSync, readSync, statSync } from 'node:fs'
-import { dirname, resolve } from 'node:path'
+import { accessSync, closeSync, constants, existsSync, fstatSync, lstatSync, openSync, readSync, realpathSync, statSync } from 'node:fs'
+import { basename, dirname, resolve } from 'node:path'
 import { IoError, UsageError, quote, shellWord } from './errors.ts'
 import { deltaAt, keyNamed, pointAt } from './input.ts'
 import { named, reasonOf } from './load.ts'
@@ -48,7 +48,7 @@ export class Recording {
     const latest = this.#latest
     if (latest === undefined || latest.build !== part.build || latest.id !== part.id || latest.seed !== part.seed || latest.changes.length !== part.from) return 'stale'
     if (!inOrder(part, latest.ticks)) return 'invalid'
-    latest.changes.push(...part.changes)
+    for (const change of part.changes) latest.changes.push(change)
     latest.ticks = part.ticks
     return 'taken'
   }
@@ -154,9 +154,26 @@ export function playtestFile(file: string): string {
   return file
 }
 
+// A recording is a driver, so it can't become the game or its view.
+export function checkRecordingPlace(file: string, dir: string): void {
+  const name = basename(file).toLowerCase()
+  if (name !== 'game.ts' && name !== 'view.ts') return
+  const canonical = (path: string): string => {
+    try {
+      return realpathSync(path)
+    } catch {
+      return resolve(path)
+    }
+  }
+  if (canonical(dirname(resolve(file))) === canonical(dir)) {
+    throw new UsageError(`--record ${named(file)} is the game's ${basename(file)}; name another file, like playtest.ts`)
+  }
+}
+
 // Saves the latest session as a driver file, and says what it saved, or why it saved nothing.
 export function savePlaytest({ file, dir, session }: { file: string; dir: string; session: Session | undefined }): string {
   if (session === undefined || session.ticks === 0) return `Saved no playtest to ${file}, since no tick ran after run started or a file was last saved.`
+  checkRecordingPlace(file, dir)
   const why = occupied(file)
   if (why !== undefined) throw new IoError(`couldn't save the playtest to ${named(file)}, which ${why} now`)
   makeFolder(dirname(resolve(file)))

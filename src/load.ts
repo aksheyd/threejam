@@ -10,6 +10,7 @@ import { basename, delimiter, dirname, isAbsolute, join, relative, resolve, sep 
 import { fileURLToPath } from 'node:url'
 import * as esbuild from 'esbuild'
 import { FILE_HEAD, fileProblem, isModelFile, isSoundFile } from './assets.ts'
+import { callSignal } from './cancellation.ts'
 import { confinePlugin, confineRoots, real, within } from './confine.ts'
 import { assetsIn, modelProblemIn, modelsIn } from './folder.ts'
 import { isSystemError, reasonOf, type SystemError } from './fs-errors.ts'
@@ -139,8 +140,9 @@ export interface Run {
 
 // Runs a game and its driver, read fresh from disk, in a sandbox: a realm of their own that has only the language and the engine, in a child process that Node's permission model allows nothing.
 export async function runGame(dir: string, options: RunOptions): Promise<Run> {
+  const cancel = callSignal()
   const run = await loadGame(dir, options)
-  return run(options.seed)
+  return run(options.seed, cancel)
 }
 
 type Runner = (seed: number | undefined, cancel?: AbortSignal) => Promise<Run>
@@ -238,11 +240,12 @@ export async function runSeeds<T>(dir: string, options: Omit<RunOptions, 'seed'>
       throw error
     }
   }
-  return eachSeed({ slots: seedSlots, seeds, run: outcome, keep })
+  const cancel = callSignal()
+  return eachSeed({ slots: seedSlots, seeds, run: outcome, keep, ...(cancel === undefined ? {} : { cancel }) })
 }
 
 // Runs each seed, a place in slots at a time. As each seed ends, keep turns its run into what the call keeps, in the order of the seeds, so a failed seed's error is dropped once it's been read. A run or a keep that throws, like one for flags that are wrong for every seed, ends the runs still going and fails the whole call.
-export async function eachSeed<T>({ slots, seeds, run, keep }: { slots: Slots; seeds: readonly number[]; run: (seed: number, stop: AbortSignal) => Promise<SeedRun>; keep: (run: SeedRun) => T }): Promise<T[]> {
+export async function eachSeed<T>({ slots, seeds, run, keep, cancel }: { slots: Slots; seeds: readonly number[]; run: (seed: number, stop: AbortSignal) => Promise<SeedRun>; keep: (run: SeedRun) => T; cancel?: AbortSignal }): Promise<T[]> {
   const kept = new Array<T>(seeds.length)
   const stop = new AbortController()
   // A runner listens to stop while its seed runs, or to drained while it waits for a place, and drained listens to stop.
@@ -274,7 +277,19 @@ export async function eachSeed<T>({ slots, seeds, run, keep }: { slots: Slots; s
       }
     }
   }
-  await Promise.all(Array.from({ length: runners }, runner))
+  const cancelled = () => {
+    if (!stop.signal.aborted) {
+      fatal = new Error('the run was cancelled')
+      stop.abort()
+    }
+  }
+  if (cancel?.aborted) cancelled()
+  else cancel?.addEventListener('abort', cancelled, { once: true })
+  try {
+    await Promise.all(Array.from({ length: runners }, runner))
+  } finally {
+    cancel?.removeEventListener('abort', cancelled)
+  }
   if (stop.signal.aborted) throw fatal
   return kept
 }
@@ -531,7 +546,7 @@ async function residentBytes(pid: number): Promise<number | undefined> {
   }
 }
 
-function inChild({ code, request, timeout, cancel, every }: { code: string; request: string; timeout: number; cancel?: AbortSignal; every?: number }): Promise<string> {
+export function inChild({ code, request, timeout, cancel, every }: { code: string; request: string; timeout: number; cancel?: AbortSignal; every?: number }): Promise<string> {
   return new Promise((done, fail) => {
     if (cancel?.aborted) return fail(new Error('the run was cancelled'))
     const collector = metrics.collector
@@ -549,7 +564,10 @@ function inChild({ code, request, timeout, cancel, every }: { code: string; requ
       stopped ??= error
       runner.kill('SIGKILL')
     }
-    const cancelled = () => stop(new Error('the run was cancelled'))
+    const cancelled = () => {
+      stop(new Error('the run was cancelled'))
+      if (process.platform === 'win32' && (runner.exitCode !== null || runner.signalCode !== null)) releaseStopped()
+    }
     cancel?.addEventListener('abort', cancelled)
     const timer = setTimeout(() => stop(new LimitError('TIMEOUT', `the game ran past the ${timeout / 1000} s time limit and had to be stopped; ${MORE_TIME}`)), timeout + GRACE_MS)
     // V8's heap limit leaves out typed arrays and other buffers, so the parent also watches the whole process's memory.
@@ -612,6 +630,18 @@ function inChild({ code, request, timeout, cancel, every }: { code: string; requ
       cancel?.removeEventListener('abort', cancelled)
       fail(new Error(`couldn't start the sandbox: ${error.message}`))
     })
+    // A stopped sandbox's output isn't needed. On Windows another process can hold its pipes open after it exits, which would keep its place in the pool until those pipes close.
+    const releaseStopped = () => {
+      if (stopped === undefined) return
+      clearTimeout(timer)
+      endMemory()
+      cancel?.removeEventListener('abort', cancelled)
+      runner.stdin.destroy()
+      runner.stdout.destroy()
+      runner.stderr.destroy()
+      fail(stopped)
+    }
+    if (process.platform === 'win32') runner.once('exit', releaseStopped)
     runner.once('close', (status, signal) => {
       clearTimeout(timer)
       endMemory()
@@ -800,8 +830,9 @@ export async function typecheck({ file, dom, timeout = DEFAULT_TIMEOUT }: { file
   const game = real(folder)
   let keep = false
   for (const line of result.stdout.split(/\r?\n/)) {
-    const match = /^(.+?)\((\d+),\d+\): error TS\d+: (.*)$/.exec(line)
-    const general = /^error TS\d+: (.*)$/.exec(line)
+    // A file name can hold a carriage return or a Unicode line separator, which . doesn't match.
+    const match = /^([\s\S]+?)\((\d+),\d+\): error TS\d+: ([\s\S]*)$/.exec(line)
+    const general = /^error TS\d+: ([\s\S]*)$/.exec(line)
     if (match) {
       const path = resolve(ROOT, match[1])
       keep = within(game, real(path))

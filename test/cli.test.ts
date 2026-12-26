@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { chmodSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, relative, sep } from 'node:path'
 import { test } from 'node:test'
@@ -11,7 +11,7 @@ import { simulate } from '../src/engine.ts'
 import { crashed, describe } from '../src/load.ts'
 import { ENGINE, NAME, ROOT, VERSION } from '../src/package.ts'
 import { playtestSource } from '../src/playtest.ts'
-import { findChrome } from '../src/serve.ts'
+import { findChrome } from '../src/chrome.ts'
 import { callLimit, framePaths } from '../src/shot.ts'
 import { CLI, spawnCli, threejam, threejamWith } from './children.ts'
 import { TMP, folder, game, made } from './games.ts'
@@ -85,6 +85,34 @@ test("what incur would refuse with codes of its own, a misspelled command, a sub
   assert.match(threejam('siim', '--help').out, /^threejam@\S+ — /)
   assert.deepEqual(threejam('siim', '--version'), { code: 0, out: `${VERSION}\n` })
   assert.match(threejam('completions', 'bash').out, /complete/)
+})
+
+test('extra positional arguments fail as USAGE before a command runs, while flags keep their values and help still prints', () => {
+  const parent = mkdtempSync(join(TMP, 'extra-'))
+  made.push(parent)
+  const first = join(parent, 'first')
+  const cases: ReadonlyArray<readonly [readonly string[], string]> = [
+    [['new', first, join(parent, 'second')], 'new takes one folder, got extra argument'],
+    [['check', 'games/pong', 'other'], 'check takes one folder, got extra argument "other"'],
+    [['sim', 'games/pong', '--ticks', '1', '--press', 'Space@1', 'W@1'], 'sim takes one folder, got extra argument "W@1"'],
+    [['shot', 'games/pong', '-o', join(parent, 'frame.png'), 'other'], 'shot takes one folder, got extra argument "other"'],
+    [['run', 'games/pong', '--serve-only', 'other'], 'run takes one folder, got extra argument "other"'],
+    [['export', 'games/pong', '--out', join(parent, 'page.html'), 'other'], 'export takes one folder, got extra argument "other"'],
+    [['benchmark', '--skip-shot', 'other'], 'benchmark takes no positional arguments, got "other"'],
+  ]
+  for (const [args, message] of cases) {
+    const { code, out } = threejam(...args, '--json')
+    assert.equal(code, 1, out)
+    const failure: unknown = JSON.parse(out)
+    assert.ok(typeof failure === 'object' && failure !== null && 'code' in failure && 'message' in failure, out)
+    assert.equal(failure.code, 'USAGE', out)
+    assert.ok(typeof failure.message === 'string' && failure.message.startsWith(message), out)
+  }
+  assert.deepEqual(readdirSync(parent), [])
+  const valid = threejam('--json', 'sim', '--ticks=1', '--seed', '-3', '--exact', '--no-exact', '--press', 'Space@1', '--press', 'W@1', '--only=ball', '--fields', 'x', '--filter-output', 'entities', 'games/pong')
+  assert.equal(valid.code, 0, valid.out)
+  assert.match(threejam('sim', 'games/pong', 'other', '--help').out, /Usage:/)
+  assert.equal(threejam('sim', 'games/pong', 'other', '--schema').code, 0)
 })
 
 test("a shell's tab completion, which calls back as COMPLETE=bash threejam -- threejam si, gets sim, as incur gives it", () => {

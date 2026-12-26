@@ -1,8 +1,8 @@
-import { existsSync, readdirSync, statSync } from 'node:fs'
+import { closeSync, existsSync, openSync, readdirSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { basename, dirname, join, resolve } from 'node:path'
-import { UsageError } from './errors.ts'
-import { COMPILER_OPTIONS, named } from './load.ts'
-import { makeFolder, saveFile } from './output.ts'
+import { IoError, UsageError } from './errors.ts'
+import { COMPILER_OPTIONS, named, reasonOf } from './load.ts'
+import { makeFolder } from './output.ts'
 import { NAME, VERSION, manifestsAbove } from './package.ts'
 
 export interface Created {
@@ -19,7 +19,7 @@ export function createGame(dir: string): Created {
   if (existsSync(folder) && (!statSync(folder).isDirectory() || readdirSync(folder).length > 0)) {
     throw new UsageError(`${named(dir)} already exists and isn't an empty folder; new writes a game into a new or empty folder`)
   }
-  const standalone = !inProject(dirname(folder))
+  const standalone = !inProject(dirname(folder)) && !inProject(realParent(dirname(folder)))
   const name = basename(folder)
   const files: Record<string, string> = {
     'game.ts': starterGame(name),
@@ -27,20 +27,51 @@ export function createGame(dir: string): Created {
     ...(standalone ? { 'package.json': manifest(name), 'tsconfig.json': tsconfig() } : {}),
   }
   makeFolder(folder)
-  for (const [file, text] of Object.entries(files)) saveFile(join(folder, file), text)
+  const written: string[] = []
+  try {
+    for (const [file, text] of Object.entries(files)) {
+      const path = join(folder, file)
+      try {
+        // Exclusive creation: only a file this call created is removed if writing it fails.
+        const file = openSync(path, 'wx')
+        written.push(path)
+        try {
+          writeFileSync(file, text)
+        } finally {
+          closeSync(file)
+        }
+      } catch (error) {
+        throw new IoError(`couldn't write ${named(path)}: ${reasonOf(error)}`)
+      }
+    }
+  } catch (error) {
+    for (const path of written) rmSync(path, { force: true })
+    throw error
+  }
   return { folder, files: Object.keys(files), standalone }
+}
+
+// The real path of the nearest existing folder above a new game, so a link to a project's folder leads into that project.
+function realParent(folder: string): string {
+  for (let at = folder; ; at = dirname(at)) {
+    try {
+      return realpathSync(at)
+    } catch {
+      if (dirname(at) === at) return folder
+    }
+  }
 }
 
 // This repo, which the package's name resolves to by self-reference, or a project that installs the package.
 function inProject(folder: string): boolean {
   return [...manifestsAbove(folder)].some(
-    ({ json }) => json.name === NAME || DEPENDENCY_FIELDS.some((field) => typeof json[field] === 'object' && json[field] !== null && NAME in json[field]),
+    ({ path, json }) => (json.name === NAME && (existsSync(join(dirname(path), 'src', 'index.ts')) || existsSync(join(dirname(path), 'lib', 'index.js')))) || DEPENDENCY_FIELDS.some((field) => typeof json[field] === 'object' && json[field] !== null && NAME in json[field]),
   )
 }
 
 function manifest(name: string): string {
   const json = {
-    name: name.toLowerCase().replace(/[^a-z0-9._-]+/g, '-').replace(/^[._-]+|-+$/g, '') || 'threejam-game',
+    name: name.toLowerCase().replace(/[^a-z0-9._-]+/g, '-').replace(/^[._-]+/, '').slice(0, 214).replace(/-+$/, '') || 'threejam-game',
     private: true,
     type: 'module',
     scripts: { test: 'node --test' },

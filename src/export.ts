@@ -2,6 +2,7 @@ import { readFileSync } from 'node:fs'
 import { basename, dirname, join, resolve } from 'node:path'
 import * as esbuild from 'esbuild'
 import { mediaType } from './assets.ts'
+import { refuseStoppedWrite } from './cancellation.ts'
 import { real } from './confine.ts'
 import { reasonOf } from './fs-errors.ts'
 import { engineFile } from './package.ts'
@@ -60,6 +61,7 @@ export async function exportGame({ dir, out, seed, scripts = [], timeout }: { di
   }
   const built = collector === undefined ? await bundle() : await collector.measureAsync('bundling', bundle)
   const page = html({ title: basename(files.folder), config: { mode: 'export', seed }, script: { kind: 'inline', code: built.outputFiles[0].text }, scripts: sources })
+  refuseStoppedWrite()
   makeFolder(dirname(resolve(out)))
   saveFile(out, page)
   return { file: out, bytes: Buffer.byteLength(page) }

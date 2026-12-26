@@ -10,9 +10,12 @@ import type { Browser, CDPSession, Page } from 'puppeteer-core'
 import { BrowserError, GameError, IoError, UsageError, quote } from './errors.ts'
 import { LimitError, STOPS, endBy, gameFailure, isSystemError, timeLimit } from './load.ts'
 import { metrics } from './metrics.ts'
+import { onStopping, refuseStoppedWrite } from './cancellation.ts'
 import { makeFolder, saveFile } from './output.ts'
-import { NO_DEVTOOLS_PORT, buildPage, chromeEnv, endGroup, findChrome, howEnded, killGroup, removeProfile, removeSocketFolders, serve, socketFolder, socketFolders, tmpdirHint, type Server } from './serve.ts'
+import { buildPage, serve, type Server } from './serve.ts'
+import { NO_DEVTOOLS_PORT, chromeEnv, endGroup, findChrome, howEnded, killGroup, removeProfile, removeSocketFolders, socketFolder, socketFolders, tmpdirHint } from './chrome.ts'
 import type { ResetOptions } from './browser/client.ts'
+import { watchWindowsBrowser } from './windows-browser.ts'
 
 export interface ShotOptions extends InputOptions {
   readonly dir: string
@@ -75,7 +78,16 @@ export async function launchChrome(chrome: string, { protocolTimeout, profile, t
   // Puppeteer hands back Chrome's process only once Chrome has answered it, so a launch cut short finds the process here, to wait for it.
   const started: ChildProcess[] = []
   const spot = (message: unknown) => {
-    if (typeof message === 'object' && message !== null && 'process' in message && message.process instanceof ChildProcess) started.push(message.process)
+    if (typeof message === 'object' && message !== null && 'process' in message && message.process instanceof ChildProcess) {
+      const child = message.process
+      started.push(child)
+      // Node announces a child before it sets the child's process ID and arguments.
+      if (process.platform === 'win32') {
+        queueMicrotask(() => {
+          if (child.spawnargs?.includes('--remote-debugging-pipe')) watchWindowsBrowser(child)
+        })
+      }
+    }
   }
   subscribe('child_process', spot)
   try {
@@ -215,7 +227,7 @@ async function drawFrames({ dir, at, out, seed, press, hold, pointer, look, driv
     for (const [i, tick] of at.entries()) {
       await inPage(`drawing tick ${tick}`, opened.evaluate((t) => window.engine.advanceTo(t), tick))
       if (collector === undefined) {
-        saveFile(paths[i], await opened.screenshot({ type: 'png', clip: { x: 0, y: 0, width: 800, height: 600 } }))
+        saveScreenshot(paths[i], await opened.screenshot({ type: 'png', clip: { x: 0, y: 0, width: 800, height: 600 } }))
       } else {
         // The screenshot is taken in Chrome, so its memory is the page's heap.
         let heap = collector.samplesNext('screenshots', 'browser') ? await browserHeap(cdp) : null
@@ -223,7 +235,7 @@ async function drawFrames({ dir, at, out, seed, press, hold, pointer, look, driv
         const span = collector.begin('screenshots', { now: () => ended ?? performance.now(), heap: () => heap, rss: () => null }, 'browser')
         let failed = false
         try {
-          saveFile(paths[i], await opened.screenshot({ type: 'png', clip: { x: 0, y: 0, width: 800, height: 600 } }))
+          saveScreenshot(paths[i], await opened.screenshot({ type: 'png', clip: { x: 0, y: 0, width: 800, height: 600 } }))
         } catch (error) {
           failed = true
           throw error
@@ -359,6 +371,13 @@ let ending = false
 // Whether shots are stopping, as a signal or an exit stops them, so that, as no shot does, nothing answers while they clean up before the process ends.
 export function halted(): boolean {
   return stopped !== undefined || ending
+}
+
+onStopping(halted)
+
+function saveScreenshot(path: string, data: Uint8Array): void {
+  refuseStoppedWrite()
+  saveFile(path, data)
 }
 
 // Runs a call unless shots are stopping, and settles it only if they still aren't once it's done, so that no call starts or answers while they clean up.

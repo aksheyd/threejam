@@ -1,4 +1,5 @@
 // What incur would refuse in a command line with codes of its own, found before incur reads it, so those fail as USAGE in ThreeJam's words. It mirrors how incur reads a command line, so a flag or command incur adds needs adding here.
+import { Errors, Parser, z } from 'incur'
 import { quote } from './errors.ts'
 import { NAME } from './package.ts'
 
@@ -63,6 +64,60 @@ export function informationalCommandLine(argv: readonly string[]): boolean {
   }
   const at = words[0] === NAME ? 1 : 0
   return words[at] === undefined || words[at] === 'completions'
+}
+
+export interface CommandInput {
+  readonly args?: z.ZodObject | undefined
+  readonly options?: z.ZodObject | undefined
+  readonly alias?: Readonly<Record<string, string | undefined>> | undefined
+}
+
+// incur drops positional arguments past those a command takes, so they fail here before the command runs.
+export function extraArgumentsRefusal(argv: readonly string[], commands: ReadonlyMap<string, CommandInput> | undefined): string | undefined {
+  const rest: string[] = []
+  for (let i = 0; i < argv.length; i++) {
+    const word = argv[i]
+    const value = argv[i + 1]
+    if (VALUED.has(word) && value) i++
+    else if (word === '--version' && value !== undefined && !value.startsWith('-')) rest.push(word)
+    else if (GLOBAL.has(word)) {
+      if (NO_COMMAND.has(word) || word === '--schema') return undefined
+    } else rest.push(word)
+  }
+  const [name, ...words] = rest
+  const command = name === undefined ? undefined : commands?.get(name)
+  if (command === undefined) return undefined
+  const alias: Record<string, string> = {}
+  for (const [option, short] of Object.entries(command.alias ?? {})) if (short !== undefined) alias[option] = short
+  let positional: readonly string[]
+  try {
+    positional = Parser.parse(words, {
+      args: z.object({ words: z.array(z.string()).optional() }),
+      options: command.options,
+      alias,
+    }).args.words ?? []
+  } catch (error) {
+    // incur reports a flag or value it can't read.
+    if (error instanceof Errors.ParseError || error instanceof Errors.ValidationError) return undefined
+    throw error
+  }
+  const takes = command.args === undefined ? 0 : Object.keys(command.args.shape).length
+  const extra = positional.slice(takes)
+  if (extra.length === 0) return undefined
+  const named = extra.map(quote).join(', ')
+  const what = extra.length === 1 ? 'argument' : 'arguments'
+  if (takes === 0) return `${name} takes no positional arguments, got ${named}`
+  const hint = name === 'sim' || name === 'shot' ? '; repeat a flag for each value, like --press Space@1 --press W@1' : ''
+  return `${name} takes one folder, got extra ${what} ${named}${hint}`
+}
+
+// MCP's schema drops arguments a tool doesn't have, so the names the client sent are checked before the tool runs.
+export function unknownArgumentsRefusal(name: string, given: readonly string[], command: CommandInput | undefined): string | undefined {
+  if (command === undefined) return undefined
+  const known = [...Object.keys(command.args?.shape ?? {}), ...Object.keys(command.options?.shape ?? {})]
+  const unknown = given.filter((key) => !known.includes(key))
+  if (unknown.length === 0) return undefined
+  return `${name} has no ${unknown.length === 1 ? 'argument' : 'arguments'} ${unknown.map(quote).join(', ')}; its arguments are ${listed(known, 'and')}`
 }
 
 // incur takes any number for --token-limit and --token-offset, but not a word or nothing.

@@ -1,6 +1,6 @@
 // Proves the package the ways people get it: builds and packs it, installs the tarball in a project outside the repo, and runs it once through npx with nothing installed.
 import { spawn, spawnSync } from 'node:child_process'
-import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { delimiter, dirname, join, resolve } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
@@ -12,10 +12,17 @@ const { name, version } = manifest(join(ROOT, 'package.json'))
 const PACKAGE = join('node_modules', name)
 // Node names modules by their real paths, and macOS reaches its temporary folder through a link.
 const work = realpathSync(mkdtempSync(join(tmpdir(), 'threejam-package-')))
-const npxCache = join(node([NPM, 'config', 'get', 'cache'], ROOT).trim(), '_npx')
-const cached = new Set(existsSync(npxCache) ? readdirSync(npxCache) : [])
+const ownCache = join(work, 'npm-cache')
+const npxCache = join(ownCache, '_npx')
+const npxEnv = { ...process.env, npm_config_cache: ownCache }
 
 try {
+  // npx installs into a cache of this run's own, reusing downloaded packages from the shared cache, so cleaning up removes nothing another run made.
+  const sharedCache = node([NPM, 'config', 'get', 'cache'], ROOT).trim()
+  mkdirSync(ownCache)
+  if (existsSync(join(sharedCache, '_cacache'))) {
+    symlinkSync(join(sharedCache, '_cacache'), join(ownCache, '_cacache'), process.platform === 'win32' ? 'junction' : 'dir')
+  }
   node([join(ROOT, 'scripts', 'build.ts')], ROOT)
   const packed: unknown = JSON.parse(node([NPM, 'pack', join(ROOT, 'dist'), '--json', '--pack-destination', work], ROOT))
   const entry: Record<string, unknown> = Array.isArray(packed) && isRecord(packed[0]) ? packed[0] : {}
@@ -72,7 +79,7 @@ try {
   same(once(['check', 'solo']), { ok: true, entities: 7 })
   same(once(['sim', 'solo', '--ticks', '110', '--press', 'Space@1', '--only', 'game', '--fields', 'misses']).entities, [{ name: 'game', misses: 1 }])
   same(once(['export', 'solo', '-o', 'solo.html']).file, 'solo.html')
-  const copy = (existsSync(npxCache) ? readdirSync(npxCache) : []).filter((entry) => !cached.has(entry)).map((entry) => join(npxCache, entry, PACKAGE))
+  const copy = (existsSync(npxCache) ? readdirSync(npxCache) : []).map((entry) => join(npxCache, entry, PACKAGE))
   const inCache = copy.find((folder) => existsSync(join(folder, 'package.json')))
   if (inCache === undefined) throw new Error(`npx left no copy of ${name} in ${npxCache}`)
   same(await mcpCommand(inCache), `npx -y ${name}@${version} --mcp`)
@@ -91,22 +98,21 @@ try {
   console.log(`\n${name}@${version} works from its tarball.`)
 } finally {
   rmSync(work, { recursive: true, force: true })
-  for (const entry of existsSync(npxCache) ? readdirSync(npxCache) : []) if (!cached.has(entry)) rmSync(join(npxCache, entry), { recursive: true, force: true })
 }
 
 function done(what: string): void {
   console.log(`ok - ${what}`)
 }
 
-function node(args: string[], cwd: string): string {
-  const result = spawnSync(process.execPath, args, { cwd, encoding: 'utf8' })
+function node(args: string[], cwd: string, env: NodeJS.ProcessEnv = process.env): string {
+  const result = spawnSync(process.execPath, args, { cwd, encoding: 'utf8', env })
   if (result.status !== 0) throw new Error(`node ${args.join(' ')} failed in ${cwd}:\n${result.stdout}${result.stderr}`)
   return result.stdout
 }
 
 // Runs npx threejam as people do, which finds the project's copy, or with --package, a copy in npx's cache.
 function threejam(cwd: string, args: string[], npx: string[] = []): Record<string, unknown> {
-  const parsed: unknown = JSON.parse(node([NPX, ...npx, 'threejam', ...args, '--format', 'json'], cwd))
+  const parsed: unknown = JSON.parse(node([NPX, ...npx, 'threejam', ...args, '--format', 'json'], cwd, npx.length > 0 ? npxEnv : process.env))
   if (!isRecord(parsed)) throw new Error(`threejam ${args.join(' ')} printed ${JSON.stringify(parsed)}`)
   return parsed
 }
@@ -125,6 +131,10 @@ function same(actual: unknown, expected: unknown): void {
 // The installed CLI itself, so stopping it stops the server with nothing left running.
 async function serveOnly(project: string): Promise<void> {
   const server = spawn(process.execPath, [join(project, PACKAGE, 'lib', 'cli.js'), 'run', 'catch', '--serve-only'], { cwd: project })
+  const exited = new Promise((stopped) => {
+    server.once('exit', stopped)
+    server.once('error', stopped)
+  })
   try {
     const url = await new Promise<string>((found, fail) => {
       let out = ''
@@ -140,9 +150,15 @@ async function serveOnly(project: string): Promise<void> {
       same([path, response.status], [path, 200])
     }
   } finally {
-    const exited = new Promise((stopped) => server.once('exit', stopped))
-    server.kill()
-    await exited
+    if (server.exitCode === null && server.signalCode === null) {
+      server.kill()
+      const force = setTimeout(() => server.kill('SIGKILL'), 5_000)
+      try {
+        await exited
+      } finally {
+        clearTimeout(force)
+      }
+    }
   }
 }
 
@@ -150,7 +166,7 @@ async function serveOnly(project: string): Promise<void> {
 async function mcpThroughNpx(cwd: string, npx: string[]): Promise<void> {
   mkdirSync(join(cwd, 'loop'))
   writeFileSync(join(cwd, 'loop', 'game.ts'), ["import { defineGame } from 'threejam'", '', 'export default defineGame({', '  entities: { ball: { w: 0.1 } },', '  update() {', '    for (;;) {}', '  },', '})', ''].join('\n'))
-  const client = spawn(process.execPath, [NPX, ...npx, 'threejam', '--mcp'], { cwd, stdio: ['pipe', 'ignore', 'inherit'] })
+  const client = spawn(process.execPath, [NPX, ...npx, 'threejam', '--mcp'], { cwd, stdio: ['pipe', 'ignore', 'inherit'], env: npxEnv })
   const send = (message: object) => client.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', ...message })}\n`)
   send({ id: 1, method: 'initialize', params: { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'verify-package', version: '0' } } })
   send({ method: 'notifications/initialized' })
@@ -161,6 +177,7 @@ async function mcpThroughNpx(cwd: string, npx: string[]): Promise<void> {
     client.kill('SIGKILL')
     await waitFor('the server and its sandbox to end once npm exec is killed', () => started.every((pid) => runs(pid) === ''))
   } finally {
+    if (client.exitCode === null && client.signalCode === null) client.kill('SIGKILL')
     for (const pid of started) if (runs(pid) !== '') process.kill(pid, 'SIGKILL')
   }
 }

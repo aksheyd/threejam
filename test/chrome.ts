@@ -2,7 +2,8 @@ import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import type { Browser, Page } from 'puppeteer-core'
-import { findChrome, removeProfile, buildPage, serve } from '../src/serve.ts'
+import { buildPage, serve } from '../src/serve.ts'
+import { findChrome, removeProfile } from '../src/chrome.ts'
 import { launchChrome, openPage } from '../src/shot.ts'
 
 export const CHROME = findChrome()
