@@ -233,6 +233,8 @@ function worldToRates(e: { readonly yaw: number; readonly pitch: number }, wx: n
 
 // Below this cosine of the pitch, yaw and angle turn about nearly the same line.
 const GIMBAL = 1e-3
+// Below this cosine of the pitch, locked bodies treat yaw and angle as one line, so a contact's turn stays bounded.
+const LOCK_GIMBAL = 0.2
 
 function nearest(v: number, to: number): number {
   return v + TAU * Math.round((to - v) / TAU)
@@ -263,7 +265,7 @@ function eulerBasis(yaw: number, pitch: number, locked: readonly boolean[]): [nu
   const cp = cos(pitch)
   const sp = sin(pitch)
   const free = [!locked[0], !locked[1], !locked[2]]
-  if (Math.abs(cp) < GIMBAL) {
+  if (Math.abs(cp) < LOCK_GIMBAL) {
     // Yaw and angle turn about one line here; the free one of them takes the turn about it.
     if (free[0] && free[2]) free[2] = false
     return [
@@ -1131,11 +1133,20 @@ export class PhysicsWorld {
 
   #inertia(b: BodyState): void {
     const e = b.entity.engine
+    const was = b.locked
     b.locked = b.turns && (e.lockRotationX || e.lockRotationY || e.lockRotationZ) ? [e.lockRotationY, e.lockRotationX, e.lockRotationZ] : undefined
     if (b.locked !== undefined) {
       b.euler[0] = e.yaw
       b.euler[1] = e.pitch
       b.euler[2] = e.angle
+      if (was === undefined) {
+        b.rates[0] = e.vYaw
+        b.rates[1] = e.vPitch
+        b.rates[2] = e.vAngle
+        b.rated[0] = b.wx
+        b.rated[1] = b.wy
+        b.rated[2] = b.wz
+      }
     }
     this.#worldInertia(b)
     if (b.locked !== undefined) this.#holdLocks(b)

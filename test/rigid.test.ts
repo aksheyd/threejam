@@ -389,3 +389,39 @@ test('a free yaw or angle keeps turning when pitch passes π/2 with the other lo
     assert.ok(Math.abs(Number(after[free === 'angle' ? 'vAngle' : 'vYaw']) - 3) < 0.1, `${free} rate ${after.vAngle} ${after.vYaw}`)
   }
 })
+
+test('a yaw-locked box dropped near pitch π/2 settles on the floor', () => {
+  for (const pitch of [1.45, 1.55, 1.57, 1.6]) {
+    const game = defineGame({
+      entities: { floor, crate: { ...box(0, 1.2, 0), pitch, angle: 0.3, lockRotationY: true } },
+      update() {},
+    })
+    const { snapshots } = simulate(game, { ticks: 240, every: 1 })
+    let top = 0
+    for (const s of snapshots) {
+      const c = s.entities[1]
+      top = Math.max(top, Number(c.y))
+      assert.equal(Number(c.yaw ?? 0), 0)
+      assert.ok(Math.abs(Number(c.vy ?? 0)) < 8, `pitch ${pitch}: vy ${c.vy} at ${s.tick}`)
+    }
+    const end = snapshots[240].entities[1]
+    assert.ok(top < 1.3, `pitch ${pitch}: rose to ${top}`)
+    assert.ok(Number(end.y) > 0.3 && Number(end.y) < 0.5 && Math.abs(Number(end.vy ?? 0)) < 0.05, `pitch ${pitch}: ended at ${end.y}`)
+  }
+})
+
+test('turning a rotation lock on mid-run keeps the other rates', () => {
+  const game = defineGame({
+    entities: { b: { ...box(0, 0, 0), gravityScale: 0, angularDrag: 0, vYaw: 1, vPitch: 2, vAngle: 2 } },
+    update(w, ctx) {
+      if (ctx.tick === 20) w.b.lockRotationY = true
+    },
+  })
+  const { snapshots } = simulate(game, { ticks: 21, every: 1 })
+  const before = snapshots[19].entities[0]
+  const after = snapshots[20].entities[0]
+  assert.ok(Math.abs(Number(before.vPitch) - 2) > 0.05, `pitch rate drifted to ${before.vPitch}`)
+  assert.equal(Number(after.vYaw ?? 0), 0)
+  assert.ok(Math.abs(Number(after.vPitch) - Number(before.vPitch)) < 1e-6, `pitch rate ${before.vPitch} to ${after.vPitch}`)
+  assert.ok(Math.abs(Number(after.vAngle) - Number(before.vAngle)) < 1e-6, `angle rate ${before.vAngle} to ${after.vAngle}`)
+})
