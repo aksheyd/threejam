@@ -75,7 +75,7 @@ export function distance(a: Flat, b: Flat): number {
 export function wrap(a: number): number {
   while (a > Math.PI) a -= 2 * Math.PI
   while (a < -Math.PI) a += 2 * Math.PI
-  return a
+  return a + 0
 }
 
 export function clamp(v: number, lo: number, hi: number): number {

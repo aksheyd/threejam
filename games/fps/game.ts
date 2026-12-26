@@ -377,6 +377,9 @@ entities.shotgun.parts.flash.x = (entities.shotgun.parts.barrelL.x + entities.sh
 entities.shotgun.parts.flash.y = entities.shotgun.parts.barrelL.y
 entities.shotgun.parts.flash.z = entities.shotgun.parts.barrelL.z - entities.shotgun.parts.barrelL.d / 2
 
+// The browser stores -0 as 0, so the game stores every zero as 0 to keep both states identical.
+const normalizeZero = (n: number): number => n + 0
+
 type FPS = World<typeof entities>
 type Enemy = FPS['enemies'][number]
 
@@ -385,7 +388,7 @@ function local(origin: Point3 & { yaw: number; pitch: number }, p: Point3): Poin
   const cp = Math.cos(origin.pitch), sp = Math.sin(origin.pitch)
   const y = p.y * cp - p.z * sp
   const z = p.y * sp + p.z * cp
-  return { x: origin.x + cy * p.x + sy * z, y: origin.y + y, z: origin.z - sy * p.x + cy * z }
+  return { x: normalizeZero(origin.x + cy * p.x + sy * z), y: normalizeZero(origin.y + y), z: normalizeZero(origin.z - sy * p.x + cy * z) }
 }
 
 function ammo(world: FPS, id: WeaponId = world.arsenal.current): { loaded: number; reserve: number } {
@@ -455,7 +458,7 @@ function movePlayer(world: FPS, ctx: Context): void {
   const input = ctx.input
   const sensitivity = p.sensitivity * (1 - world.arsenal.aim * 0.35)
   p.yaw = wrap(p.yaw - input.pointerDelta.x * sensitivity)
-  p.pitch = clamp(p.pitch + input.pointerDelta.y * sensitivity, -1.4, 1.4)
+  p.pitch = normalizeZero(clamp(p.pitch + input.pointerDelta.y * sensitivity, -1.4, 1.4))
 
   let x = Number(input.held('D')) - Number(input.held('A'))
   let z = Number(input.held('S')) - Number(input.held('W'))
@@ -466,15 +469,15 @@ function movePlayer(world: FPS, ctx: Context): void {
   }
   const speed = input.held('MouseRight') ? 3.2 : 5
   const s = Math.sin(p.yaw), c = Math.cos(p.yaw)
-  p.vx = (x * c + z * s) * speed
-  p.vz = (-x * s + z * c) * speed
+  p.vx = normalizeZero((x * c + z * s) * speed)
+  p.vz = normalizeZero((-x * s + z * c) * speed)
 
   if (p.onGround && input.pressed('Space')) {
     p.vy = 6.3
     p.onGround = false
     ctx.play('jump', { volume: 0.25 })
   }
-  p.vy -= GRAVITY * ctx.dt
+  p.vy = normalizeZero(p.vy - GRAVITY * ctx.dt)
   let dx = p.vx * ctx.dt
   let dz = p.vz * ctx.dt
   for (const e of world.enemies) {
@@ -553,6 +556,7 @@ function movePlayer(world: FPS, ctx: Context): void {
     p.onGround = true
   }
   if (len > 0 && p.onGround) p.bob += ctx.dt * 10
+  p.x = normalizeZero(p.x); p.y = normalizeZero(p.y); p.z = normalizeZero(p.z)
   syncCamera(world)
 }
 
@@ -564,11 +568,11 @@ function effect(world: FPS, point: Point3, color: string, count: number, ctx: Co
       s = spawn(world.sparks)
     }
     if (s === undefined) return
-    s.x = point.x; s.y = point.y; s.z = point.z
+    s.x = normalizeZero(point.x); s.y = normalizeZero(point.y); s.z = normalizeZero(point.z)
     s.color = color; s.emissive = color
-    s.vx = (ctx.random() - 0.5) * 4
+    s.vx = normalizeZero((ctx.random() - 0.5) * 4)
     s.vy = 1 + ctx.random() * 3
-    s.vz = (ctx.random() - 0.5) * 4
+    s.vz = normalizeZero((ctx.random() - 0.5) * 4)
     s.life = 16 + Math.floor(ctx.random() * 12)
   }
 }
@@ -592,13 +596,14 @@ function tracer(world: FPS, from: Point3, to: Point3, color: string): void {
     y: from.y + dy * begin,
     z: from.z + dz * begin,
   }
-  t.x = (start.x + to.x) / 2
-  t.y = (start.y + to.y) / 2
-  t.z = (start.z + to.z) / 2
+  t.x = normalizeZero((start.x + to.x) / 2)
+  t.y = normalizeZero((start.y + to.y) / 2)
+  t.z = normalizeZero((start.z + to.z) / 2)
   t.d = len * (1 - begin)
   t.color = color
   t.emissive = color
   look(t, to)
+  t.yaw = normalizeZero(t.yaw); t.pitch = normalizeZero(t.pitch)
   t.life = 4
 }
 
@@ -633,9 +638,9 @@ function syncWeapons(world: FPS): void {
   }
   const pos = local(world.camera, offset)
   w.x = pos.x; w.y = pos.y; w.z = pos.z
-  w.yaw = p.yaw + 0.10 * (1 - a.aim)
-  w.pitch = p.pitch + a.recoil * 0.12 - reloading * 0.45
-  w.angle = reloading * 0.4
+  w.yaw = normalizeZero(p.yaw + 0.10 * (1 - a.aim))
+  w.pitch = normalizeZero(p.pitch + a.recoil * 0.12 - reloading * 0.45)
+  w.angle = normalizeZero(reloading * 0.4)
   world.pistol.parts.flash.visible = a.flash > 0
   world.rifle.parts.flash.visible = a.flash > 0
   world.shotgun.parts.flash.visible = a.flash > 0
@@ -652,9 +657,9 @@ function makeCorpse(world: FPS, ctx: Context, e: Enemy, direction: Point3, impul
   for (let i = 0; i < LIMBS.length; i++) {
     const l = LIMBS[i]
     const b = world.corpses[slot * LIMBS.length + i]
-    b.x = e.x + c * l.x + s * l.z
-    b.y = e.y + l.y
-    b.z = e.z - s * l.x + c * l.z
+    b.x = normalizeZero(e.x + c * l.x + s * l.z)
+    b.y = normalizeZero(e.y + l.y)
+    b.z = normalizeZero(e.z - s * l.x + c * l.z)
     b.yaw = e.yaw; b.pitch = 0; b.angle = 0
     b.color = tone(e.kind, l.tone)
     b.rigidbody = 'dynamic'
@@ -685,7 +690,7 @@ function alert(e: Enemy, target: Flat): void {
 
 function damageEnemy(world: FPS, ctx: Context, e: Enemy, damage: number, direction: Point3, impulse: number, head: boolean): void {
   if (!e.visible) return
-  e.health -= damage
+  e.health = normalizeZero(e.health - damage)
   e.flash = 6
   alert(e, world.player)
   if (e.health > 0) return
@@ -885,12 +890,12 @@ function enemyMove(world: FPS, ctx: Context, e: Enemy, dx: number, dz: number, s
     return next >= BODY_DISTANCE || next >= pd
   }
   if (free(e.x + mx, e.z + mz)) {
-    e.x += mx
-    e.z += mz
+    e.x = normalizeZero(e.x + mx)
+    e.z = normalizeZero(e.z + mz)
   } else if (free(e.x + mx, e.z)) {
-    e.x += mx
+    e.x = normalizeZero(e.x + mx)
   } else if (free(e.x, e.z + mz)) {
-    e.z += mz
+    e.z = normalizeZero(e.z + mz)
   }
   return e.x !== beforeX || e.z !== beforeZ
 }
@@ -910,7 +915,7 @@ function shootBolt(world: FPS, ctx: Context, e: Enemy): void {
   }
   const speed = e.kind === 'heavy' ? 15 : 13
   b.x = from.x; b.y = from.y; b.z = from.z
-  b.vx = dx / len * speed; b.vy = dy / len * speed; b.vz = dz / len * speed
+  b.vx = normalizeZero(dx / len * speed); b.vy = normalizeZero(dy / len * speed); b.vz = normalizeZero(dz / len * speed)
   b.life = 180
   b.damage = e.kind === 'heavy' ? 11 : 9
   b.color = e.kind === 'heavy' ? '#c58cff' : '#ff6b4a'
@@ -943,7 +948,7 @@ function updateEnemies(world: FPS, ctx: Context): void {
       if (distance(e, target) < 0.3) e.patrolBack = !e.patrolBack
       const dx = target.x - e.x, dz = target.z - e.z
       moved = enemyMove(world, ctx, e, dx, dz, spec.speed * 0.4)
-      if (moved) e.yaw = Math.atan2(-dx, -dz)
+      if (moved) e.yaw = normalizeZero(Math.atan2(-dx, -dz))
     } else {
       const melee = e.kind === 'rusher'
       const range = melee ? 1.45 : e.kind === 'heavy' ? 12 : 10
@@ -996,18 +1001,18 @@ function updateEnemies(world: FPS, ctx: Context): void {
     }
 
     const swing = moved ? Math.sin(e.age * (e.kind === 'rusher' ? 0.25 : 0.17)) * 0.45 : 0
-    e.parts.legL.pitch = swing
-    e.parts.legR.pitch = -swing
+    e.parts.legL.pitch = normalizeZero(swing)
+    e.parts.legR.pitch = normalizeZero(-swing)
     if (e.kind === 'rusher') {
-      e.parts.armL.pitch = e.windup > 0 ? 1.5 : -swing
-      e.parts.armR.pitch = e.windup > 0 ? 1.5 : swing
+      e.parts.armL.pitch = e.windup > 0 ? 1.5 : normalizeZero(-swing)
+      e.parts.armR.pitch = e.windup > 0 ? 1.5 : normalizeZero(swing)
     } else {
       e.parts.armL.pitch = 1.25
       e.parts.armR.pitch = 1.25
     }
     for (const arm of [e.parts.armL, e.parts.armR]) {
       arm.y = 1.58 - Math.cos(arm.pitch) * 0.3
-      arm.z = -Math.sin(arm.pitch) * 0.3
+      arm.z = normalizeZero(-Math.sin(arm.pitch) * 0.3)
     }
     e.parts.chest.emissive = e.flash > 0 ? '#ffffff' : '#000000'
     e.parts.chest.emissiveIntensity = e.flash > 0 ? 0.65 : 1
@@ -1036,7 +1041,7 @@ function updateBolts(world: FPS, ctx: Context): void {
       b.visible = false
       effect(world, wall.point, b.color, 2, ctx)
     } else {
-      b.x += dx; b.y += dy; b.z += dz
+      b.x = normalizeZero(b.x + dx); b.y = normalizeZero(b.y + dy); b.z = normalizeZero(b.z + dz)
       b.life--
       if (b.life <= 0) b.visible = false
     }
@@ -1091,7 +1096,7 @@ function spawnEnemy(world: FPS, ctx: Context, kind: EnemyKind): boolean {
   e.navX = 0; e.navZ = 0
   e.cooldown = 75; e.windup = 0; e.flash = 0; e.age = 0; e.sees = false
   e.burst = kind === 'heavy' ? 2 : 0
-  e.yaw = Math.atan2(-(world.player.x - e.x), -(world.player.z - e.z))
+  e.yaw = normalizeZero(Math.atan2(-(world.player.x - e.x), -(world.player.z - e.z)))
   const parts = e.parts
   for (const part of [parts.chest, parts.armL, parts.armR, parts.shoulderL, parts.shoulderR]) part.color = spec.color
   parts.chest.emissive = '#000000'
@@ -1192,10 +1197,10 @@ function updateEffects(world: FPS, ctx: Context): void {
       s.visible = false
       continue
     }
-    s.vy -= GRAVITY * ctx.dt
-    s.x += s.vx * ctx.dt
-    s.y += s.vy * ctx.dt
-    s.z += s.vz * ctx.dt
+    s.vy = normalizeZero(s.vy - GRAVITY * ctx.dt)
+    s.x = normalizeZero(s.x + s.vx * ctx.dt)
+    s.y = normalizeZero(s.y + s.vy * ctx.dt)
+    s.z = normalizeZero(s.z + s.vz * ctx.dt)
     if (s.y < 0.04) {
       s.y = 0.04
       s.vy = 0
@@ -1232,10 +1237,10 @@ function hud(world: FPS): void {
     const screen = worldToScreen(world.camera, { x: e.x, y: e.y + 2.15, z: e.z })
     bar.visible = playing && e.visible && e.sees && screen !== null && Math.abs(screen.x) < 1.85 && screen.y < 1.05 && screen.y > -1
     if (screen !== null) {
-      bar.x = screen.x
-      bar.y = screen.y
+      bar.x = normalizeZero(screen.x)
+      bar.y = normalizeZero(screen.y)
       bar.parts.fill.w = Math.max(0.001, 0.22 * e.health / e.maxHealth)
-      bar.parts.fill.x = -0.11 + bar.parts.fill.w / 2
+      bar.parts.fill.x = normalizeZero(-0.11 + bar.parts.fill.w / 2)
     }
   }
   world.mapPlayer.x = 1.62 + p.x * 0.018
@@ -1244,7 +1249,7 @@ function hud(world: FPS): void {
   world.healthText.text = `HEALTH ${Math.ceil(p.health)}`
   const fraction = p.health / 100
   world.healthBar.w = Math.max(0.001, 0.86 * fraction)
-  world.healthBar.x = -1.86 + world.healthBar.w / 2
+  world.healthBar.x = normalizeZero(-1.86 + world.healthBar.w / 2)
   world.healthBar.color = p.health > 50 ? '#55e6a5' : p.health > 25 ? ACCENT : '#ff5b55'
   const current = ammo(world)
   world.ammoText.text = `${current.loaded} / ${current.reserve}`
@@ -1265,13 +1270,13 @@ function hud(world: FPS): void {
   world.crosshair.visible = playing
   const gap = 0.045 + a.recoil * 0.035 - a.aim * 0.018 + (a.current === 'shotgun' ? 0.025 : 0)
   world.crosshair.parts.top.y = gap
-  world.crosshair.parts.bottom.y = -gap
-  world.crosshair.parts.left.x = -gap
+  world.crosshair.parts.bottom.y = normalizeZero(-gap)
+  world.crosshair.parts.left.x = normalizeZero(-gap)
   world.crosshair.parts.right.x = gap
   world.hitMarker.visible = playing && m.hitMarker > 0
   world.damageDirection.visible = playing && m.hurt > 0
-  world.damageDirection.x = -Math.sin(m.hurtAngle) * 0.35
-  world.damageDirection.y = Math.cos(m.hurtAngle) * 0.35
+  world.damageDirection.x = normalizeZero(-Math.sin(m.hurtAngle) * 0.35)
+  world.damageDirection.y = normalizeZero(Math.cos(m.hurtAngle) * 0.35)
   world.damageDirection.angle = m.hurtAngle
   for (const edge of [world.damageTop, world.damageBottom, world.damageLeft, world.damageRight]) {
     edge.visible = playing && m.hurt > 0

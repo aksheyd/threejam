@@ -522,3 +522,52 @@ test('sliding along either side wall cannot carry the player into or through an 
     assert.ok(h.w.player.z > before + 0.5)
   }
 })
+
+test('stored game values use positive zero, including the damage indicator and enemy animations', () => {
+  const h = harness()
+  const check = (label: string): void => {
+    const visit = (value: unknown, path: string): void => {
+      if (typeof value === 'number') {
+        assert.equal(Object.is(value, -0), false, `${label}: ${path} is -0`)
+      } else if (value !== null && typeof value === 'object') {
+        for (const [key, child] of Object.entries(value)) visit(child, `${path}.${key}`)
+      }
+    }
+    visit(h.s.state(), 'state')
+  }
+  check('start')
+
+  for (const angle of [0, Math.PI / 2, Math.PI, -Math.PI / 2, -Math.PI]) {
+    h.edit((w) => {
+      w.match.hurtAngle = angle
+      placeEnemy(w, 0, 0, 10, 'rusher')
+      w.player.x = 0
+      w.player.z = 14
+      w.player.yaw = 0
+    })
+    assert.equal(Object.is(h.w.damageDirection.x, -0), false)
+    if (angle === 0) assert.equal(h.w.damageDirection.x, 0)
+    check(`damage angle ${angle}`)
+    for (const key of ['W', 'S', 'A', 'D'] as const) {
+      h.step(2, [key])
+      check(`moving ${key}`)
+    }
+    h.step(2)
+    check('stopped')
+  }
+
+  h.edit((w) => {
+    w.player.x = 0
+    w.player.z = 14
+    w.player.yaw = 0
+    placeEnemy(w, 0, 0, 10, 'rusher')
+    w.enemies[0].health = 1
+  })
+  shoot(h)
+  assert.equal(h.w.enemies[0].visible, false)
+  check('killing shot')
+  for (let i = 0; i < 30; i++) {
+    h.step()
+    check(`ragdoll tick ${i}`)
+  }
+})
