@@ -2,7 +2,9 @@
 
 Every release of [`threejam`](https://www.npmjs.com/package/threejam), newest first. Until 1.0, a release can break a game or a script that worked with the one before, and each one that does says how under Breaking changes.
 
-## Unreleased
+## [0.0.8](https://github.com/aksheyd/threejam/compare/v0.0.7...v0.0.8) - 2026-12-26
+
+ThreeJam is now an engine for 2D and 3D games, with deterministic 3D physics, joints, ragdolls, animated GLB models, and first-person controls. Outpost, Ragdoll, and Beacon are new 3D games, and Skyhop now uses the engine's physics. From [#60](https://github.com/aksheyd/threejam/pull/60).
 
 ### Breaking changes
 

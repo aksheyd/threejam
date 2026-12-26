@@ -44,7 +44,7 @@ body:
     attributes:
       label: ThreeJam version
       description: What `npx threejam --version` prints.
-      placeholder: 0.0.7
+      placeholder: 0.0.8
     validations:
       required: true
   - type: input
