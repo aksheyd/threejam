@@ -842,3 +842,19 @@ test('a browser game that replaces built-ins still records its metrics', { skip:
     rmSync(dir, { recursive: true, force: true })
   }
 })
+
+test('metrics refuse a merged report whose sums overflow and keep what they had', () => {
+  const collector = startMetrics()
+  const stage = { source: 'sandbox', stage: 'simulation', count: 1, failures: 0, totalMs: 1e308, minMs: 1, maxMs: 1, heap: null, rss: null } as const
+  assert.equal(collector.merge({ version: 1, stages: [stage] }, 'sandbox'), true)
+  const before = collector.snapshot()
+  const physics = { ...stage, stage: 'physics', totalMs: 1 } as const
+  assert.equal(collector.merge({ version: 1, stages: [physics, stage] }, 'sandbox'), false)
+  assert.deepEqual(collector.snapshot(), before)
+  assert.equal(collector.merge({ version: 1, stages: [{ ...stage, count: Number.MAX_SAFE_INTEGER, totalMs: 0 }] }, 'sandbox'), false)
+  assert.deepEqual(collector.snapshot(), before)
+  const memory = { ...stage, stage: 'startup', totalMs: 1, heap: { peakBytes: 1, deltaBytes: 1e308, lastBytes: 1 } } as const
+  assert.equal(collector.merge({ version: 1, stages: [memory] }, 'sandbox'), true)
+  assert.equal(collector.merge({ version: 1, stages: [memory] }, 'sandbox'), false)
+  assert.ok(parseMetrics(collector.snapshot()))
+})

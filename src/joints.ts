@@ -123,7 +123,14 @@ function across(x: number, y: number, z: number): Vec {
 function normalize(v: Vec): Vec | undefined {
   const len = Math.sqrt(v[0] * v[0] + v[1] * v[1] + v[2] * v[2])
   if (len < 1e-9) return undefined
-  return [v[0] / len, v[1] / len, v[2] / len]
+  if (Number.isFinite(len)) return [v[0] / len, v[1] / len, v[2] / len]
+  const most = Math.max(Math.abs(v[0]), Math.abs(v[1]), Math.abs(v[2]))
+  if (!Number.isFinite(most)) return undefined
+  const x = v[0] / most
+  const y = v[1] / most
+  const z = v[2] / most
+  const scaled = Math.sqrt(x * x + y * y + z * z)
+  return [x / scaled, y / scaled, z / scaled]
 }
 
 function mulQ(a: Q, b: Q): Q {
@@ -309,6 +316,14 @@ function blockK(j: Joint, rA: Vec, rB: Vec, k: number[]): void {
 
 // Inverts the block on the axes that can move; axes that cannot move get no impulse.
 function invertBlock(k: readonly number[], out: number[]): boolean {
+  // Heavy bodies have very small inverse masses; scale such a block so its axes still count as free.
+  const largest = Math.max(k[0], k[4], k[8])
+  const factor = largest > 0 && largest < 1e-6 ? 1 / largest : 1
+  if (factor !== 1) {
+    if (!invertBlock(k.map((v) => v * factor), out)) return false
+    for (let i = 0; i < 9; i++) out[i] *= factor
+    return out.every((v) => Number.isFinite(v))
+  }
   const free = [k[0] > 1e-12, k[4] > 1e-12, k[8] > 1e-12]
   const m = k.slice()
   for (let i = 0; i < 3; i++) {
@@ -363,11 +378,16 @@ export function prepare(j: Joint): Rows {
   return { p, invK: invertBlock(K, invK) ? invK : undefined }
 }
 
+// A rigid distance joint of length zero holds its two anchors at one point, in every direction.
+export function holdsPoint(j: Joint): boolean {
+  return j.init.kind === 'distance' && j.min === 0 && j.max === 0 && (j.init.stiffness ?? 1) === 1
+}
+
 // Warm starts the joint's cached impulses.
 export function warmStart(j: Joint, rows: Rows): void {
   const c = j.cache
   const { rA, rB } = rows.p
-  if (j.init.kind === 'distance') {
+  if (j.init.kind === 'distance' && !holdsPoint(j)) {
     if (c[0] !== 0) impulsePair(j, rA, rB, c[0] * c[9], c[0] * c[10], c[0] * c[11])
   } else if (c[0] !== 0 || c[1] !== 0 || c[2] !== 0) impulsePair(j, rA, rB, c[0], c[1], c[2])
   const [ax, ay, az] = angularCache(j)
@@ -394,7 +414,7 @@ function angularRow(j: Joint, slot: number, nx: number, ny: number, nz: number, 
   j.axes[slot * 3] = nx
   j.axes[slot * 3 + 1] = ny
   j.axes[slot * 3 + 2] = nz
-  if (k <= 1e-12) {
+  if (!(k > 0)) {
     j.cache[index] = 0
     return
   }
@@ -414,12 +434,12 @@ export function solveVelocity(j: Joint, rows: Rows, dt: number): void {
   const init = j.init
   const { rA, rB, pA, pB } = rows.p
   const inf = Number.POSITIVE_INFINITY
-  if (init.kind === 'distance') {
+  if (init.kind === 'distance' && !holdsPoint(j)) {
     const d = vec(pA[0] - pB[0], pA[1] - pB[1], pA[2] - pB[2])
     const len = Math.sqrt(d[0] * d[0] + d[1] * d[1] + d[2] * d[2])
     const n = len > 1e-9 ? vec(d[0] / len, d[1] / len, d[2] / len) : vec(1, 0, 0)
     const k = effective(j.a, n[0], n[1], n[2], rA[0], rA[1], rA[2]) + (j.b === undefined ? 0 : effective(j.b, n[0], n[1], n[2], rB[0], rB[1], rB[2]))
-    if (k <= 1e-12) return
+    if (!(k > 0)) return
     const a = velocityA(j, rA)
     const b = velocityB(j, rB)
     const c = (a[0] - b[0]) * n[0] + (a[1] - b[1]) * n[1] + (a[2] - b[2]) * n[2]
@@ -532,7 +552,7 @@ export function solveVelocity(j: Joint, rows: Rows, dt: number): void {
   for (let axis = 0; axis < 3; axis++) {
     const n: Vec = [axis === 0 ? 1 : 0, axis === 1 ? 1 : 0, axis === 2 ? 1 : 0]
     const k = effective(j.a, n[0], n[1], n[2], rA[0], rA[1], rA[2]) + (j.b === undefined ? 0 : effective(j.b, n[0], n[1], n[2], rB[0], rB[1], rB[2]))
-    if (k <= 1e-12) continue
+    if (!(k > 0)) continue
     const u = velocityA(j, rA)
     const w = velocityB(j, rB)
     const d = (u[0] - w[0]) * n[0] + (u[1] - w[1]) * n[1] + (u[2] - w[2]) * n[2]
@@ -549,7 +569,7 @@ function limitRow(j: Joint, slot: number, n: Vec, value: number, lo: number, hi:
   j.axes[slot * 3 + 1] = n[1]
   j.axes[slot * 3 + 2] = n[2]
   const index = 3 + slot
-  if (k <= 1e-12) {
+  if (!(k > 0)) {
     j.cache[index] = 0
     return
   }
@@ -583,7 +603,7 @@ function motorRow(j: Joint, n: Vec, speed: number, most: number): void {
   j.axes[15] = n[0]
   j.axes[16] = n[1]
   j.axes[17] = n[2]
-  if (k <= 1e-12 || most <= 0) {
+  if (!(k > 0) || most <= 0) {
     j.cache[8] = 0
     return
   }
@@ -631,7 +651,7 @@ export function solvePosition(j: Joint, bias: number, maxMove: number, turn: (b:
       const n: Vec = [axis === 0 ? 1 : 0, axis === 1 ? 1 : 0, axis === 2 ? 1 : 0]
       const err = clampAngle(w[0] * n[0] + w[1] * n[1] + w[2] * n[2]) * bias
       const k = angularEffective(j.a, n[0], n[1], n[2]) + (j.b === undefined ? 0 : angularEffective(j.b, n[0], n[1], n[2]))
-      if (k <= 1e-12 || err === 0) continue
+      if (!(k > 0) || err === 0) continue
       const lambda = err / k
       turnBy(j.a, n[0] * lambda, n[1] * lambda, n[2] * lambda, turn)
       turnBy(j.b, 0 - n[0] * lambda, 0 - n[1] * lambda, 0 - n[2] * lambda, turn)
@@ -648,7 +668,7 @@ export function solvePosition(j: Joint, bias: number, maxMove: number, turn: (b:
     for (const n of [s, t]) {
       const err = clampAngle(ex * n[0] + ey * n[1] + ez * n[2]) * bias
       const k = angularEffective(j.a, n[0], n[1], n[2]) + (j.b === undefined ? 0 : angularEffective(j.b, n[0], n[1], n[2]))
-      if (k <= 1e-12 || err === 0) continue
+      if (!(k > 0) || err === 0) continue
       const lambda = err / k
       turnBy(j.a, n[0] * lambda, n[1] * lambda, n[2] * lambda, turn)
       turnBy(j.b, 0 - n[0] * lambda, 0 - n[1] * lambda, 0 - n[2] * lambda, turn)
@@ -676,7 +696,7 @@ export function solvePosition(j: Joint, bias: number, maxMove: number, turn: (b:
   let ex = pA[0] - pB[0]
   let ey = pA[1] - pB[1]
   let ez = pA[2] - pB[2]
-  if (init.kind === 'distance') {
+  if (init.kind === 'distance' && !holdsPoint(j)) {
     const len = Math.sqrt(ex * ex + ey * ey + ez * ez)
     const n = len > 1e-9 ? vec(ex / len, ey / len, ez / len) : vec(1, 0, 0)
     const err = len > j.max ? j.max - len : len < j.min ? j.min - len : 0
@@ -684,7 +704,7 @@ export function solvePosition(j: Joint, bias: number, maxMove: number, turn: (b:
     const soft = bias
     const c = Math.max(0 - maxMove, Math.min(maxMove, err * soft))
     const k = effective(j.a, n[0], n[1], n[2], rA[0], rA[1], rA[2]) + (j.b === undefined ? 0 : effective(j.b, n[0], n[1], n[2], rB[0], rB[1], rB[2]))
-    if (k <= 1e-12) return
+    if (!(k > 0)) return
     const lambda = c / k
     moveBy(j.a, n[0] * lambda, n[1] * lambda, n[2] * lambda, rA, turn)
     moveBy(j.b, 0 - n[0] * lambda, 0 - n[1] * lambda, 0 - n[2] * lambda, rB, turn)
@@ -714,7 +734,7 @@ export function solvePosition(j: Joint, bias: number, maxMove: number, turn: (b:
     const n: Vec = [axis === 0 ? 1 : 0, axis === 1 ? 1 : 0, axis === 2 ? 1 : 0]
     const err = ex * n[0] + ey * n[1] + ez * n[2]
     const k = effective(j.a, n[0], n[1], n[2], rA[0], rA[1], rA[2]) + (j.b === undefined ? 0 : effective(j.b, n[0], n[1], n[2], rB[0], rB[1], rB[2]))
-    if (k <= 1e-12) continue
+    if (!(k > 0)) continue
     const lambda = err / k
     moveBy(j.a, n[0] * lambda, n[1] * lambda, n[2] * lambda, rA, turn)
     moveBy(j.b, 0 - n[0] * lambda, 0 - n[1] * lambda, 0 - n[2] * lambda, rB, turn)
@@ -723,7 +743,7 @@ export function solvePosition(j: Joint, bias: number, maxMove: number, turn: (b:
 
 function positionTurn(j: Joint, n: Vec, err: number, turn: (b: Body, x: number, y: number, z: number) => void): void {
   const k = angularEffective(j.a, n[0], n[1], n[2]) + (j.b === undefined ? 0 : angularEffective(j.b, n[0], n[1], n[2]))
-  if (k <= 1e-12 || err === 0) return
+  if (!(k > 0) || err === 0) return
   const lambda = err / k
   turnBy(j.a, n[0] * lambda, n[1] * lambda, n[2] * lambda, turn)
   turnBy(j.b, 0 - n[0] * lambda, 0 - n[1] * lambda, 0 - n[2] * lambda, turn)

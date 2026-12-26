@@ -712,3 +712,38 @@ export function convexHit(a: WorldShape, b: WorldShape): Hit | null {
   const nz = closest[2] / dist
   return { nx, ny, nz, px: bx + nx * rb, py: by + ny * rb, pz: bz + nz * rb, depth: margin - dist }
 }
+
+// A lower bound on the distance between two convex shapes: 0 when they touch or overlap. When given, normal receives the unit direction from b to a along which that separation holds.
+export function convexGap(a: WorldShape, b: WorldShape, normal?: [number, number, number]): number {
+  const size = Math.max(sizeOf(a), sizeOf(b), 1e-6)
+  let dx = a.cx - b.cx
+  let dy = a.cy - b.cy
+  let dz = a.cz - b.cz
+  if (dx * dx + dy * dy + dz * dz === 0) {
+    dx = 0
+    dy = 1
+    dz = 0
+  }
+  const simplex: Vertex[] = [support(a, b, dx, dy, dz)]
+  const weights = [1, 0, 0, 0]
+  const closest: Vec = [simplex[0].x, simplex[0].y, simplex[0].z]
+  const tol = 1e-10 * size
+  let lower = 0
+  for (let iter = 0; iter <= GJK_LIMIT; iter++) {
+    const distSq = closest[0] * closest[0] + closest[1] * closest[1] + closest[2] * closest[2]
+    if (distSq <= tol * tol) return 0
+    const dist = Math.sqrt(distSq)
+    const v = support(a, b, 0 - closest[0], 0 - closest[1], 0 - closest[2])
+    const projection = (closest[0] * v.x + closest[1] * v.y + closest[2] * v.z) / dist
+    if (normal !== undefined && projection > lower) {
+      normal[0] = closest[0] / dist
+      normal[1] = closest[1] / dist
+      normal[2] = closest[2] / dist
+    }
+    lower = Math.max(lower, projection)
+    if (dist - projection <= tol || !distinct(simplex, v, tol * 0.1)) break
+    simplex.push(v)
+    solveSimplex(simplex, weights, closest)
+  }
+  return Math.max(0, lower - marginOf(a) - marginOf(b))
+}

@@ -520,6 +520,7 @@ export interface Context {
   sweep(shape: QueryShape, displacement: Point3, options?: QueryOptions): SweepHit | null
   slide(shape: QueryShape, displacement: Point3, options?: SlideOptions): SlideResult
   moveAndSlide(entity: EntityRef, displacement: Point3, options?: SlideOptions): SlideResult
+  // The hit's distance runs along the camera's ray from ray(camera, point); an orthographic hit behind the camera has a negative distance.
   pick(point?: Point, options?: PickOptions): RaycastHit | null
   modelInfo(name: string): ModelInfo
 }

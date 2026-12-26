@@ -379,12 +379,15 @@ export function drawableOf(entity: Stored): Drawable | undefined {
   }
 }
 
+export function cameraOf(entity: Stored): Eye {
+  const { x, y, z, angle, yaw, pitch, lens, fov, zoom, near, far } = entity.engine
+  return { name: entity.name, x, y, z, angle, yaw, pitch, lens, fov, zoom, near: lens === 'orthographic' && near === 0.05 ? -1000 : near, far }
+}
+
 // The first visible camera draws the frame, so a game switches cameras with visible.
 export function eyeOf(all: readonly Stored[]): Eye {
   const entity = all.find(({ kind, engine }) => kind === 'camera' && engine.visible)
-  if (entity === undefined) return DEFAULT_EYE
-  const { x, y, z, angle, yaw, pitch, lens, fov, zoom, near, far } = entity.engine
-  return { name: entity.name, x, y, z, angle, yaw, pitch, lens, fov, zoom, near: lens === 'orthographic' && near === 0.05 ? -1000 : near, far }
+  return entity === undefined ? DEFAULT_EYE : cameraOf(entity)
 }
 
 export function lightsOf(all: readonly Stored[]): Light[] {

@@ -308,3 +308,24 @@ test('a rotation-locked body joined to a moving kinematic body follows it', () =
   assert.ok(Math.abs(r.rider.x - r.mover.x) < 0.05, `rider ${r.rider.x} mover ${r.mover.x}`)
   assert.ok(Math.abs(r.rider.vx - 1.8) < 0.1, `rider vx ${r.rider.vx}`)
 })
+
+test('a rigid distance joint of length zero holds its anchors together while the body turns', () => {
+  const game = defineGame({
+    entities: { b: box(1, 2, 0) },
+    joints: { d: { kind: 'distance', a: 'b', anchor: { x: 0.5, y: 2, z: 0 } } },
+    update() {},
+  })
+  const session = new Session(game, { seed: 0 })
+  session.start()
+  let worst = 0
+  for (let tick = 0; tick < 300; tick++) {
+    session.step([])
+    const b = session.world.b
+    const angle = b.angle
+    // The anchor is half a unit to the left of the body's center in the body's own frame.
+    const x = b.x - 0.5 * Math.cos(angle)
+    const y = b.y - 0.5 * Math.sin(angle)
+    worst = Math.max(worst, Math.hypot(x - 0.5, y - 2, b.z))
+  }
+  assert.ok(worst < 0.01, `anchors came ${worst} apart`)
+})

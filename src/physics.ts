@@ -1,12 +1,12 @@
 // Deterministic 3D rigid body physics, collision detection, raycasting, sweep, slide, and screen picking.
 import { applyImpulse, effective, mulM3, pointVelocity, worldInertia, type Body } from './body.ts'
-import { eyeOf, isOpen, storedOf, type Stored } from './entities.ts'
-import { MAX_JOINTS, capture, jointProblem, measure, moveBy, newJoint, prepare, solvePosition, solveVelocity, warmStart, type Joint } from './joints.ts'
+import { eyeOf, isOpen, storedOf, type Stored, cameraOf } from './entities.ts'
+import { MAX_JOINTS, capture, jointProblem, measure, moveBy, newJoint, prepare, solvePosition, solveVelocity, warmStart, type Joint, holdsPoint } from './joints.ts'
 import { manifoldOf, type ContactPoint, type Manifold as ManifoldShape } from './manifold.ts'
 import { asin, atan2, cos, sin } from './math.ts'
 import { GameError, UsageError, show } from './errors.ts'
 import type { Models } from './glb.ts'
-import { convexHit, type Aabb, type BoxShape, type CapsuleShape, type CylinderShape, type SphereShape, type WorldShape } from './gjk.ts'
+import { convexGap, convexHit, type Aabb, type BoxShape, type CapsuleShape, type CylinderShape, type SphereShape, type WorldShape } from './gjk.ts'
 import { matrixOf, matrixOfQuat, quatOf, ray, type Mat3 } from './space.ts'
 import type {
   ContactEvent,
@@ -519,9 +519,12 @@ export class PhysicsWorld {
   readonly #hasPhysics: boolean
 
   readonly #bodies = new Map<Stored, BodyState>()
+  #linearBroadSkip = 0
+  readonly #broad: BroadPhase = { order: [], starts: [], ends: [], fixed: [], pairs: [] }
   readonly #warm = new Map<string, WarmCache>()
   #slept = new Map<string, ContactEvent>()
   readonly #torques = new Map<Stored, [number, number, number]>()
+  readonly #queuedLives = new Map<Stored, number>()
   readonly #jointList: Joint<BodyState>[]
   readonly #jointStates: JointStates
   readonly #jointBias: number
@@ -689,22 +692,26 @@ export class PhysicsWorld {
     const entity = this.#resolveBody(ref, 'applyForce')
     const f = checkVec3(force, 'force')
     const p = at === undefined ? undefined : checkVec3(at, 'at')
+    this.#dropPreviousLife(entity)
     const cur = this.#forces.get(entity)
-    if (cur) {
-      cur[0] += f.x
-      cur[1] += f.y
-      cur[2] += f.z
-    } else {
-      this.#forces.set(entity, [f.x, f.y, f.z])
-    }
+    const next: [number, number, number] = cur ? [cur[0] + f.x, cur[1] + f.y, cur[2] + f.z] : [f.x, f.y, f.z]
+    if (!next.every(Number.isFinite)) throw new GameError(`applyForce would give entity "${entity.name}" a force that isn't finite`)
+    let torque: [number, number, number] | undefined
     if (p !== undefined && entity.engine.rigidbody === 'dynamic' && !entity.engine.lockRotation) {
       const body = this.#bodyOf(entity)
       this.#sync(body, false)
       const rx = p.x - body.cx
       const ry = p.y - body.cy
       const rz = p.z - body.cz
-      this.#addTorque(entity, ry * f.z - rz * f.y, rz * f.x - rx * f.z, rx * f.y - ry * f.x)
+      torque = [ry * f.z - rz * f.y, rz * f.x - rx * f.z, rx * f.y - ry * f.x]
+      const old = this.#torques.get(entity)
+      if (!torque.every((v, i) => Number.isFinite(old ? old[i] + v : v))) {
+        throw new GameError(`applyForce would give entity "${entity.name}" a torque that isn't finite`)
+      }
     }
+    this.#forces.set(entity, next)
+    this.#queuedLives.set(entity, entity.spawns.count)
+    if (torque !== undefined) this.#addTorque(entity, torque[0], torque[1], torque[2])
     this.#wakeEntity(entity)
   }
 
@@ -717,13 +724,21 @@ export class PhysicsWorld {
   }
 
   #addTorque(entity: Stored, x: number, y: number, z: number): void {
+    this.#dropPreviousLife(entity)
     const cur = this.#torques.get(entity)
-    if (cur) {
-      cur[0] += x
-      cur[1] += y
-      cur[2] += z
-    } else {
-      this.#torques.set(entity, [x, y, z])
+    const next: [number, number, number] = cur ? [cur[0] + x, cur[1] + y, cur[2] + z] : [x, y, z]
+    if (!next.every(Number.isFinite)) throw new GameError(`entity "${entity.name}" would get a torque that isn't finite`)
+    this.#torques.set(entity, next)
+    this.#queuedLives.set(entity, entity.spawns.count)
+  }
+
+  #dropPreviousLife(entity: Stored): void {
+    const life = this.#queuedLives.get(entity)
+    if (life === undefined) return
+    if (life !== entity.spawns.count) {
+      this.#forces.delete(entity)
+      this.#torques.delete(entity)
+      this.#queuedLives.delete(entity)
     }
   }
 
@@ -739,24 +754,36 @@ export class PhysicsWorld {
     const e = entity.engine
     if (e.rigidbody !== 'dynamic') return
     const invMass = 1 / e.mass
-    if (!e.lockPositionX) e.vx += j.x * invMass
-    if (!e.lockPositionY) e.vy += j.y * invMass
-    if (!e.lockPositionZ) e.vz += j.z * invMass
-    this.#wakeEntity(entity)
-    if (p === undefined || e.lockRotation) return
+    const vx = e.lockPositionX ? e.vx : e.vx + j.x * invMass
+    const vy = e.lockPositionY ? e.vy : e.vy + j.y * invMass
+    const vz = e.lockPositionZ ? e.vz : e.vz + j.z * invMass
+    const refuse = (): never => {
+      throw new GameError(`applyImpulse would give entity "${entity.name}" a velocity that isn't finite`)
+    }
+    if (!Number.isFinite(vx) || !Number.isFinite(vy) || !Number.isFinite(vz)) refuse()
+    if (p === undefined || e.lockRotation) {
+      e.vx = vx
+      e.vy = vy
+      e.vz = vz
+      this.#wakeEntity(entity)
+      return
+    }
     const body = this.#bodyOf(entity)
     this.#sync(body, false)
-    body.vx = e.vx
-    body.vy = e.vy
-    body.vz = e.vz
     const rx = p.x - body.cx
     const ry = p.y - body.cy
     const rz = p.z - body.cz
     const tx = ry * j.z - rz * j.y
     const ty = rz * j.x - rx * j.z
     const tz = rx * j.y - ry * j.x
-    if (tx === 0 && ty === 0 && tz === 0) return
-    const dw = mulM3(body.invI, tx, ty, tz, [0, 0, 0])
+    const spins = !(tx === 0 && ty === 0 && tz === 0)
+    const dw = spins ? mulM3(body.invI, tx, ty, tz, [0, 0, 0]) : [0, 0, 0]
+    if (spins && ![body.wx + dw[0], body.wy + dw[1], body.wz + dw[2]].every(Number.isFinite)) refuse()
+    e.vx = body.vx = vx
+    e.vy = body.vy = vy
+    e.vz = body.vz = vz
+    this.#wakeEntity(entity)
+    if (!spins) return
     body.wx += dw[0]
     body.wy += dw[1]
     body.wz += dw[2]
@@ -787,14 +814,17 @@ export class PhysicsWorld {
       if (rider.owner !== undefined || !rider.hasPhysics || !rider.engine.visible) continue
       const e = rider.engine
       if (e.rigidbody === 'dynamic' && e.lockRotation && e.grounded && e.groundedOn === platform.name) {
-        e.x += dx
-        e.y += dy
-        e.z += dz
+        const x = e.lockPositionX ? 0 : dx
+        const y = e.lockPositionY ? 0 : dy
+        const z = e.lockPositionZ ? 0 : dz
+        e.x += x
+        e.y += y
+        e.z += z
         if (!linear) {
           const b = this.#bodyOf(rider)
-          b.cx += dx
-          b.cy += dy
-          b.cz += dz
+          b.cx += x
+          b.cy += y
+          b.cz += z
           b.carried = true
         }
       }
@@ -834,13 +864,75 @@ export class PhysicsWorld {
       bodies.push({ entity, shape: shapeOfEntity(entity, this.#models) })
     }
 
+    // Bodies move as the linear solver corrects them. Pairs with a body that moved since the broad phase are checked again.
+    const large = bodies.length >= 32
+    // After a step in which many bodies moved, check every pair for a few steps before trying the broad phase again.
+    const skipBroad = this.#linearBroadSkip > 0
+    if (skipBroad) this.#linearBroadSkip--
+    const broadBodies = large ? bodies.map((b) => ({ entity: b.entity, dynamic: b.entity.engine.rigidbody === 'dynamic' })) : []
+    const moved = large ? new Array<boolean>(bodies.length).fill(false) : []
+    const movedList: number[] = []
+    const merged: number[] = []
+    let near: number[][] | undefined
+    let useBroad = large && !skipBroad
+    let stale = true
+    let builds = 0
+    const move = (index: number): void => {
+      if (!useBroad || moved[index]) return
+      moved[index] = true
+      let at = movedList.length
+      while (at > 0 && movedList[at - 1] > index) at--
+      movedList.splice(at, 0, index)
+      stale = true
+    }
+
     // Iterative solver for solid pairs.
     for (let iter = 0; iter < SOLVER_ITERATIONS; iter++) {
+      let rebuild = stale
       for (let i = 0; i < bodies.length; i++) {
         const aSnap = bodies[i]
         const ea = aSnap.entity.engine
         if (ea.trigger) continue
+        if (useBroad && stale && (rebuild || movedList.length > 8)) {
+          // A world where many bodies keep moving costs less to check pair by pair.
+          if (builds++ >= SOLVER_ITERATIONS) {
+            near = undefined
+            this.#linearBroadSkip = 15
+          } else {
+            near = overlappingPairs(bodies.map((b) => (b.entity.engine.trigger ? undefined : b.shape)), broadBodies, this.#broad, 'linear')
+          }
+          for (const index of movedList) moved[index] = false
+          movedList.length = 0
+          stale = false
+          if (near === undefined) useBroad = false
+          rebuild = false
+        }
+        let candidates: readonly number[] | undefined
+        if (near !== undefined && !moved[i]) {
+          candidates = near[i]
+          if (movedList.length > 0) {
+            merged.length = 0
+            let p = 0
+            let q = 0
+            while (q < movedList.length && movedList[q] <= i) q++
+            while (p < candidates.length || q < movedList.length) {
+              const x = p < candidates.length ? candidates[p] : Number.POSITIVE_INFINITY
+              const y = q < movedList.length ? movedList[q] : Number.POSITIVE_INFINITY
+              const next = x < y ? x : y
+              merged.push(next)
+              if (x === next) p++
+              if (y === next) q++
+            }
+            candidates = merged
+          }
+        }
+        let k = 0
         for (let j = i + 1; j < bodies.length; j++) {
+          if (candidates !== undefined) {
+            while (k < candidates.length && candidates[k] < j) k++
+            if (k === candidates.length) break
+            j = candidates[k++]
+          }
           const bSnap = bodies[j]
           const eb = bSnap.entity.engine
           if (eb.trigger) continue
@@ -866,12 +958,15 @@ export class PhysicsWorld {
               if (!ea.lockPositionY) ea.y += m.ny * corr * invA
               if (!ea.lockPositionZ) ea.z += m.nz * corr * invA
               bodies[i] = { entity: aSnap.entity, shape: shapeOfEntity(aSnap.entity, this.#models) }
+              move(i)
+              candidates = undefined
             }
             if (bDyn) {
               if (!eb.lockPositionX) eb.x -= m.nx * corr * invB
               if (!eb.lockPositionY) eb.y -= m.ny * corr * invB
               if (!eb.lockPositionZ) eb.z -= m.nz * corr * invB
               bodies[j] = { entity: bSnap.entity, shape: shapeOfEntity(bSnap.entity, this.#models) }
+              move(j)
             }
           }
 
@@ -916,10 +1011,15 @@ export class PhysicsWorld {
     }
 
     // 4. Detect triggers and non-dynamic contacts (e.g. kinematic vs static).
+    if (!bodies.some((b) => b.entity.engine.trigger || b.entity.engine.rigidbody === 'kinematic')) return
+    const events = large ? overlappingPairs(bodies.map((b) => b.shape), broadBodies, this.#broad, 'events') : undefined
     for (let i = 0; i < bodies.length; i++) {
       const aSnap = bodies[i]
       const ea = aSnap.entity.engine
-      for (let j = i + 1; j < bodies.length; j++) {
+      const candidates = events?.[i]
+      const end = candidates === undefined ? bodies.length : candidates.length
+      for (let k = candidates === undefined ? i + 1 : 0; k < end; k++) {
+        const j = candidates === undefined ? k : candidates[k]
         const bSnap = bodies[j]
         const eb = bSnap.entity.engine
         if (!layersMatch(ea.layer, ea.mask, eb.layer, eb.mask)) continue
@@ -1000,7 +1100,7 @@ export class PhysicsWorld {
         for (const j of joints) {
           const c = j.cache
           const k = 1 / h
-          if (j.init.kind === 'distance') j.reaction = [c[0] * c[9] * k, c[0] * c[10] * k, c[0] * c[11] * k]
+          if (j.init.kind === 'distance' && !holdsPoint(j)) j.reaction = [c[0] * c[9] * k, c[0] * c[10] * k, c[0] * c[11] * k]
           else j.reaction = [c[0] * k, c[1] * k, c[2] * k]
         }
       }
@@ -1071,7 +1171,7 @@ export class PhysicsWorld {
     const shapeChanged = key !== b.key
     const edited = poseChanged || ratesChanged || shapeChanged || e.vx !== b.wxw.vx || e.vy !== b.wxw.vy || e.vz !== b.wxw.vz
     if (b.synced && edited) this.#wake(b)
-    b.disturbed = fresh || (b.synced && (poseChanged || shapeChanged))
+    b.disturbed = b.disturbed || fresh || (b.synced && (poseChanged || shapeChanged))
     b.dynamic = dynamic
     b.kinematic = e.rigidbody === 'kinematic'
     b.turns = turns
@@ -1083,6 +1183,19 @@ export class PhysicsWorld {
     b.vz = e.vz
     if (reset || poseChanged || shapeChanged) {
       const center = centerOf(entity, this.#models)
+      if (b.key !== '' && (center[0] !== b.ox || center[1] !== b.oy || center[2] !== b.oz)) {
+        // Joint anchors stay at the same point of the entity when its collider's center moves.
+        const adjust = (anchor: number[]) => {
+          anchor[0] += b.ox - center[0]
+          anchor[1] += b.oy - center[1]
+          anchor[2] += b.oz - center[2]
+        }
+        for (const joint of this.#jointList) {
+          if (!joint.linked) continue
+          if (joint.a === b) adjust(joint.la)
+          if (joint.b === b) adjust(joint.lb)
+        }
+      }
       b.ox = center[0]
       b.oy = center[1]
       b.oz = center[2]
@@ -1238,6 +1351,8 @@ export class PhysicsWorld {
   }
 
   step(dt: number): void {
+    for (const entity of this.#queuedLives.keys()) this.#dropPreviousLife(entity)
+    this.#queuedLives.clear()
     this.#checkModels(false)
     if (!this.#hasPhysics && this.#jointList.length === 0) {
       this.#forces.clear()
@@ -1398,6 +1513,7 @@ export class PhysicsWorld {
       this.#slept = nowContacts
     }
 
+    for (const b of this.#bodies.values()) b.disturbed = false
     const contactsOut: ContactEvent[] = [...nowContacts.values()]
     for (const [key, prev] of this.#prevContacts) {
       if (!nowContacts.has(key)) contactsOut.push(Object.freeze({ phase: 'exit', a: prev.a, b: prev.b, normal: ZERO3, point: ZERO3, depth: 0 }))
@@ -1548,22 +1664,26 @@ export class PhysicsWorld {
   ): Pair[] {
     const shapes = bodies.map((b) => (b.entity.engine.collider === 'none' ? undefined : this.#shapeOf(b)))
     const pairs: Pair[] = []
+    const near = bodies.length >= 32 ? overlappingPairs(shapes, bodies, this.#broad) : undefined
     for (let i = 0; i < bodies.length; i++) {
       const a = bodies[i]
       const sa = shapes[i]
       if (sa === undefined) continue
       const ea = a.entity.engine
-      for (let j = i + 1; j < bodies.length; j++) {
+      const candidates = near?.[i]
+      const end = candidates === undefined ? bodies.length : candidates.length
+      for (let k = candidates === undefined ? i + 1 : 0; k < end; k++) {
+        const j = candidates === undefined ? k : candidates[k]
         const b = bodies[j]
         const sb = shapes[j]
         if (sb === undefined) continue
         const eb = b.entity.engine
-        if (!layersMatch(ea.layer, ea.mask, eb.layer, eb.mask)) continue
-        const key = `${a.entity.order}:${b.entity.order}`
-        if (this.#excluded.has(key)) continue
-        if (!aabbOverlap(sa.aabb, sb.aabb)) continue
         const trigger = ea.trigger || eb.trigger
         if (!trigger && !a.dynamic && !b.dynamic && ea.rigidbody !== 'kinematic' && eb.rigidbody !== 'kinematic') continue
+        if (!layersMatch(ea.layer, ea.mask, eb.layer, eb.mask)) continue
+        if (!aabbOverlap(sa.aabb, sb.aabb)) continue
+        const key = `${a.entity.order}:${b.entity.order}`
+        if (this.#excluded.has(key)) continue
         // Two sleeping bodies keep the contact they slept with.
         if (!trigger && a.asleep && b.asleep) {
           const kept = this.#slept.get(key)
@@ -1695,10 +1815,19 @@ export class PhysicsWorld {
 
   #sleep(bodies: readonly BodyState[]): void {
     const sleepy = new Map<BodyState, boolean>()
+    const driven = new Set<BodyState>()
+    for (const j of this.#jointList) {
+      if (!j.enabled || !j.linked || j.init.kind !== 'hinge' || j.motorSpeed === 0 || j.motorTorque <= 0) continue
+      if (!j.a.entity.engine.visible || (j.b !== undefined && !j.b.entity.engine.visible)) continue
+      const limit = j.init.limit
+      if (limit !== undefined && ((j.motorSpeed > 0 && j.angle >= limit[1] - 1e-3) || (j.motorSpeed < 0 && j.angle <= limit[0] + 1e-3))) continue
+      driven.add(j.a)
+      if (j.b !== undefined) driven.add(j.b)
+    }
     for (const b of bodies) {
       if (!b.dynamic) continue
       if (!b.asleep) {
-        const still = b.vx * b.vx + b.vy * b.vy + b.vz * b.vz < SLEEP_SPEED * SLEEP_SPEED && b.wx * b.wx + b.wy * b.wy + b.wz * b.wz < SLEEP_SPIN * SLEEP_SPIN
+        const still = !driven.has(b) && b.vx * b.vx + b.vy * b.vy + b.vz * b.vz < SLEEP_SPEED * SLEEP_SPEED && b.wx * b.wx + b.wy * b.wy + b.wz * b.wz < SLEEP_SPIN * SLEEP_SPIN
         b.still = still && b.turns ? b.still + 1 : 0
       }
       const ok = b.turns && (b.asleep || b.still >= SLEEP_TICKS)
@@ -1745,7 +1874,7 @@ export class PhysicsWorld {
       const err = Math.max(0, Math.min(MAX_CORRECTION, depth - PENETRATION_SLOP)) * POSITION_BIAS
       if (err <= 0) continue
       const k = effective(a, n[0], n[1], n[2], rA[0], rA[1], rA[2]) + effective(b, n[0], n[1], n[2], rB[0], rB[1], rB[2])
-      if (k <= 1e-12) continue
+      if (!(k > 0)) continue
       const j = err / k
       moveBy(a, n[0] * j, n[1] * j, n[2] * j, rA, (body, x, y, z) => this.#turn(body as BodyState, x, y, z))
       moveBy(b, 0 - n[0] * j, 0 - n[1] * j, 0 - n[2] * j, rB, (body, x, y, z) => this.#turn(body as BodyState, x, y, z))
@@ -1782,15 +1911,21 @@ export class PhysicsWorld {
   raycastAll(origin: Point3, direction: Point3, options?: RaycastOptions): readonly RaycastHit[] {
     const o = checkVec3(origin, 'origin')
     const d = checkVec3(direction, 'direction')
-    const len = Math.sqrt(d.x * d.x + d.y * d.y + d.z * d.z)
-    if (len < EPSILON) throw new GameError('raycast direction must have non-zero length')
-    const dx = d.x / len
-    const dy = d.y / len
-    const dz = d.z / len
-    const maxDist = options?.maxDistance ?? 1000
-    if (typeof maxDist !== 'number' || !Number.isFinite(maxDist) || maxDist <= 0) {
-      throw new GameError(`maxDistance must be a positive finite number, got ${show(maxDist)}`)
+    let { x, y, z } = d
+    let len = Math.sqrt(x * x + y * y + z * z)
+    // Scale only extreme directions, so ordinary rays keep the same floating-point result.
+    if (len < EPSILON || !Number.isFinite(len)) {
+      const scale = Math.max(Math.abs(x), Math.abs(y), Math.abs(z))
+      if (scale === 0) throw new GameError('raycast direction must have non-zero length')
+      x /= scale
+      y /= scale
+      z /= scale
+      len = Math.sqrt(x * x + y * y + z * z)
     }
+    const dx = x / len
+    const dy = y / len
+    const dz = z / len
+    const maxDist = maxDistance(options?.maxDistance)
     const candidates = this.#queryCandidates(options, false)
     return raycastCandidates(o, dx, dy, dz, maxDist, candidates, this.#models, true)
   }
@@ -1822,9 +1957,10 @@ export class PhysicsWorld {
     )
     const shapes = candidates.map((other) => ({ entity: other, shape: shapeOfEntity(other, this.#models) }))
     const res = slideShape(startShape, disp, shapes, options)
-    entity.engine.x += res.moved.x
-    entity.engine.y += res.moved.y
-    entity.engine.z += res.moved.z
+    const position = checkVec3({ x: entity.engine.x + res.moved.x, y: entity.engine.y + res.moved.y, z: entity.engine.z + res.moved.z }, `moveAndSlide: position of "${entity.name}"`)
+    entity.engine.x = position.x
+    entity.engine.y = position.y
+    entity.engine.z = position.z
     entity.engine.grounded = res.grounded
     const groundHit = res.hits.find((h) => h.normal.y > GROUND_THRESHOLD)
     entity.engine.groundedOn = groundHit ? groundHit.entity : ''
@@ -1842,10 +1978,7 @@ export class PhysicsWorld {
     }
     const eye = this.#resolveEye(options?.camera)
     const { origin, direction } = ray(eye, point)
-    const maxDist = options?.maxDistance ?? 1000
-    if (typeof maxDist !== 'number' || !Number.isFinite(maxDist) || maxDist <= 0) {
-      throw new GameError(`maxDistance must be a positive finite number, got ${show(maxDist)}`)
-    }
+    const maxDist = maxDistance(options?.maxDistance)
     // Orthographic cameras look both behind and ahead along their axis; start the pick ray behind the camera so objects at z=0 in front or behind can be hit.
     const start =
       eye.lens === 'orthographic'
@@ -1855,16 +1988,22 @@ export class PhysicsWorld {
     const includeNonColliders = options?.includeNonColliders ?? false
     this.#checkModels(includeNonColliders)
     const candidates = this.#queryCandidates(options, includeNonColliders)
+    if (eye.lens === 'orthographic' && maxDist > 10_000) {
+      return raycastCandidates(origin, direction.x, direction.y, direction.z, maxDist, candidates, this.#models, !includeNonColliders, true)[0] ?? null
+    }
     const hits = raycastCandidates(start, direction.x, direction.y, direction.z, limit, candidates, this.#models, !includeNonColliders)
-    return hits[0] ?? null
+    const hit = hits[0] ?? null
+    if (hit === null || eye.lens !== 'orthographic') return hit
+    return Object.freeze({ ...hit, distance: hit.distance - maxDist + 0 })
   }
 
   #resolveBody(ref: EntityRef, what: string): Stored {
     let entity: Stored | undefined
     if (typeof ref === 'string') entity = this.#byName.get(ref)
     else if (typeof ref === 'object' && ref !== null) entity = storedOf(ref) ?? this.#byName.get(ref.name)
-    if (entity === undefined) throw new GameError(`${what}: unknown entity ${show(ref)}`)
+    if (entity === undefined || entity.gate !== this.#all[0]?.gate) throw new GameError(`${what}: unknown entity ${show(ref)}`)
     if (!entity.hasPhysics) throw new GameError(`${what}: entity "${entity.name}" has no rigidbody or collider`)
+    if (!isOpen(entity)) throw new GameError(`entity "${entity.name}" is read-only here; only start and update change the game`)
     return entity
   }
 
@@ -1877,20 +2016,25 @@ export class PhysicsWorld {
     if (typeof cam === 'string') entity = this.#byName.get(cam)
     else if (typeof cam === 'object' && cam !== null) entity = storedOf(cam) ?? this.#byName.get(cam.name)
     if (entity === undefined || entity.kind !== 'camera') throw new GameError(`pick: ${show(cam)} is not a camera entity`)
-    const { x, y, z, angle, yaw, pitch, lens, fov, zoom, near, far } = entity.engine
-    return { name: entity.name, x, y, z, angle, yaw, pitch, lens, fov, zoom, near, far }
+    return cameraOf(entity)
   }
 
   #queryCandidates(options: QueryOptions | undefined, includeNonColliders: boolean): Stored[] {
     this.#checkModels(includeNonColliders)
+    // JavaScript's bitwise operators, like ~2 or 1 << 31, give signed 32-bit masks.
     const mask = options?.mask ?? 0xffffffff
+    if (typeof mask !== 'number' || !Number.isInteger(mask) || mask < -0x80000000 || mask > 0xffffffff) {
+      throw new GameError(`mask must be a 32-bit integer, got ${show(mask)}`)
+    }
     const includeTriggers = options?.includeTriggers ?? false
     const ignoreSet = new Set<string>()
     if (options?.ignore !== undefined) {
       const list = Array.isArray(options.ignore) ? options.ignore : [options.ignore]
       for (const item of list) {
-        const name = typeof item === 'string' ? item : typeof item === 'object' && item !== null ? item.name : undefined
-        if (name !== undefined) ignoreSet.add(name)
+        if (item === null || item === undefined) continue
+        const name: unknown = typeof item === 'string' ? item : typeof item === 'object' ? item.name : undefined
+        if (typeof name !== 'string') throw new GameError(`ignore takes entity names or entities, got ${show(item)}`)
+        ignoreSet.add(name)
       }
     }
     const filter = options?.filter
@@ -1917,6 +2061,14 @@ function layersMatch(layerA: number, maskA: number, layerB: number, maskB: numbe
   return (layerA & maskB) !== 0 && (layerB & maskA) !== 0
 }
 
+function maxDistance(value: number | undefined): number {
+  const distance = value ?? 1000
+  if (typeof distance !== 'number' || !Number.isFinite(distance) || distance <= 0) {
+    throw new GameError(`maxDistance must be a positive finite number, got ${show(distance)}`)
+  }
+  return distance
+}
+
 function checkVec3(v: unknown, what: string): Point3 {
   if (typeof v !== 'object' || v === null) throw new GameError(`${what} must be { x, y, z }, got ${show(v)}`)
   const x = (v as Record<string, unknown>).x
@@ -1926,6 +2078,100 @@ function checkVec3(v: unknown, what: string): Point3 {
     throw new GameError(`${what} must be { x, y, z } of finite numbers, got ${show(v)}`)
   }
   return pt(x, y, z)
+}
+
+interface BroadPhase {
+  readonly order: number[]
+  readonly starts: number[]
+  readonly ends: number[]
+  readonly fixed: boolean[]
+  readonly pairs: number[][]
+}
+
+// For each body, the later bodies whose bounds overlap its own, in the order of the bodies; undefined when a bound isn't finite or most pairs overlap, so every pair is checked.
+function overlappingPairs(shapes: readonly (WorldShape | undefined)[], bodies: readonly Pick<BodyState, 'entity' | 'dynamic'>[], scratch: BroadPhase, mode: 'rigid' | 'linear' | 'events' = 'rigid'): number[][] | undefined {
+  const { order, starts, ends, fixed, pairs: out } = scratch
+  order.length = 0
+  let minX = Number.POSITIVE_INFINITY
+  let minY = Number.POSITIVE_INFINITY
+  let minZ = Number.POSITIVE_INFINITY
+  let maxX = Number.NEGATIVE_INFINITY
+  let maxY = Number.NEGATIVE_INFINITY
+  let maxZ = Number.NEGATIVE_INFINITY
+  let moving = 0
+  for (let i = 0; i < shapes.length; i++) {
+    const body = bodies[i]
+    const e = body.entity.engine
+    fixed[i] = !e.trigger && (mode === 'events' ? e.rigidbody !== 'kinematic' : !body.dynamic && (mode === 'linear' || e.rigidbody !== 'kinematic'))
+    const a = shapes[i]?.aabb
+    if (a === undefined) continue
+    if (!Number.isFinite(a.minX) || !Number.isFinite(a.maxX) || !Number.isFinite(a.minY) || !Number.isFinite(a.maxY) || !Number.isFinite(a.minZ) || !Number.isFinite(a.maxZ)) return undefined
+    order.push(i)
+    if (!fixed[i]) moving++
+    if (a.minX < minX) minX = a.minX
+    if (a.minY < minY) minY = a.minY
+    if (a.minZ < minZ) minZ = a.minZ
+    if (a.maxX > maxX) maxX = a.maxX
+    if (a.maxY > maxY) maxY = a.maxY
+    if (a.maxZ > maxZ) maxZ = a.maxZ
+  }
+  if (moving === 0) {
+    for (let i = 0; i < shapes.length; i++) {
+      if (out[i] === undefined) out[i] = []
+      else out[i].length = 0
+    }
+    return out
+  }
+  // Sorting costs more than it saves when most bodies overlap most others.
+  const samples = Math.min(6, order.length)
+  let checked = 0
+  let overlapped = 0
+  for (let k = 0; k < samples; k++) {
+    const i = order[Math.floor((k * order.length) / samples)]
+    const a = shapes[i]!.aabb
+    for (let q = 0; q < order.length; q++) {
+      const j = order[q]
+      if (i === j) continue
+      checked++
+      if (!(fixed[i] && fixed[j]) && aabbOverlap(a, shapes[j]!.aabb)) overlapped++
+    }
+  }
+  if (overlapped > checked * 0.5) return undefined
+  const x = maxX - minX
+  const y = maxY - minY
+  const z = maxZ - minZ
+  const axis = x >= y && x >= z ? 0 : y >= z ? 1 : 2
+  for (let i = 0; i < shapes.length; i++) {
+    const a = shapes[i]?.aabb
+    starts[i] = a === undefined ? 0 : axis === 0 ? a.minX : axis === 1 ? a.minY : a.minZ
+    ends[i] = a === undefined ? 0 : axis === 0 ? a.maxX : axis === 1 ? a.maxY : a.maxZ
+    if (out[i] === undefined) out[i] = []
+    else out[i].length = 0
+  }
+  order.sort((a, b) => starts[a] - starts[b] || a - b)
+  for (let p = 0; p < order.length; p++) {
+    const i = order[p]
+    const a = shapes[i]!.aabb
+    for (let q = p + 1; q < order.length; q++) {
+      const j = order[q]
+      if (starts[j] > ends[i]) break
+      if (fixed[i] && fixed[j]) continue
+      if (aabbOverlap(a, shapes[j]!.aabb)) {
+        if (i < j) out[i].push(j)
+        else out[j].push(i)
+      }
+    }
+  }
+  for (let i = 0; i < shapes.length; i++) {
+    const list = out[i]
+    for (let k = 1; k < list.length; k++) {
+      if (list[k - 1] > list[k]) {
+        list.sort((a, b) => a - b)
+        break
+      }
+    }
+  }
+  return out
 }
 
 function aabbOverlap(a: Aabb, b: Aabb): boolean {
@@ -2013,26 +2259,34 @@ function shapeOfQuery(q: QueryShape): WorldShape {
       if (!(q.w > 0 && q.h > 0 && q.d > 0 && Number.isFinite(q.w) && Number.isFinite(q.h) && Number.isFinite(q.d))) {
         throw new GameError(`box w, h, d must be positive, got ${show(q)}`)
       }
-      const rot = matrixOf({ angle: q.angle ?? 0, yaw: q.yaw ?? 0, pitch: q.pitch ?? 0 })
+      const rot = queryTurn(q)
       return makeBox(cx, cy, cz, q.w * 0.5, q.h * 0.5, q.d * 0.5, rot)
     }
     case 'capsule': {
       if (!(q.radius > 0 && q.height > 0 && Number.isFinite(q.radius) && Number.isFinite(q.height))) {
         throw new GameError(`capsule radius and height must be positive, got ${show(q)}`)
       }
-      const rot = matrixOf({ angle: q.angle ?? 0, yaw: q.yaw ?? 0, pitch: q.pitch ?? 0 })
+      const rot = queryTurn(q)
       return makeCapsule(cx, cy, cz, q.radius, Math.max(0, q.height * 0.5 - q.radius), rot)
     }
     case 'cylinder': {
       if (!(q.radius > 0 && q.height > 0 && Number.isFinite(q.radius) && Number.isFinite(q.height))) {
         throw new GameError(`cylinder radius and height must be positive, got ${show(q)}`)
       }
-      const rot = matrixOf({ angle: q.angle ?? 0, yaw: q.yaw ?? 0, pitch: q.pitch ?? 0 })
+      const rot = queryTurn(q)
       return makeCylinder(cx, cy, cz, q.radius, q.height * 0.5, rot)
     }
     default:
       throw new GameError(`unknown query shape ${show((q as { shape?: unknown }).shape)}; use "box", "sphere", "capsule", or "cylinder"`)
   }
+}
+
+function queryTurn(q: { readonly angle?: number; readonly yaw?: number; readonly pitch?: number }): Mat3 {
+  const turn = { angle: q.angle ?? 0, yaw: q.yaw ?? 0, pitch: q.pitch ?? 0 }
+  for (const [name, value] of Object.entries(turn)) {
+    if (typeof value !== 'number' || !Number.isFinite(value)) throw new GameError(`query shape ${name} must be a finite number, got ${show(value)}`)
+  }
+  return matrixOf(turn)
 }
 
 function makeBox(cx: number, cy: number, cz: number, hx: number, hy: number, hz: number, rot: Mat3): BoxShape {
@@ -2420,19 +2674,58 @@ function raycastCandidates(
   candidates: readonly Stored[],
   models: Models | undefined,
   onlyColliders: boolean,
+  orthographic = false,
 ): readonly RaycastHit[] {
   const hits: RaycastHit[] = []
   for (const entity of candidates) {
     const shape = shapeOfEntity(entity, models)
-    if (!rayAabb(origin, dx, dy, dz, maxDist, shape.aabb)) continue
-    const hit = rayShape(origin, dx, dy, dz, maxDist, shape)
+    let from = origin
+    let reach = maxDist
+    let offset = 0
+    if (orthographic || maxDist > 10_000) {
+      const a = shape.aabb
+      const size = Math.max(a.maxX - a.minX, a.maxY - a.minY, a.maxZ - a.minZ)
+      const along = (shape.cx - origin.x) * dx + (shape.cy - origin.y) * dy + (shape.cz - origin.z) * dz
+      const near = along - (2 * size + 1)
+      // A ray that starts far before a shape loses precision there, so it starts again just before the shape.
+      if (orthographic) {
+        if (Number.isFinite(near)) {
+          if (near > maxDist) continue
+          offset = Math.max(-maxDist, near)
+        } else offset = -maxDist
+        from = pt(origin.x + dx * offset, origin.y + dy * offset, origin.z + dz * offset)
+        reach = Math.min(Number.MAX_VALUE, maxDist - offset)
+      } else if (Number.isFinite(near) && near > 10_000 * Math.max(1, size) && near <= maxDist) {
+        offset = near
+        // Build the new start from the shape, keeping the ray's offset across it, which adding to a far origin would lose.
+        const rx = origin.x - shape.cx
+        const ry = origin.y - shape.cy
+        const rz = origin.z - shape.cz
+        const cx = ry * dz - rz * dy
+        const cy = rz * dx - rx * dz
+        const cz = rx * dy - ry * dx
+        const margin = 2 * size + 1
+        const moved = pt(
+          shape.cx + (dy * cz - dz * cy) - dx * margin,
+          shape.cy + (dz * cx - dx * cz) - dy * margin,
+          shape.cz + (dx * cy - dy * cx) - dz * margin,
+        )
+        if (Number.isFinite(moved.x) && Number.isFinite(moved.y) && Number.isFinite(moved.z)) {
+          from = moved
+          // The remaining reach is measured from the shape when the far origin rounds away the margin.
+          reach = maxDist - along + margin
+        } else offset = 0
+      }
+    }
+    if (!rayAabb(from, dx, dy, dz, reach, shape.aabb)) continue
+    const hit = rayShape(from, dx, dy, dz, reach, shape)
     if (hit === null) continue
     hits.push(
       Object.freeze({
         entity: entity.name,
-        point: pt(origin.x + dx * hit.distance, origin.y + dy * hit.distance, origin.z + dz * hit.distance),
+        point: pt(from.x + dx * hit.distance, from.y + dy * hit.distance, from.z + dz * hit.distance),
         normal: pt(hit.nx, hit.ny, hit.nz),
-        distance: hit.distance,
+        distance: offset === 0 ? hit.distance : offset + hit.distance,
         trigger: onlyColliders || entity.hasPhysics ? entity.engine.trigger : false,
       }),
     )
@@ -2466,6 +2759,29 @@ function rayAabb(o: Point3, dx: number, dy: number, dz: number, maxDist: number,
 }
 
 function rayShape(o: Point3, dx: number, dy: number, dz: number, maxDist: number, shape: WorldShape): RayHitLocal | null {
+  if (shape.kind !== 'box') {
+    const size = shape.kind === 'sphere' ? shape.r : shape.kind === 'capsule' ? shape.r + shape.halfSeg : shape.r + shape.halfH
+    const x = o.x - shape.cx
+    const y = o.y - shape.cy
+    const z = o.z - shape.cz
+    const largest = Math.max(size, Math.abs(x), Math.abs(y), Math.abs(z))
+    // Curved shapes square these distances twice, which overflows for very large ones; very small ones fall below the tolerances.
+    const scale =
+      largest > 1e60 && Number.isFinite(largest) ? largest :
+      size > 0 && size < 1e-6 && largest / size < 1e60 ? size :
+      1
+    if (scale !== 1) {
+      const scaled: WorldShape = { ...shape, cx: 0, cy: 0, cz: 0, r: shape.r / scale }
+      const smaller: WorldShape =
+        scaled.kind === 'capsule' ? { ...scaled, halfSeg: scaled.halfSeg / scale } : scaled.kind === 'cylinder' ? { ...scaled, halfH: scaled.halfH / scale } : scaled
+      const hit = rayShapeUnscaled(pt(x / scale, y / scale, z / scale), dx, dy, dz, maxDist / scale, smaller)
+      return hit === null ? null : { ...hit, distance: hit.distance * scale }
+    }
+  }
+  return rayShapeUnscaled(o, dx, dy, dz, maxDist, shape)
+}
+
+function rayShapeUnscaled(o: Point3, dx: number, dy: number, dz: number, maxDist: number, shape: WorldShape): RayHitLocal | null {
   switch (shape.kind) {
     case 'sphere':
       return raySphere(o, dx, dy, dz, maxDist, shape)
@@ -2553,7 +2869,22 @@ function rayCylinder(o: Point3, dx: number, dy: number, dz: number, maxDist: num
   const vx = r[0] * dx + r[3] * dy + r[6] * dz
   const vy = r[1] * dx + r[4] * dy + r[7] * dz
   const vz = r[2] * dx + r[5] * dy + r[8] * dz
-  let bestT = maxDist + 1
+  const radial = Math.sqrt(ox * ox + oz * oz)
+  if (radial <= c.r && Math.abs(oy) <= c.halfH) {
+    const side = c.r - radial
+    const cap = c.halfH - Math.abs(oy)
+    if (radial <= EPSILON && cap >= side) return { distance: 0, nx: -dx, ny: -dy, nz: -dz }
+    const nx = cap < side ? 0 : ox / radial
+    const ny = cap < side ? (oy < 0 ? -1 : 1) : 0
+    const nz = cap < side ? 0 : oz / radial
+    return {
+      distance: 0,
+      nx: r[0] * nx + r[1] * ny + r[2] * nz,
+      ny: r[3] * nx + r[4] * ny + r[5] * nz,
+      nz: r[6] * nx + r[7] * ny + r[8] * nz,
+    }
+  }
+  let bestT = Number.POSITIVE_INFINITY
   let lnx = 0
   let lny = 0
   let lnz = 0
@@ -2602,6 +2933,19 @@ function rayCylinder(o: Point3, dx: number, dy: number, dz: number, maxDist: num
 }
 
 function rayCapsule(o: Point3, dx: number, dy: number, dz: number, maxDist: number, c: CapsuleShape): RayHitLocal | null {
+  const rx = o.x - c.cx
+  const ry = o.y - c.cy
+  const rz = o.z - c.cz
+  const along = Math.max(-c.halfSeg, Math.min(c.halfSeg, rx * c.ax + ry * c.ay + rz * c.az))
+  const qx0 = rx - c.ax * along
+  const qy0 = ry - c.ay * along
+  const qz0 = rz - c.az * along
+  const inside = Math.sqrt(qx0 * qx0 + qy0 * qy0 + qz0 * qz0)
+  if (inside <= c.r) {
+    return inside > EPSILON
+      ? { distance: 0, nx: qx0 / inside, ny: qy0 / inside, nz: qz0 / inside }
+      : { distance: 0, nx: -dx, ny: -dy, nz: -dz }
+  }
   let best: RayHitLocal | null = null
   const capA = raySphere(o, dx, dy, dz, maxDist, makeSphere(c.cx - c.ax * c.halfSeg, c.cy - c.ay * c.halfSeg, c.cz - c.az * c.halfSeg, c.r))
   if (capA !== null) best = capA
@@ -2652,6 +2996,8 @@ function sweepShape(shape: WorldShape, disp: Point3, targets: readonly BodySnaps
     if (!aabbOverlap(shape.aabb, target.shape.aabb)) continue
     const m = collide(shape, target.shape)
     if (m !== null && m.depth > 1e-5) {
+      // Moving out of an overlap doesn't meet the obstacle again, since both shapes are convex.
+      if (disp.x * m.nx + disp.y * m.ny + disp.z * m.nz > 0) continue
       return Object.freeze({
         entity: target.entity.name,
         point: pt(m.px, m.py, m.pz),
@@ -2672,7 +3018,14 @@ function sweepShape(shape: WorldShape, disp: Point3, targets: readonly BodySnaps
     maxY: Math.max(shape.aabb.maxY, shape.aabb.maxY + disp.y),
     maxZ: Math.max(shape.aabb.maxZ, shape.aabb.maxZ + disp.z),
   }
-  const nearby = targets.filter((t) => aabbOverlap(sweptAabb, t.shape.aabb))
+  const nearby = targets.filter((t) => {
+    if (!aabbOverlap(sweptAabb, t.shape.aabb)) return false
+    if (aabbOverlap(shape.aabb, t.shape.aabb)) {
+      const m = collide(shape, t.shape)
+      if (m !== null && disp.x * m.nx + disp.y * m.ny + disp.z * m.nz > 0 && m.depth > 1e-5) return false
+    }
+    return true
+  })
   if (nearby.length === 0) return null
 
   // Coarse step size proportional to shape size, followed by deterministic binary search refinement.
@@ -2682,8 +3035,10 @@ function sweepShape(shape: WorldShape, disp: Point3, targets: readonly BodySnaps
   let bestT = 1
   let bestHit: { readonly target: BodySnapshot; readonly manifold: Manifold } | null = null
 
+  const missed: BodySnapshot[] = []
   for (const target of nearby) {
     let prevT = 0
+    let found: SweepInterval | undefined
     for (let s = 1; s <= steps; s++) {
       const frac = s / steps
       if (frac > bestT) break
@@ -2691,45 +3046,149 @@ function sweepShape(shape: WorldShape, disp: Point3, targets: readonly BodySnaps
       if (aabbOverlap(moved.aabb, target.shape.aabb)) {
         const m = collide(moved, target.shape)
         if (m !== null) {
-          let lo = prevT
-          let hi = frac
-          let hitM = m
-          for (let k = 0; k < 18; k++) {
-            const mid = (lo + hi) * 0.5
-            const probe = translateShape(shape, disp.x * mid, disp.y * mid, disp.z * mid)
-            const pm = aabbOverlap(probe.aabb, target.shape.aabb) ? collide(probe, target.shape) : null
-            if (pm !== null) {
-              hi = mid
-              hitM = pm
-            } else {
-              lo = mid
-            }
-          }
-          if (hi < bestT) {
-            bestT = hi
-            bestHit = { target, manifold: hitM }
-          }
+          found = { lo: prevT, hi: frac, manifold: m }
           break
         }
       }
       prevT = frac
     }
+    if (found === undefined) {
+      missed.push(target)
+      continue
+    }
+    const hit = refineSweep(shape, disp, target.shape, found)
+    if (hit.hi < bestT) {
+      bestT = hit.hi
+      bestHit = { target, manifold: hit.manifold }
+    }
+  }
+  for (const target of missed) {
+    const found = missedSweep(shape, disp, target.shape, bestT)
+    if (found === undefined) continue
+    const hit = refineSweep(shape, disp, target.shape, found)
+    // Keep the hit the samples found when both are at the same place, as in a corner.
+    const tolerance = bestHit === null ? 0 : 1e-6
+    if (hit.hi < bestT - tolerance) {
+      bestT = hit.hi
+      bestHit = { target, manifold: hit.manifold }
+    }
   }
   if (bestHit === null) return null
   const { target, manifold } = bestHit
+  const dx = disp.x * bestT
+  const dy = disp.y * bestT
+  const dz = disp.z * bestT
   return Object.freeze({
     entity: target.entity.name,
     point: pt(manifold.px, manifold.py, manifold.pz),
     normal: pt(manifold.nx, manifold.ny, manifold.nz),
-    distance: totalLen * bestT,
+    // The whole displacement can be longer than a number holds once squared, while the way to the hit isn't.
+    distance: Number.isFinite(totalLen) ? totalLen * bestT : Math.sqrt(dx * dx + dy * dy + dz * dz),
     fraction: bestT,
     trigger: target.entity.engine.trigger,
   })
 }
 
+type SweepInterval = { readonly lo: number; readonly hi: number; readonly manifold: Manifold }
+
+function refineSweep(shape: WorldShape, disp: Point3, target: WorldShape, interval: SweepInterval): SweepInterval {
+  let { lo, hi, manifold } = interval
+  for (let k = 0; k < 18; k++) {
+    const mid = (lo + hi) * 0.5
+    const probe = translateShape(shape, disp.x * mid, disp.y * mid, disp.z * mid)
+    const pm = aabbOverlap(probe.aabb, target.aabb) ? collide(probe, target) : null
+    if (pm !== null) {
+      hi = mid
+      manifold = pm
+    } else {
+      lo = mid
+    }
+  }
+  return { lo, hi, manifold }
+}
+
+// The distance between two convex shapes is convex along a straight move, so the closest approach tells whether a move the samples missed touches the target.
+function missedSweep(shape: WorldShape, disp: Point3, target: WorldShape, limit: number): SweepInterval | undefined {
+  let enter = 0
+  let exit = limit
+  const axes: readonly (readonly [number, number, number, number, number])[] = [
+    [shape.aabb.minX, shape.aabb.maxX, target.aabb.minX, target.aabb.maxX, disp.x],
+    [shape.aabb.minY, shape.aabb.maxY, target.aabb.minY, target.aabb.maxY, disp.y],
+    [shape.aabb.minZ, shape.aabb.maxZ, target.aabb.minZ, target.aabb.maxZ, disp.z],
+  ]
+  for (const [min, max, targetMin, targetMax, d] of axes) {
+    if (d === 0) {
+      if (max < targetMin || min > targetMax) return undefined
+      continue
+    }
+    const a = (targetMin - max) / d
+    const b = (targetMax - min) / d
+    enter = Math.max(enter, Math.min(a, b))
+    exit = Math.min(exit, Math.max(a, b))
+    if (enter > exit) return undefined
+  }
+  const at = (t: number) => translateShape(shape, disp.x * t, disp.y * t, disp.z * t)
+  const gap = (t: number) => convexGap(at(t), target)
+  const normal: [number, number, number] = [0, 0, 0]
+  const slack = 1e-9 * Math.max(1, Math.abs(shape.cx), Math.abs(shape.cy), Math.abs(shape.cz), Math.abs(target.cx), Math.abs(target.cy), Math.abs(target.cz), Math.abs(disp.x), Math.abs(disp.y), Math.abs(disp.z))
+  // Advance by the distance between the shapes, which can't close faster than the move itself.
+  let t = enter
+  for (let k = 0; k < 8; k++) {
+    const separation = convexGap(at(t), target, normal)
+    if (!(separation > slack)) break
+    const change = normal[0] * disp.x + normal[1] * disp.y + normal[2] * disp.z
+    if (separation + Math.min(0, change * (exit - t)) > slack) return undefined
+    const closing = -change
+    if (!(closing > 0)) break
+    t += separation / closing
+    if (t > exit) return undefined
+  }
+  const ratio = (Math.sqrt(5) - 1) / 2
+  let lo = enter
+  let hi = exit
+  let a = hi - ratio * (hi - lo)
+  let b = lo + ratio * (hi - lo)
+  let ga = gap(a)
+  let gb = gap(b)
+  let hitT: number | undefined
+  if (ga === 0 && collide(at(a), target) !== null) hitT = a
+  else if (gb === 0 && collide(at(b), target) !== null) hitT = b
+  for (let k = 0; k < 48 && hitT === undefined; k++) {
+    if (ga <= gb) {
+      hi = b
+      b = a
+      gb = ga
+      a = hi - ratio * (hi - lo)
+      ga = gap(a)
+      if (ga === 0 && collide(at(a), target) !== null) hitT = a
+    } else {
+      lo = a
+      a = b
+      ga = gb
+      b = lo + ratio * (hi - lo)
+      gb = gap(b)
+      if (gb === 0 && collide(at(b), target) !== null) hitT = b
+    }
+    if (hi - lo <= 1e-12) break
+  }
+  if (hitT === undefined) {
+    for (const t of [enter, (lo + hi) / 2, exit]) {
+      if (collide(at(t), target) !== null) {
+        hitT = t
+        break
+      }
+    }
+  }
+  if (hitT === undefined) return undefined
+  const manifold = collide(at(hitT), target)
+  return manifold === null ? undefined : { lo: enter, hi: hitT, manifold }
+}
+
 function slideShape(startShape: WorldShape, displacement: Point3, targets: readonly BodySnapshot[], options?: SlideOptions): SlideResult {
   const skin = options?.skinWidth ?? 0.002
   const maxIter = options?.maxIterations ?? 4
+  if (typeof skin !== 'number' || !Number.isFinite(skin) || skin < 0) throw new GameError(`skinWidth must be a finite number from 0 up, got ${show(skin)}`)
+  if (typeof maxIter !== 'number' || !Number.isFinite(maxIter) || maxIter < 0) throw new GameError(`maxIterations must be a finite number from 0 up, got ${show(maxIter)}`)
   let curShape = startShape
   let remX = displacement.x
   let remY = displacement.y
@@ -2747,7 +3206,14 @@ function slideShape(startShape: WorldShape, displacement: Point3, targets: reado
     }
     hits.push(hit)
     if (hit.normal.y > GROUND_THRESHOLD) grounded = true
-    const remLen = Math.sqrt(remLenSq)
+    let remLen = Math.sqrt(remLenSq)
+    if (!Number.isFinite(remLen)) {
+      const largest = Math.max(Math.abs(remX), Math.abs(remY), Math.abs(remZ))
+      const x = remX / largest
+      const y = remY / largest
+      const z = remZ / largest
+      remLen = largest * Math.sqrt(x * x + y * y + z * z)
+    }
     const safeFrac = Math.max(0, hit.fraction - skin / Math.max(remLen, EPSILON))
     const stepX = remX * safeFrac
     const stepY = remY * safeFrac

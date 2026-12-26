@@ -207,6 +207,15 @@ export class MetricsCollector {
         if (stage.source !== expected || (expected === 'browser' && stage.stage === 'screenshots')) return false
       }
     }
+    // Check every sum first, so a report that would overflow changes nothing.
+    for (let i = 0; i < report.stages.length; i++) {
+      const stage = report.stages[i]
+      const entry = this.#tracks[stage.source]?.[stage.stage]?.entry
+      if (entry === undefined || entry === null) continue
+      if (stage.count > 0 && (!Number.isSafeInteger(entry.count + stage.count) || !isFiniteNumber(entry.totalMs + stage.totalMs))) return false
+      if (entry.heap !== null && stage.heap !== null && !isFiniteNumber(entry.heap.deltaBytes + stage.heap.deltaBytes)) return false
+      if (entry.rss !== null && stage.rss !== null && !isFiniteNumber(entry.rss.deltaBytes + stage.rss.deltaBytes)) return false
+    }
     for (let i = 0; i < report.stages.length; i++) {
       const stage = report.stages[i]
       const track = this.#track(stage.source, stage.stage)

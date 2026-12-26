@@ -6,8 +6,13 @@ Every release of [`threejam`](https://www.npmjs.com/package/threejam), newest fi
 
 ### Breaking changes
 
+- `ctx.pick()` with an orthographic camera returns the distance from the camera's plane, as it does with a perspective camera. The distance is negative for a hit behind the camera. Previously it included the search distance behind the camera, which depended on `maxDistance`.
 - Plain arrays in game state refuse holes and extra properties, as typed lists do. Fill a sparse grid with `null`, or use an object, and keep extra data in separate fields.
 - A reconstructed library game whose callbacks are used by games in different folders with different files needs `{ folder }`, or `{ models }` and `{ assets }`, when it uses an image, sound file, or model.
+- Physics queries refuse masks outside the 32-bit range, ignored entries that are neither entities, names, `null`, nor `undefined`, and angles that are not finite. A move, impulse, or physics step whose result isn't finite fails.
+- Rays that start inside a cylinder or capsule hit it at distance 0, as they do other shapes. Ignore that entity in the query to hit what is behind it.
+- Long sweeps and slides hit thin obstacles that sampling could miss, so a moving body may stop where it previously passed through.
+- Moving platforms carry riders only along axes the rider doesn't lock.
 - Two entities or parts can't have the same name. Rename one of them.
 - Text refuses characters outside the pixel font, such as `ſ`, that uppercase to one of its letters. Use the letters of the font.
 - `SharedArrayBuffer` is `undefined` in sim, as it is in a normal browser page.
@@ -23,13 +28,21 @@ Every release of [`threejam`](https://www.npmjs.com/package/threejam), newest fi
 
 - Perspective cameras give a direction and a projection at very small zoom and very small distances.
 
+- Rays and orthographic picking with a very long reach keep the correct hit point and normal, and rays hit very small curved shapes correctly.
+
+- Rays with a very long reach no longer report a hit on a cylinder they miss, and rays hit very large spheres, capsules, and cylinders correctly.
+
+- Extremely long sweeps report a finite distance to what they hit, and slides stop the requested distance before it.
+
 - Printing a circular object with no prototype, or assigning one to an entity, gives the usual text or game error.
 
 - `--only` and `pick()` select an entity's own parts, even when entity names contain `.parts`.
 
 - `look` faces targets that are extremely far away or extremely close.
 
+- Very heavy bodies are pushed out of the objects they overlap, and joints hold them as they hold lighter bodies.
 - `Math.hypot` gives the same result in every browser during `start`, `update`, and drivers.
+- Moving platforms carry riders only along unlocked axes, respawned bodies drop forces queued before they respawned, and physics stops with an error when its result isn't finite.
 - Custom fields and nested data keep names such as `toString` and `__proto__`, and typed lists refuse holes.
 - A perspective camera needs a positive `near` whatever order its fields are set in, and a refused change of model leaves the previous model in place.
 - Entities and their nested data refuse changes to their prototype and attempts to make them non-extensible.
@@ -40,6 +53,13 @@ Every release of [`threejam`](https://www.npmjs.com/package/threejam), newest fi
 - A reconstructed library game whose callbacks are used in different folders reads the same files as before when those folders hold the same assets, and otherwise fails only when it uses an image, sound file, or model, unless the caller passes a folder or the files.
 - sim gives games the same globals as a page does, and a page discards printed lines, which only sim returns.
 - check, sim, shot, run, and export refuse asynchronous `start` and `update` callbacks in the sandbox, as the browser does.
+- Raycasts take directions of any length but zero, and physics queries refuse angles that are not finite.
+- Physics changes only the entities of its own world, and only during `start` and `update`; a move that would leave an entity at an infinite position fails and leaves it where it was.
+- Long sweeps and slides hit thin obstacles, and a shape that overlaps another can move away from it.
+- An impulse that would make a velocity infinite fails and leaves the body as it was, and deleting an item from a typed list fails instead of leaving a gap.
+- Bodies wake when their support moves and a joint is relinked, joint anchors stay fixed to their entities when collider offsets change, and slow hinge motors keep turning.
+- Rays that start inside a cylinder or capsule hit it at distance 0, as they do other shapes, and physics queries refuse invalid masks, ignored entities, and sliding options; queries still take signed 32-bit masks such as `-1` and skip `null` or `undefined` entries in `ignore`.
+- A rigid distance joint of length zero keeps its two anchors together in every direction.
 - shot removes every temporary folder its Chrome made on Linux, even when Chrome is stopped.
 
 ## [0.0.8](https://github.com/aksheyd/threejam/compare/v0.0.7...v0.0.8) - 2026-12-26
