@@ -6,6 +6,7 @@ import { type ModelInfo, type Models } from './glb.ts'
 import { guarded, newRun, throughout } from './guard.ts'
 import { InputState, controlsOf, lookMoves, pointerMoves, schedule } from './input.ts'
 import { MAX_JOINTS, jointProblem } from './joints.ts'
+import { metrics } from './metrics.ts'
 import { PhysicsWorld } from './physics.ts'
 import { checkSeed, createRandom } from './random.ts'
 import {
@@ -154,13 +155,21 @@ export class Session<E extends Entities = Entities> {
 
   // A pointer stays where the last step that moved it left it.
   step(controls: Iterable<Key> | Controls): void {
+    const collector = (typeof THREEJAM_INCLUDE_METRICS === 'undefined' || THREEJAM_INCLUDE_METRICS) ? metrics.collector : undefined
+    if (collector === undefined) this.#step(controls)
+    else collector.measure('simulation', () => this.#step(controls))
+  }
+
+  #step(controls: Iterable<Key> | Controls): void {
     const { keys, pointer, pointerDelta } = controlsOf(controls)
     this.#tick += 1
     this.#input.advance(keys, pointer, pointerDelta)
     this.#held = Object.freeze([...new Set(keys)])
     for (const entity of this.#store.all) entity.anim.explicitTime = false
     this.#run('update', this.#tick, () => this.game.update(this.#store.live, this.#ctx))
-    this.#physics.step(DT)
+    const collector = (typeof THREEJAM_INCLUDE_METRICS === 'undefined' || THREEJAM_INCLUDE_METRICS) ? metrics.collector : undefined
+    if (collector === undefined) this.#physics.step(DT)
+    else collector.measure('physics', () => this.#physics.step(DT))
     this.#advanceAnimations(DT)
   }
 
@@ -268,13 +277,27 @@ export function simulate<E extends Entities>(game: Game<E>, options: SimOptions<
   const keysAt = schedule({ press, hold, ticks, clip })
   const pointerAt = pointerMoves({ pointer, ticks, clip })
   const lookAt = lookMoves({ look, ticks, clip })
-  const session = new Session(game, options)
+  const startup = (typeof THREEJAM_INCLUDE_METRICS === 'undefined' || THREEJAM_INCLUDE_METRICS) ? metrics.collector?.begin('startup') : undefined
+  let session: Session<E>
+  try {
+    session = new Session(game, options)
+  } catch (error) {
+    startup?.end(true)
+    throw error
+  }
   const snapshots: Snapshot[] = []
   const take = () => snapshots.push({ tick: session.tick, entities: pick(session.state(), options.only) })
   const reached = throughout(() => {
-    // A defineDriver factory is driver code too.
-    const driver = drive === undefined ? undefined : guarded(() => driverFor(drive))
-    session.start()
+    let driver: Driver<E> | undefined
+    try {
+      // A defineDriver factory is driver code too.
+      driver = drive === undefined ? undefined : guarded(() => driverFor(drive))
+      session.start()
+    } catch (error) {
+      startup?.end(true)
+      throw error
+    }
+    startup?.end()
     if (every) take()
     let done = false
     for (let tick = 1; tick <= ticks && !done; tick++) {

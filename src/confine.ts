@@ -6,7 +6,7 @@
 //
 // A game or driver folder inside the engine folder is refused, so a game placed in src/ or lib/ gets no engine trust, and nesting one folder in another never widens a set, since the most specific root wins.
 import { realpathSync } from 'node:fs'
-import { isAbsolute, relative, sep } from 'node:path'
+import { basename, isAbsolute, relative, sep } from 'node:path'
 import type * as esbuild from 'esbuild'
 import { BuildError, quote } from './errors.ts'
 import { ENGINE, NAME, engineFile } from './package.ts'
@@ -120,11 +120,17 @@ export function confinePlugin({ roots, seeds }: ConfineOptions): esbuild.Plugin 
         // Only the generated entry, which belongs to no folder, pulls in the game, view, and driver files directly.
         if (role === 'engine' && seedFiles.has(target)) return { path: found.path }
         if (found.namespace !== 'file' || found.external || !allows(role, target, roots)) return { errors: [{ text: reason(args.path, target, role) }] }
+        // The metrics hold the real clock, which game code must not read.
+        if (role !== 'engine' && INTERNAL_METRICS.test(basename(target)) && within(roots.engine, target)) {
+          return { errors: [{ text: `can't bundle ${quote(args.path)}: only ThreeJam's engine imports its internal performance metrics` }] }
+        }
         return { path: found.path }
       })
     },
   }
 }
+
+const INTERNAL_METRICS = /^metrics(?:-output)?\.(?:ts|js)$/
 
 function shown(file: string): string {
   const rest = relative(process.cwd(), file)

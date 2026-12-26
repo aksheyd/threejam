@@ -3,6 +3,7 @@ import { Session, parseGame, pick } from '../engine.ts'
 import { show } from '../errors.ts'
 import type { ModelInfo } from '../glb.ts'
 import { guarded, loading, throughout } from '../guard.ts'
+import { metrics } from '../metrics.ts'
 import { CENTER, ZERO, keyFromCode, lookMoves, pointerMoves, schedule } from '../input.ts'
 import { driverFor, isDrive, type Drive, type Driver, type EntityState, type Game, type Key, type Point, type SoundEntry } from '../types.ts'
 import { loadImages, parseAssets, spriteImages, type Assets } from './assets.ts'
@@ -199,20 +200,28 @@ export async function play(page: PageModules & { assets: unknown; config: unknow
   }
 
   const reset = (options: ResetOptions = {}): number => {
-    const next = new Session(game, { seed: options.seed ?? seed, set: options.set, assets: Object.keys(assets), models: modelInfos })
-    session = next
-    heard = 0
-    pendingDx = 0
-    pendingDy = 0
-    // The playtest is what a person plays, not what a test schedules or drives, and has no --set changes, which its replay would need too.
-    if (options.ticks === undefined && !options.drive && (options.set ?? []).length === 0) recorder?.start(next.seed)
-    else recorder?.stop()
-    resetWith = options
-    if (spare !== undefined) spare = 0
-    ticking(() => {
-      source = inputSource(options, drive)
-      next.start()
-    })
+    const startup = (typeof THREEJAM_INCLUDE_METRICS === 'undefined' || THREEJAM_INCLUDE_METRICS) ? metrics.collector?.begin('startup') : undefined
+    let next: Session
+    try {
+      next = new Session(game, { seed: options.seed ?? seed, set: options.set, assets: Object.keys(assets), models: modelInfos })
+      session = next
+      heard = 0
+      pendingDx = 0
+      pendingDy = 0
+      // The playtest is what a person plays, not what a test schedules or drives, and has no --set changes, which its replay would need too.
+      if (options.ticks === undefined && !options.drive && (options.set ?? []).length === 0) recorder?.start(next.seed)
+      else recorder?.stop()
+      resetWith = options
+      if (spare !== undefined) spare = 0
+      ticking(() => {
+        source = inputSource(options, drive)
+        next.start()
+      })
+    } catch (error) {
+      startup?.end(true)
+      throw error
+    }
+    startup?.end()
     draw()
     return next.seed
   }
