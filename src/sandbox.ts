@@ -1,4 +1,5 @@
 // The side of the sandbox that runs inside the realm each game gets: it fixes the realm's globals, then loads the game and its driver with the guard up and runs one simulation.
+import type { InputOptions } from './input.ts'
 import { parseGame, simulate, untilCondition } from './engine.ts'
 import { RunError, UsageError, type Phase } from './errors.ts'
 import type { Models } from './glb.ts'
@@ -11,12 +12,8 @@ export const SANDBOX = 'threejam'
 // A temporary property the child process sets only when collecting metrics; sandbox() takes it away before any game module loads, and the child sets it again only after the run to read the report.
 export const SANDBOX_METRICS = 'threejamMetrics'
 
-export interface Request {
+export interface Request extends InputOptions {
   readonly ticks: number
-  readonly press?: readonly string[]
-  readonly hold?: readonly string[]
-  readonly pointer?: readonly string[]
-  readonly look?: readonly string[]
   readonly set?: readonly string[]
   readonly seed?: number
   readonly every?: number
@@ -71,7 +68,10 @@ let collected: MetricsCollector | undefined
 
 // The bundle calls this before any of the game's modules load, which happens on the first run.
 export function sandbox(modules: Modules): void {
-  prepareRealm()
+  // The realm has the language's built-ins and nothing else; its globals get fixed before a game can capture them.
+  withStandIns()
+  // Browser pages that aren't cross-origin isolated, like the ones ThreeJam serves and exports, have no SharedArrayBuffer.
+  Reflect.deleteProperty(globalThis, 'SharedArrayBuffer')
   const bridge: unknown = Reflect.get(globalThis, SANDBOX_METRICS)
   if (bridge !== undefined) {
     Reflect.deleteProperty(globalThis, SANDBOX_METRICS)
@@ -88,10 +88,6 @@ function isBridge(value: unknown): value is MetricProbes & { attach(read: () => 
   return typeof value === 'object' && value !== null && 'now' in value && typeof value.now === 'function' && 'heap' in value && typeof value.heap === 'function' && 'rss' in value && typeof value.rss === 'function' && 'attach' in value && typeof value.attach === 'function'
 }
 
-// The realm has the language's built-ins and nothing else; this is where its globals get fixed before a game can capture them.
-function prepareRealm(): void {
-  withStandIns()
-}
 
 // Concatenated from a fixed word and a count, so reading it after a timeout runs none of the game's code.
 function where(): string {
@@ -152,12 +148,12 @@ function tracked(game: Game): Game {
         ? undefined
         : (world, ctx) => {
             stage = 'start'
-            start.call(game, world, ctx)
+            return start.call(game, world, ctx)
           },
     update(world, ctx) {
       stage = 'update'
       updates += 1
-      update.call(game, world, ctx)
+      return update.call(game, world, ctx)
     },
   }
 }

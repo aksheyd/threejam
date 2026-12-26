@@ -57,7 +57,7 @@ export const FONT_ROWS = 7
 export const FONT_ADVANCE = 6
 
 export function glyph(char: string): readonly string[] | undefined {
-  return GLYPHS.get(char.toUpperCase())
+  return GLYPHS.get(char >= 'a' && char <= 'z' ? char.toUpperCase() : char)
 }
 
 export function undrawable(text: string): string | undefined {

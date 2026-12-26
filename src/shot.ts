@@ -1,7 +1,8 @@
+import type { InputOptions } from './input.ts'
 import { ChildProcess } from 'node:child_process'
 import { subscribe, unsubscribe } from 'node:diagnostics_channel'
 import { once } from 'node:events'
-import { accessSync, constants, mkdtempSync, statSync } from 'node:fs'
+import { accessSync, constants, mkdtempSync, rmSync, statSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join, sep } from 'node:path'
 import { finished } from 'node:stream/promises'
@@ -13,15 +14,11 @@ import { makeFolder, saveFile } from './output.ts'
 import { NO_DEVTOOLS_PORT, buildPage, chromeEnv, endGroup, findChrome, howEnded, killGroup, removeProfile, removeSocketFolders, serve, socketFolder, socketFolders, tmpdirHint, type Server } from './serve.ts'
 import type { ResetOptions } from './browser/client.ts'
 
-export interface ShotOptions {
+export interface ShotOptions extends InputOptions {
   readonly dir: string
   readonly at: readonly number[]
   readonly out: string
   readonly seed?: number
-  readonly press?: readonly string[]
-  readonly hold?: readonly string[]
-  readonly pointer?: readonly string[]
-  readonly look?: readonly string[]
   readonly driver?: string
   readonly set?: readonly string[]
   // Seconds the page may spend running the game and its view.ts, DEFAULT_TIMEOUT unless given.
@@ -152,13 +149,15 @@ async function drawFrames({ dir, at, out, seed, press, hold, pointer, look, driv
   // A profile of shot's own, so that it and the socket it links to go after Chrome, however Chrome stopped, and that socket's folder as the link named it once Chrome had started.
   let profile: string | undefined
   let socket: string | undefined
+  let temp: string | undefined
   try {
     const { PuppeteerError } = await import('puppeteer-core')
     const startup = collector?.begin('startup')
     try {
       server = await serve({ page })
       profile = mkdtempSync(join(tmpdir(), 'threejam-chrome-'))
-      browser = await launchChrome(chrome, { profile, protocolTimeout: callLimit(timeout), signal: killer.signal, ...(collector === undefined ? {} : { switches: ['--enable-precise-memory-info'] }) })
+      temp = shotTemp()
+      browser = await launchChrome(chrome, { profile, ...(temp === undefined ? {} : { temp }), protocolTimeout: callLimit(timeout), signal: killer.signal, ...(collector === undefined ? {} : { switches: ['--enable-precise-memory-info'] }) })
       socket = socketFolder(profile)
       tab = await unlessKilled(killer.signal, browser.newPage())
       await tab.setViewport({ width: 800, height: 600, deviceScaleFactor: 1 })
@@ -255,9 +254,35 @@ async function drawFrames({ dir, at, out, seed, press, hold, pointer, look, driv
     }
     await closeChrome(browser, killer, { stuck: stuck || killer.signal.aborted })
     server?.close()
-    await page.dispose()
-    if (profile !== undefined) removeProfile(profile, socket)
+    try {
+      await page.dispose()
+    } finally {
+      if (profile !== undefined) removeProfile(profile, socket)
+      if (temp !== undefined) {
+        try {
+          rmSync(temp, { recursive: true, force: true, maxRetries: 5 })
+        } catch {
+          // Chrome's helpers may still hold a file; the shot itself has ended.
+        }
+      }
+    }
   }
+}
+
+// A killed Chrome leaves its temporary folders, including ones its profile doesn't link to, so each shot gives Chrome a folder of its own when Chrome's socket still fits there.
+function shotTemp(): string | undefined {
+  if (process.platform !== 'linux') return undefined
+  const base = process.env.TMPDIR ?? tmpdir()
+  if (tmpdirHint(base) !== undefined) return undefined
+  for (const folder of base === '/tmp' ? [base] : [base, '/tmp']) {
+    if (tmpdirHint(join(folder, 'XXXXXX')) !== undefined) continue
+    try {
+      return mkdtempSync(`${folder}${folder.endsWith(sep) ? '' : sep}`)
+    } catch {
+      // Try the next folder, or let Chrome use the temporary folder it would have used.
+    }
+  }
+  return undefined
 }
 
 async function browserHeap(cdp: CDPSession | undefined): Promise<number | null> {

@@ -193,6 +193,8 @@ async function playPage(page: PageModules & { assets: unknown; config: unknown; 
   }
   const drawFrame = () => {
     const s = current()
+    // Only sim returns what ctx.print wrote; a page that runs for long would otherwise keep every line.
+    s.logs.length = 0
     view.draw({ drawables: s.drawables(), eye: s.eye(), lights: s.lights(), world: s.world, tick: s.tick })
   }
   const draw = () => {

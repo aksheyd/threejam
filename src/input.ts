@@ -123,13 +123,21 @@ const CODES: Readonly<Record<string, Key>> = {
 export function keyFromCode(code: string): Key | undefined {
   const letterOrDigit = /^(?:Key([A-Z])|(?:Digit|Numpad)([0-9]))$/.exec(code)
   if (letterOrDigit) return BY_LOWER.get((letterOrDigit[1] ?? letterOrDigit[2]).toLowerCase())
-  return CODES[code]
+  return Object.hasOwn(CODES, code) ? CODES[code] : undefined
 }
 
 interface Span {
   readonly key: Key
   readonly first: number
   readonly last: number
+}
+
+// The input flags that sim, shot, and the page's reset take.
+export interface InputOptions {
+  readonly press?: readonly string[]
+  readonly hold?: readonly string[]
+  readonly pointer?: readonly string[]
+  readonly look?: readonly string[]
 }
 
 export interface ScheduleOptions {
@@ -253,7 +261,18 @@ export interface LookOptions {
 // Each --look applies a relative pointerDelta (DX,DY in screen units) on a tick or span of ticks, like 0.1,0@1-10.
 export function lookMoves({ look, ticks, clip }: LookOptions): (tick: number) => Point | undefined {
   const limit = clip ? Number.MAX_SAFE_INTEGER : ticks
-  const moves = new Map<number, Point>()
+  const moves: Array<{ readonly first: number; readonly last: number; readonly delta: Point }> = []
+  // The index of the first span that starts after tick.
+  const after = (tick: number): number => {
+    let low = 0
+    let high = moves.length
+    while (low < high) {
+      const middle = (low + high) >> 1
+      if (moves[middle].first <= tick) low = middle + 1
+      else high = middle
+    }
+    return low
+  }
   for (const value of look) {
     const match = POINTER.exec(value.trim())
     if (!match) throw new UsageError(`--look ${quote(value)} should look like DX,DY@T or DX,DY@T1-T2 in screen units, like 0.1,0@1-10`)
@@ -261,9 +280,21 @@ export function lookMoves({ look, ticks, clip }: LookOptions): (tick: number) =>
     if (!Number.isFinite(x) || !Number.isFinite(y)) throw new UsageError(`--look ${quote(value)}: DX and DY must be finite numbers`)
     const at = match[3]
     const delta = Object.freeze({ x, y })
+    const add = (first: number, last: number): void => {
+      if (last < first) return
+      const index = after(first)
+      const previous = moves[index - 1]
+      const next = moves[index]
+      if (previous !== undefined && previous.last >= first) {
+        throw new UsageError(`--look ${quote(value)}: another --look already applies on tick ${first}`)
+      }
+      if (next !== undefined && next.first <= last) {
+        throw new UsageError(`--look ${quote(value)}: another --look already applies on tick ${next.first}`)
+      }
+      moves.splice(index, 0, { first, last, delta })
+    }
     if (at === undefined) {
-      if (moves.has(1)) throw new UsageError(`--look ${quote(value)}: another --look already applies on tick 1`)
-      moves.set(1, delta)
+      add(1, 1)
       continue
     }
     for (const part of at.split(',')) {
@@ -272,14 +303,13 @@ export function lookMoves({ look, ticks, clip }: LookOptions): (tick: number) =>
       const first = tickIn('--look', value, span[1], limit)
       const last = span[2] === undefined ? first : span[3] === '' ? ticks : Number(span[3])
       if (last < first) throw new UsageError(`--look ${quote(value)}: span ${part} ends before it starts`)
-      const cap = Math.min(last, ticks)
-      for (let tick = first; tick <= cap; tick++) {
-        if (moves.has(tick)) throw new UsageError(`--look ${quote(value)}: another --look already applies on tick ${tick}`)
-        moves.set(tick, delta)
-      }
+      add(first, Math.min(last, ticks))
     }
   }
-  return (tick) => moves.get(tick)
+  return (tick) => {
+    const move = moves[after(tick) - 1]
+    return move !== undefined && tick <= move.last ? move.delta : undefined
+  }
 }
 
 function onScreen(x: number, y: number): boolean {

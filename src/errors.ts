@@ -46,7 +46,7 @@ export class RunError extends Error {
   readonly tick: number
 
   constructor({ phase, tick, cause }: { phase: Phase; tick: number; cause: unknown }) {
-    super(cause instanceof Error ? cause.message : String(cause), { cause })
+    super(cause instanceof Error ? cause.message : errorText(cause), { cause })
     this.name = 'RunError'
     this.phase = phase
     this.tick = tick
@@ -57,10 +57,12 @@ export function show(value: unknown): string {
   if (typeof value === 'string') return JSON.stringify(value)
   if (typeof value === 'number' || value === undefined || typeof value === 'function') return String(value)
   try {
-    return JSON.stringify(value) ?? String(value)
+    const json: string | undefined = JSON.stringify(value)
+    if (json !== undefined) return json
   } catch {
-    return String(value)
+    // A cycle or a value JSON can't write is shown as text.
   }
+  return errorText(value)
 }
 
 export function quote(text: string): string {
@@ -70,4 +72,13 @@ export function quote(text: string): string {
 // A word of a command that a POSIX shell reads back as it is.
 export function shellWord(word: string): string {
   return /^[\w@%+=:,./-]+$/.test(word) ? word : `'${word.replaceAll("'", "'\\''")}'`
+}
+
+// The text of a thrown value, which may have none, like an object with no prototype.
+export function errorText(value: unknown): string {
+  try {
+    return String(value)
+  } catch {
+    return 'a value that has no text'
+  }
 }

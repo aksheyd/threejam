@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { Session, defineGame, forward, look, simulate, type Entities, type Point3 } from '../src/index.ts'
-import { attach } from '../src/space.ts'
+import { attach, ray, worldToScreen } from '../src/space.ts'
 
 function near(actual: Point3, expected: Point3): void {
   for (const axis of ['x', 'y', 'z'] as const) assert.ok(Math.abs(actual[axis] - expected[axis]) < 1e-9, `${JSON.stringify(actual)} should be ${JSON.stringify(expected)}`)
@@ -89,4 +89,28 @@ test('cameras, lights, and the fields of 3D are checked where they are set, and 
   assert.throws(failing({ ship: { parts: { label: { text: 'A', hud: true } } } }), /entity "ship\.parts\.label": a part is on the screen or in the world with its entity, so set hud on "ship"/)
   const { world } = simulate(defineGame({ entities: { gun: { w: 1, power: 3, range: -2, zoom: 'x2', fov: false } }, update: ({ gun }) => void (gun.power += 1) }), { ticks: 1 })
   assert.deepEqual([world.gun.power, world.gun.range, world.gun.zoom, world.gun.fov], [4, -2, 'x2', false])
+})
+
+test('look faces targets at very large and very small distances', () => {
+  const expected = { x: 0, y: 0, z: 0, yaw: 0.3, pitch: 0 }
+  look(expected, { x: 1, y: 1, z: -1 })
+  for (const scale of [1e-170, 1e-160, 1e155, 1e308]) {
+    const actual = { x: 0, y: 0, z: 0, yaw: 0.3, pitch: 0 }
+    look(actual, { x: scale, y: scale, z: -scale })
+    assert.ok(Math.abs(actual.yaw - expected.yaw) < 1e-12 && Math.abs(actual.pitch - expected.pitch) < 1e-12, `scale ${scale}: ${JSON.stringify(actual)}`)
+  }
+})
+
+test('perspective cameras keep their directions and projections at extreme values', () => {
+  const camera = { x: 0, y: 0, z: 0, angle: 0, yaw: 0, pitch: 0, lens: 'perspective' as const, fov: 1, zoom: 1 }
+  for (const zoom of [1e-200, 1e-300, 1e-320]) {
+    const { direction } = ray({ ...camera, zoom }, { x: 1, y: 1 })
+    near(direction, { x: Math.SQRT1_2, y: Math.SQRT1_2, z: 0 })
+    near(ray({ ...camera, zoom }, { x: 0, y: 0 }).direction, { x: 0, y: 0, z: -1 })
+  }
+  const expected = worldToScreen(camera, { x: 1, y: 0, z: -1 })
+  const actual = worldToScreen(camera, { x: 1e-320, y: 0, z: -1e-320 })
+  assert.ok(expected !== null && actual !== null)
+  assert.ok(Math.abs(actual.x - expected.x) < 1e-9, JSON.stringify(actual))
+  assert.equal(actual.y, 0)
 })

@@ -86,7 +86,14 @@ export function forward({ yaw, pitch }: { readonly yaw: number; readonly pitch: 
 
 // Sets an entity's yaw and pitch so that it faces a point, as a camera that follows something does each tick.
 export function look(entity: { readonly x: number; readonly y: number; readonly z: number; yaw: number; pitch: number }, target: Point3): void {
-  const [x, y, z] = [target.x - entity.x, target.y - entity.y, target.z - entity.z]
+  let [x, y, z] = [target.x - entity.x, target.y - entity.y, target.z - entity.z]
+  // Scale only extreme differences, whose squares overflow or lose precision, so ordinary directions keep their result.
+  const largest = Math.max(Math.abs(x), Math.abs(y), Math.abs(z))
+  if (Number.isFinite(largest) && largest > 0 && (largest > 1e150 || largest < 1e-150)) {
+    x /= largest
+    y /= largest
+    z /= largest
+  }
   const level = Math.sqrt(x * x + z * z)
   if (level === 0 && y === 0) return
   // Straight up or down, any yaw faces the target, so it keeps the one it has.
@@ -107,6 +114,16 @@ export function ray(camera: CameraRayInput, point: Point): { readonly origin: Po
       const scale = tan(camera.fov / 2) / (1.5 * camera.zoom)
       const [x, y] = [point.x * scale, point.y * scale]
       const length = Math.sqrt(x * x + y * y + 1)
+      if (!Number.isFinite(length)) {
+        // The same direction, (x, y, -1) scaled down, when a very small zoom makes x and y too large to square.
+        const z = (1.5 * camera.zoom) / tan(camera.fov / 2)
+        const largest = Math.max(Math.abs(point.x), Math.abs(point.y), z)
+        const a = point.x / largest
+        const b = point.y / largest
+        const c = z / largest
+        const n = Math.sqrt(a * a + b * b + c * c)
+        return { origin: point3(camera.x, camera.y, camera.z), direction: apply(turn, a / n, b / n, -c / n) }
+      }
       return { origin: point3(camera.x, camera.y, camera.z), direction: apply(turn, x / length, y / length, -1 / length) }
     }
     default: {
@@ -133,6 +150,11 @@ export function worldToScreen(camera: CameraRayInput, point: Point3): Point3 | n
       const depth = -lz
       if (depth <= 0) return null
       const scale = (1.5 * camera.zoom) / (tan(camera.fov / 2) * depth)
+      if (!Number.isFinite(scale) || scale === 0) {
+        // Divide by the depth first, so a very near or very far point doesn't overflow or lose the scale.
+        const factor = (1.5 * camera.zoom) / tan(camera.fov / 2)
+        return point3(lx === 0 ? lx : (lx / depth) * factor, ly === 0 ? ly : (ly / depth) * factor, depth)
+      }
       return point3(lx * scale, ly * scale, depth)
     }
     default: {

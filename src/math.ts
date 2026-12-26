@@ -471,4 +471,48 @@ export function atanh(x: number): number {
   return x < 0 ? -value : value
 }
 
-export const PORTABLE = { sin, cos, tan, asin, acos, atan, atan2, exp, expm1, log, log1p, log2, log10, cbrt, sinh, cosh, tanh, asinh, acosh, atanh }
+const abs = Math.abs
+const squareRoot = Math.sqrt
+const apply = Reflect.apply
+
+// Math.abs converts its argument as Math.hypot does, and rejects BigInt.
+function absolute(value: unknown): number {
+  if (typeof value === 'number') return abs(value)
+  const result: unknown = apply(abs, Math, [value])
+  return typeof result === 'number' ? result : NaN
+}
+
+// The compensated sum that V8 uses, so games keep the values they had there.
+export function hypot(...values: unknown[]): number {
+  const count = values.length
+  // Convert every argument before looking at the results, keeping the converted values in this call's own array.
+  for (let i = 0; i < count; i++) values[i] = absolute(values[i])
+  let max = 0
+  let nan = false
+  for (let i = 0; i < count; i++) {
+    const length = values[i]
+    if (typeof length !== 'number') continue
+    if (length === Infinity) return Infinity
+    if (length !== length) nan = true
+    else if (length > max) max = length
+  }
+  if (nan) return NaN
+  if (max === 0) return 0
+  let sum = 0
+  let compensation = 0
+  for (let i = 0; i < count; i++) {
+    const length = values[i]
+    if (typeof length !== 'number') continue
+    const n = length / max
+    const summand = n * n - compensation
+    const preliminary = sum + summand
+    compensation = preliminary - sum - summand
+    sum = preliminary
+  }
+  return squareRoot(sum) * max
+}
+
+// The platform's Math.hypot takes any number of values and reports a length of 2.
+Object.defineProperty(hypot, 'length', { value: 2 })
+
+export const PORTABLE = { sin, cos, tan, asin, acos, atan, atan2, exp, expm1, log, log1p, log2, log10, cbrt, hypot, sinh, cosh, tanh, asinh, acosh, atanh }

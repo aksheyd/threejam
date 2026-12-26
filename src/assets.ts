@@ -113,6 +113,13 @@ export interface Assets {
   readonly sprites: readonly string[]
   // Parsed GLB metadata when the loader or page provides it.
   readonly models?: Models
+  readonly ambiguous?: AmbiguousAssets
+}
+
+// The error for a reconstructed game that reads a file when its callbacks come from different folders.
+export interface AmbiguousAssets {
+  readonly assets?: string
+  readonly models?: string
 }
 
 export type Images = Assets
@@ -120,7 +127,7 @@ export type Images = Assets
 const IMAGES_ARE = "images are .png, .jpg, .jpeg, .webp, .gif, or .svg files in the game's folder, or sprites the game declares"
 const MODELS_ARE = "models are self-contained .glb files in the game's folder"
 
-export function imageProblem(name: string, { files, sprites }: Images): string | undefined {
+export function imageProblem(name: string, { files, sprites, ambiguous }: Images): string | undefined {
   if (!name.includes('.')) {
     if (sprites.includes(name)) return undefined
     const problem = sprites.length === 0 ? `image ${show(name)} isn't an image file or a sprite; ${IMAGES_ARE}` : `no sprite ${show(name)} in the game's sprites, which are ${sprites.join(', ')}`
@@ -128,16 +135,18 @@ export function imageProblem(name: string, { files, sprites }: Images): string |
     return file === undefined ? problem : `${problem}; the folder has ${file}, which image names with its extension`
   }
   if (!isImageFile(name)) return `image ${show(name)} isn't an image file; ${IMAGES_ARE}`
+  if (ambiguous?.assets !== undefined) return ambiguous.assets
   if (files === undefined || files.includes(name)) return undefined
   return `no image ${show(name)} in the game's folder, ${inventory('image', files.filter(isImageFile))}`
 }
 
-export function modelProblem(name: string, { files }: Images): string | undefined {
+export function modelProblem(name: string, { files, ambiguous }: Images): string | undefined {
   if (!isModelFile(name)) {
     const file = files?.find((file) => isModelFile(file) && file.slice(0, file.lastIndexOf('.')) === name)
     const hint = file === undefined ? '' : `; the folder has ${file}, which model names with its extension`
     return `model ${show(name)} isn't a GLB file; ${MODELS_ARE}${hint}`
   }
+  if (ambiguous?.models !== undefined) return ambiguous.models
   if (files === undefined || files.includes(name)) return undefined
   return `no model ${show(name)} in the game's folder, ${inventory('model', files.filter(isModelFile))}`
 }

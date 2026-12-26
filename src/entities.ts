@@ -2,6 +2,7 @@ import { imageProblem, modelProblem, type Images } from './assets.ts'
 import { isColor } from './colors.ts'
 import { GameError, show } from './errors.ts'
 import { undrawable } from './font.ts'
+import { clonePlain } from './guard.ts'
 import { findAnimation } from './glb.ts'
 import { attach } from './space.ts'
 import {
@@ -278,6 +279,9 @@ export function createStore<E extends Entities>(entities: E, images: Images): St
   const gate: Gate = { open: false }
   const add = (name: string, init: unknown): Stored => {
     const entity = createEntity(name, all.length, init, { owner: undefined, images, gate })
+    for (const added of [entity, ...(entity.parts ?? [])]) {
+      if (byName.has(added.name)) throw new GameError(`two entities are named ${show(added.name)}; each entity needs its own name`)
+    }
     all.push(entity, ...(entity.parts ?? []))
     byName.set(entity.name, entity)
     for (const part of entity.parts ?? []) byName.set(part.name, part)
@@ -302,24 +306,27 @@ export function createStore<E extends Entities>(entities: E, images: Images): St
   return { all, byName, live: worldOf(layouts, (e) => e.live) as World<E>, frozen: worldOf(layouts, (e) => e.frozen) as ReadonlyDeep<World<E>>, edit }
 }
 
+// The entity each part's state belongs to, kept out of the printed state; other entities have names of their own, which may also contain ".parts".
+const owners = new WeakMap<object, string | null>()
+
+export function ownerOf(state: EntityState): string | null | undefined {
+  return owners.get(state)
+}
+
 export function stateOf(entity: Stored): EntityState {
   const state: { name: string; [field: string]: Value } = { name: entity.name }
+  if (entity.name.includes('.parts')) owners.set(state, entity.owner?.name ?? null)
   if (entity.kind !== 'data' || entity.parts !== undefined || entity.hasPhysics) for (const field of PLACED) state[field] = toValue(entity.engine[field])
-  for (const field of entity.declared) if (!(field in state)) state[field] = read(entity, field)
+  for (const field of entity.declared) if (!Object.hasOwn(state, field)) put(state, field, read(entity, field))
   for (const field of FIELDS_OF[entity.kind]) {
-    if (!(field in state) && differs(field, entity.engine[field], defaultFor(entity.kind, field))) state[field] = toValue(entity.engine[field])
+    if (!Object.hasOwn(state, field) && differs(field, entity.engine[field], DEFAULTS[field])) state[field] = toValue(entity.engine[field])
   }
   if (entity.hasPhysics) {
     for (const field of PHYSICS_FIELDS) {
-      if (!(field in state) && differs(field, entity.engine[field], DEFAULTS[field])) state[field] = toValue(entity.engine[field])
+      if (!Object.hasOwn(state, field) && differs(field, entity.engine[field], DEFAULTS[field])) state[field] = toValue(entity.engine[field])
     }
   }
   return state
-}
-
-function defaultFor(kind: Kind, field: EngineField): Value | Point3 | null {
-  if (kind === 'camera' && field === 'near') return 0.05
-  return DEFAULTS[field]
 }
 
 function differs(field: EngineField, value: Value | Point3 | null, fallback: Value | Point3 | null): boolean {
@@ -342,7 +349,7 @@ function toValue(value: Value | Point3 | null): Value {
 export function settle(all: readonly Stored[]): void {
   for (const entity of all) {
     Object.assign(entity.starting.engine, entity.engine)
-    for (const [field, value] of Object.entries(entity.custom)) entity.starting.custom[field] = copy(value)
+    for (const [field, value] of Object.entries(entity.custom)) put(entity.starting.custom, field, copy(value))
   }
 }
 
@@ -397,14 +404,31 @@ export function spawn<T extends Common>(group: readonly T[], fields: Spawn<T> = 
     if (stored === undefined) throw new GameError(`spawn takes a group of entities, like world.bullets, but it holds ${show(member)}`)
     if (stored.engine.visible) continue
     if (stored.live !== member || !stored.gate.open) throw new GameError(`entity "${stored.name}" is read-only here; only start and update change the game`)
-    for (const entity of [stored, ...(stored.parts ?? [])]) {
-      Object.assign(entity.engine, entity.starting.engine)
-      entity.anim.explicitTime = false
-      for (const [field, value] of Object.entries(entity.starting.custom)) entity.custom[field] = copy(value)
+    const members = [stored, ...(stored.parts ?? [])]
+    const changes = Object.entries(fields)
+    const before = (changes.length === 0 ? [] : members).map((entity) => ({
+      entity,
+      engine: { ...entity.engine },
+      custom: Object.entries(entity.custom),
+      explicitTime: entity.anim.explicitTime,
+    }))
+    try {
+      for (const entity of members) {
+        Object.assign(entity.engine, entity.starting.engine)
+        entity.anim.explicitTime = false
+        for (const [field, value] of Object.entries(entity.starting.custom)) put(entity.custom, field, copy(value))
+      }
+      for (const [field, value] of changes) Reflect.set(member, field, value)
+      member.visible = true
+    } catch (error) {
+      for (const saved of before) {
+        Object.assign(saved.entity.engine, saved.engine)
+        for (const [field, value] of saved.custom) put(saved.entity.custom, field, value)
+        saved.entity.anim.explicitTime = saved.explicitTime
+      }
+      throw error
     }
-    for (const [field, value] of Object.entries(fields)) Reflect.set(member, field, value)
     stored.spawns.count += 1
-    member.visible = true
     return member
   }
   return undefined
@@ -445,7 +469,7 @@ function createEntity(name: string, order: number, init: unknown, { owner, image
     const schema = declaredSchema(where, field, raw)
     if (schema !== undefined) schemas.set(field, schema)
     assign(base, field, isChoice(raw) ? chosen(where, field, raw) : isList(raw) ? raw.items : isMaybe(raw) ? null : raw)
-    if (!isEngineField(base, field)) initial[field] = custom[field]
+    if (!isEngineField(base, field)) put(initial, field, custom[field])
   }
   if (hasPhysics && !('collider' in init) && base.engine.rigidbody !== 'none') {
     base.engine.collider = defaultColliderFor(kind, base.engine.shape)
@@ -465,7 +489,8 @@ function createParts(entity: Base, init: unknown): Parts {
   const part = (suffix: string, index: number, fields: unknown) =>
     createEntity(`${entity.name}.parts${suffix}`, entity.order + 1 + index, fields, { owner: entity, images: entity.images, gate: entity.gate })
   if (Array.isArray(init)) {
-    const all = init.map((fields: unknown, i) => part(`[${i}]`, i, fields))
+    // Every index, holes too, so a missing part fails as a part that isn't an object does.
+    const all = Array.from(init, (fields: unknown, i) => part(`[${i}]`, i, fields))
     return { all, live: Object.freeze(all.map((p) => p.live)), frozen: Object.freeze(all.map((p) => p.frozen)) }
   }
   if (!isPlain(init)) throw new GameError(`entity "${entity.name}": parts must be an object of named parts or an array of parts, got ${show(init)}`)
@@ -515,7 +540,7 @@ function exampleSchema(where: string, field: string, path: string, example: unkn
 function assign(entity: Base, field: string, value: unknown): void {
   const schema = entity.schemas.get(field)
   if (isEngineField(entity, field)) setEngine(entity, field, schema === undefined ? value : conform(`entity "${entity.name}"`, field, schema, value))
-  else entity.custom[field] = schema === undefined ? customValue(entity, field, value) : conform(`entity "${entity.name}"`, field, schema, value)
+  else put(entity.custom, field, schema === undefined ? customValue(entity, field, value) : conform(`entity "${entity.name}"`, field, schema, value))
 }
 
 function hasEngineField(entity: Base, field: EngineField): boolean {
@@ -648,6 +673,7 @@ function setEngine(entity: Base, field: EngineField, value: unknown): void {
       throw new GameError(`${where}: ${field} is updated by the physics engine and cannot be assigned`)
     case 'lens':
       if (!isLens(value)) throw new GameError(`${where}: lens must be "orthographic" or "perspective", got ${show(value)}`)
+      if (value === 'perspective' && fields.near <= 0) throw new GameError(`${where}: near must be greater than 0 for a perspective camera, got ${show(fields.near)}`)
       fields.lens = value
       return
     case 'light':
@@ -694,8 +720,8 @@ function setEngine(entity: Base, field: EngineField, value: unknown): void {
       if (typeof value !== 'string') throw new GameError(`${where}: model must be the name of a GLB file, like "hero.glb", or "" for none, got ${show(value)}`)
       const problem = value === '' ? undefined : modelProblem(value, entity.images)
       if (problem !== undefined) throw new GameError(`${where}: ${problem}`)
-      fields.model = value
       if (fields.animation !== '') checkAnimation(entity, value, fields.animation)
+      fields.model = value
       return
     }
     case 'animation': {
@@ -723,10 +749,13 @@ function setEngine(entity: Base, field: EngineField, value: unknown): void {
 
 function customValue(entity: Base, field: string, value: unknown): Value {
   const clean = data(`entity "${entity.name}"`, field, value)
-  const start = entity.initial[field]
+  const start = Object.hasOwn(entity.initial, field) ? entity.initial[field] : undefined
   if (start === undefined || start === null || kindOfValue(start) === kindOfValue(clean)) return clean
   throw new GameError(`entity "${entity.name}": ${field} started as ${kindOfValue(start)}, so it can't become ${show(value)}`)
 }
+
+// Typed lists whose pop, shift, or splice is removing items; those methods delete only items past the new end.
+const removing = new WeakMap<object, number>()
 
 function entityProxy(entity: Base, live: boolean, parts: object | undefined): Entity {
   const where = `entity "${entity.name}"`
@@ -734,26 +763,63 @@ function entityProxy(entity: Base, live: boolean, parts: object | undefined): En
   const views = new WeakMap<object, object>()
   // Values are copied on assignment, so each object lives in one place and keeps the schema it was checked with.
   const view = (target: object, path: string, schema: Container): object => {
-    const proxy = new Proxy(target, {
+    const removals = new Map<string, { readonly original: unknown; readonly wrapper: Function }>()
+    const proxy: object = new Proxy(target, {
       get(t, prop) {
         const value: unknown = Reflect.get(t, prop)
+        if ((prop === 'pop' || prop === 'shift' || prop === 'splice') && (schema.kind === 'list' || (schema.kind === 'any' && Array.isArray(t))) && typeof value === 'function') {
+          const known = removals.get(prop)
+          if (known !== undefined && known.original === value) return known.wrapper
+          const wrapper = function (this: unknown, ...args: unknown[]): unknown {
+            if (this !== proxy) return Reflect.apply(value, this, args)
+            // splice converts its positions before it changes the array, and a conversion can run game code, which may not delete items.
+            if (prop === 'splice') {
+              for (let i = 0; i < Math.min(2, args.length); i++) args[i] = Number(args[i])
+            }
+            const before = removing.get(t) ?? 0
+            removing.set(t, before + 1)
+            try {
+              return Reflect.apply(value, this, args)
+            } finally {
+              if (before === 0) removing.delete(t)
+              else removing.set(t, before)
+            }
+          }
+          removals.set(prop, { original: value, wrapper })
+          return wrapper
+        }
         if (typeof prop !== 'string' || value === null || typeof value !== 'object') return value
         return views.get(value) ?? view(value, path + step(t, prop), container(within(schema, prop)))
       },
       set(t, prop, value) {
         if (!live || !entity.gate.open) throw readOnly()
         if (typeof prop === 'symbol') throw new GameError(`${where}: ${path} can't hold symbol keys`)
-        return Reflect.set(t, prop, change(where, path, schema, t, prop, value))
+        const stored = change(where, path, schema, t, prop, value)
+        if (prop === '__proto__') {
+          Object.defineProperty(t, prop, { value: stored, writable: true, enumerable: true, configurable: true })
+          return true
+        }
+        return Reflect.set(t, prop, stored)
       },
       deleteProperty(t, prop) {
         if (!live || !entity.gate.open) throw readOnly()
         if (schema.kind === 'tuple' || schema.kind === 'record') {
           throw new GameError(`${where}: can't delete ${path}${step(t, String(prop))}, since ${path} holds ${describe(schema)}`)
         }
+        if ((schema.kind === 'list' || (schema.kind === 'any' && Array.isArray(t))) && typeof prop === 'string' && isIndex(prop) && Object.hasOwn(t, prop) && !removing.has(t)) {
+          throw new GameError(`${where}: can't delete ${path}[${prop}], which would leave a gap; use ${path}.splice(${prop}, 1) or ${path}.pop()`)
+        }
         return Reflect.deleteProperty(t, prop)
       },
-      defineProperty(_, prop) {
-        throw new GameError(`${where}: assign ${path}${String(prop)} instead of defining it`)
+      defineProperty(t, prop) {
+        throw new GameError(`${where}: assign ${path}${step(t, String(prop))} instead of defining it`)
+      },
+      setPrototypeOf(t, proto) {
+        if (Object.getPrototypeOf(t) === proto) return true
+        throw new GameError(`${where}: ${path} keeps its prototype`)
+      },
+      preventExtensions() {
+        throw new GameError(`${where}: ${path} can't be frozen or sealed`)
       },
     })
     views.set(target, proxy)
@@ -808,6 +874,13 @@ function entityProxy(entity: Base, live: boolean, parts: object | undefined): En
     defineProperty(_, prop) {
       throw new GameError(`can't define ${String(prop)} on ${where}; assign it instead`)
     },
+    setPrototypeOf(t, proto) {
+      if (Object.getPrototypeOf(t) === proto) return true
+      throw new GameError(`${where} keeps its prototype`)
+    },
+    preventExtensions() {
+      throw new GameError(`${where} can't be frozen or sealed`)
+    },
   }
   // The handler answers for exactly the fields this entity declares plus its engine fields and name.
   return new Proxy({}, handler) as Entity
@@ -845,6 +918,13 @@ function namedMembers(members: ReadonlyMap<string, unknown>, missing: (key: stri
       getOwnPropertyDescriptor(_, prop) {
         if (typeof prop === 'symbol' || !members.has(prop)) return undefined
         return { value: members.get(prop), writable: false, enumerable: true, configurable: true }
+      },
+      setPrototypeOf(t, proto) {
+        if (Object.getPrototypeOf(t) === proto) return true
+        throw new GameError('the engine keeps the prototype of its entities')
+      },
+      preventExtensions() {
+        throw new GameError("the engine's entities can't be frozen or sealed")
       },
     },
   )
@@ -914,10 +994,14 @@ function positive(where: string, field: string, value: unknown): number {
 function data(where: string, path: string, value: unknown): Value {
   if (value === null || typeof value === 'string' || typeof value === 'boolean') return value
   if (typeof value === 'number') return finite(where, path, value)
-  if (Array.isArray(value)) return value.map((item, i) => data(where, `${path}[${i}]`, item))
+  if (Array.isArray(value)) {
+    const items: Value[] = []
+    for (let i = 0; i < value.length; i++) items.push(data(where, `${path}[${i}]`, value[i]))
+    return items
+  }
   if (isPlain(value)) {
     const out: Fields = {}
-    for (const [key, item] of Object.entries(value)) out[key] = data(where, `${path}.${key}`, item)
+    for (const [key, item] of Object.entries(value)) put(out, key, data(where, `${path}.${key}`, item))
     return out
   }
   throw new GameError(`${where}: ${path} must be a number, string, boolean, null, array, or plain object, got ${show(value)}`)
@@ -953,7 +1037,11 @@ function conform(where: string, path: string, schema: Schema, value: unknown, sh
       break
     }
     case 'list':
-      if (Array.isArray(value)) return value.map((item: unknown, i) => conform(where, `${path}[${i}]`, schema.item, item))
+      if (Array.isArray(value)) {
+        const items: Value[] = []
+        for (let i = 0; i < value.length; i++) items.push(conform(where, `${path}[${i}]`, schema.item, value[i]))
+        return items
+      }
       break
     case 'maybe':
       return value === null ? null : conform(where, path, schema.value, value, shown)
@@ -970,7 +1058,14 @@ function change(where: string, path: string, schema: Container, target: object, 
   const size = Array.isArray(target) ? target.length : 0
   switch (schema.kind) {
     case 'any':
-      return Array.isArray(target) && prop === 'length' ? value : data(where, path + step(target, prop), value)
+      if (!Array.isArray(target)) return data(where, path + step(target, prop), value)
+      if (prop === 'length') {
+        if (typeof value === 'number' && value <= size) return value
+        throw new GameError(`${where}: ${path} grows only by adding items, like ${path}.push(item)`)
+      }
+      if (!isIndex(prop)) throw new GameError(`${where}: ${path} is an array, so it can't have "${prop}"`)
+      if (Number(prop) > size) throw new GameError(`${where}: ${path}[${prop}] would leave a gap, since ${path} has ${size} items`)
+      return data(where, path + step(target, prop), value)
     case 'list':
       if (prop === 'length') {
         if (typeof value === 'number' && value <= size) return value
@@ -1114,8 +1209,17 @@ function listed(options: readonly string[]): string {
   return options.map((option) => JSON.stringify(option)).join(', ')
 }
 
+// Assignment to __proto__ would change the object's prototype instead of storing the key.
+function put(target: Fields, key: string, value: Value): void {
+  if (key === '__proto__') Object.defineProperty(target, key, { value, writable: true, enumerable: true, configurable: true })
+  else target[key] = value
+}
+
+const cloneAtLoad: ((value: unknown) => unknown) | undefined = typeof structuredClone === 'function' ? structuredClone.bind(globalThis) : undefined
+
 function copy(value: Value): Value {
-  return value !== null && typeof value === 'object' ? structuredClone(value) : value
+  if (value === null || typeof value !== 'object') return value
+  return (cloneAtLoad ?? clonePlain)(value) as Value
 }
 
 function isPlain(value: unknown): value is Record<string, unknown> {

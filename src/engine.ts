@@ -1,10 +1,10 @@
-import { parseSprites, soundEntry } from './assets.ts'
+import { isSoundFile, parseSprites, soundEntry, type AmbiguousAssets } from './assets.ts'
 import { isColor } from './colors.ts'
-import { createStore, drawableOf, eyeOf, lightsOf, settle, stateOf, type Store } from './entities.ts'
+import { createStore, ownerOf, drawableOf, eyeOf, lightsOf, settle, stateOf, type Store } from './entities.ts'
 import { GameError, RunError, UsageError, quote, show } from './errors.ts'
 import { type ModelInfo, type Models } from './glb.ts'
-import { guarded, newRun, throughout } from './guard.ts'
-import { InputState, controlsOf, lookMoves, pointerMoves, schedule } from './input.ts'
+import { guarded, inRun, newRun, throughout, type GuardState } from './guard.ts'
+import { InputState, type InputOptions, controlsOf, lookMoves, pointerMoves, schedule } from './input.ts'
 import { MAX_JOINTS, jointProblem } from './joints.ts'
 import { metrics } from './metrics.ts'
 import { PhysicsWorld } from './physics.ts'
@@ -54,6 +54,15 @@ export interface SessionOptions {
 
 // Set by the Node entry when a game has models and no folder was found to read them from.
 export const MODELS_MISSING: unique symbol = Symbol.for('threejam.modelsMissing')
+export const FOLDER_AMBIGUOUS: unique symbol = Symbol.for('threejam.folderAmbiguous')
+
+const guards = new WeakMap<object, GuardState>()
+
+// Runs a driver factory under the same guard as the session that will use the driver.
+export function sessionGuard<T>(session: object, fn: () => T): T {
+  const state = guards.get(session)
+  return state === undefined ? guarded(fn) : inRun(state, fn)
+}
 
 export class Session<E extends Entities = Entities> {
   readonly game: Game<E>
@@ -68,14 +77,19 @@ export class Session<E extends Entities = Entities> {
   #held: readonly Key[] = Object.freeze([])
   #ctx: Context
   #driverRandom: () => number
+  readonly #guard: GuardState
 
   constructor(game: Game<E>, options: SessionOptions = {}) {
-    newRun()
+    const problem = gameProblem(game)
+    if (problem !== undefined) throw new GameError(problem)
+    this.#guard = newRun()
+    guards.set(this, this.#guard)
     this.game = game
     this.seed = checkSeed(options.seed ?? 0)
     const files = options.assets === undefined ? undefined : Object.freeze([...options.assets])
     this.#models = options.models ?? Object.freeze({})
-    this.#store = createStore(game.entities, { files, sprites: [...parseSprites(game.sprites).keys()], models: options.models })
+    const ambiguous = Reflect.get(options, FOLDER_AMBIGUOUS) as AmbiguousAssets | undefined
+    this.#store = createStore(game.entities, { files, sprites: [...parseSprites(game.sprites).keys()], models: options.models, ...(ambiguous === undefined ? {} : { ambiguous }) })
     const store = this.#store
     store.edit(() => {
       for (const assignment of options.set ?? []) applySet(store, assignment)
@@ -117,7 +131,9 @@ export class Session<E extends Entities = Entities> {
         this.logs.push({ tick: this.#tick, text: values.map((value) => (typeof value === 'string' ? value : show(value))).join(' ') })
       },
       play: (sound: unknown, options?: unknown) => {
-        this.sounds.push(soundEntry({ tick: this.#tick, sound, options, files }))
+        const entry = soundEntry({ tick: this.#tick, sound, options, files })
+        if (ambiguous?.assets !== undefined && isSoundFile(entry.name)) throw new UsageError(ambiguous.assets)
+        this.sounds.push(entry)
       },
       applyForce: (entity: EntityRef, force: Point3, at?: Point3) => physics.applyForce(entity, force, at),
       applyImpulse: (entity: EntityRef, impulse: Point3, at?: Point3) => physics.applyImpulse(entity, impulse, at),
@@ -130,7 +146,10 @@ export class Session<E extends Entities = Entities> {
       slide: (shape: QueryShape, displacement: Point3, opts?: SlideOptions) => physics.slide(shape, displacement, opts),
       moveAndSlide: (entity: EntityRef, displacement: Point3, opts?: SlideOptions) => physics.moveAndSlide(entity, displacement, opts),
       pick: (point?: Point, opts?: PickOptions) => physics.pick(point ?? input.pointer, opts),
-      modelInfo: (name: string) => modelInfoLookup(session.#models, name, files),
+      modelInfo: (name: string) => {
+        if (ambiguous?.models !== undefined && typeof name === 'string') throw new UsageError(ambiguous.models)
+        return modelInfoLookup(session.#models, name, files)
+      },
     })
   }
 
@@ -170,6 +189,14 @@ export class Session<E extends Entities = Entities> {
     const collector = (typeof THREEJAM_INCLUDE_METRICS === 'undefined' || THREEJAM_INCLUDE_METRICS) ? metrics.collector : undefined
     if (collector === undefined) this.#physics.step(DT)
     else collector.measure('physics', () => this.#physics.step(DT))
+    for (const entity of this.#store.all) {
+      const e = entity.engine
+      if (!entity.hasPhysics || e.rigidbody !== 'dynamic' || !e.visible) continue
+      if (!Number.isFinite(e.x) || !Number.isFinite(e.y) || !Number.isFinite(e.z) || !Number.isFinite(e.vx) || !Number.isFinite(e.vy) || !Number.isFinite(e.vz) ||
+          !Number.isFinite(e.yaw) || !Number.isFinite(e.pitch) || !Number.isFinite(e.angle) || !Number.isFinite(e.vYaw) || !Number.isFinite(e.vPitch) || !Number.isFinite(e.vAngle)) {
+        throw new RunError({ phase: 'update', tick: this.#tick, cause: new GameError(`physics left entity "${entity.name}" with a position, rotation, or velocity that isn't finite at tick ${this.#tick}`) })
+      }
+    }
     this.#advanceAnimations(DT)
   }
 
@@ -212,8 +239,8 @@ export class Session<E extends Entities = Entities> {
   #run(phase: 'start' | 'update' | 'driver', tick: number, fn: () => void): void {
     try {
       // A driver sees only the read-only world, so the live one stays shut to it.
-      if (phase === 'driver') guarded(fn)
-      else this.#store.edit(() => guarded(fn))
+      if (phase === 'driver') inRun(this.#guard, fn)
+      else this.#store.edit(() => inRun(this.#guard, fn))
     } catch (cause) {
       throw new RunError({ phase, tick, cause })
     }
@@ -228,7 +255,7 @@ function gravityOf(value: Game['gravity']): Point3 {
 
 function modelInfoLookup(models: Models, name: string, files: readonly string[] | undefined): ModelInfo {
   if (typeof name !== 'string') throw new GameError(`modelInfo takes a GLB file name, got ${show(name)}`)
-  const info = models[name]
+  const info = Object.hasOwn(models, name) ? models[name] : undefined
   if (info !== undefined) return info
   const known = Object.keys(models)
   if (known.length > 0) throw new GameError(`no model ${show(name)} in the game's folder, which has ${known.join(', ')}`)
@@ -239,12 +266,8 @@ function modelInfoLookup(models: Models, name: string, files: readonly string[] 
   })
 }
 
-export interface SimOptions<E extends Entities = Entities> extends SessionOptions {
+export interface SimOptions<E extends Entities = Entities> extends SessionOptions, InputOptions {
   readonly ticks: number
-  readonly press?: readonly string[]
-  readonly hold?: readonly string[]
-  readonly pointer?: readonly string[]
-  readonly look?: readonly string[]
   readonly drive?: Drive<E>
   // Stops the run after the first tick this returns true, so ticks becomes the most it runs.
   readonly until?: (frame: { readonly world: ReadonlyDeep<World<E>>; readonly tick: number }) => boolean
@@ -291,7 +314,7 @@ export function simulate<E extends Entities>(game: Game<E>, options: SimOptions<
     let driver: Driver<E> | undefined
     try {
       // A defineDriver factory is driver code too.
-      driver = drive === undefined ? undefined : guarded(() => driverFor(drive))
+      driver = drive === undefined ? undefined : sessionGuard(session, () => driverFor(drive))
       session.start()
     } catch (error) {
       startup?.end(true)
@@ -318,15 +341,23 @@ export function pick(entities: readonly EntityState[], only: string | undefined)
     .map((pattern) => pattern.trim())
     .filter(Boolean)
   for (const pattern of patterns) {
-    if (!entities.some((entity) => picks(pattern, entity.name))) throw new UsageError(`--only "${pattern}" matches no entity`)
+    if (!entities.some((entity) => picks(pattern, entity))) throw new UsageError(`--only "${pattern}" matches no entity`)
   }
-  return entities.filter((entity) => patterns.some((pattern) => picks(pattern, entity.name)))
+  return entities.filter((entity) => patterns.some((pattern) => picks(pattern, entity)))
 }
 
 // Printing an entity prints its parts too, so a pattern that picks an entity also picks its parts.
-function picks(pattern: string, name: string): boolean {
-  const owner = name.indexOf('.parts')
-  return matches(pattern, name) || (owner > 0 && matches(pattern, name.slice(0, owner)))
+function picks(pattern: string, entity: EntityState): boolean {
+  const { name } = entity
+  if (matches(pattern, name)) return true
+  const known = ownerOf(entity)
+  if (known !== undefined) return known !== null && matches(pattern, known)
+  // A copied state no longer says which entity owns it, so infer the owner from the way parts are named.
+  for (let owner = name.indexOf('.parts'); owner !== -1; owner = name.indexOf('.parts', owner + 1)) {
+    const rest = name.slice(owner + '.parts'.length)
+    if (owner > 0 && (rest.startsWith('.') || /^\[\d+\]$/.test(rest))) return matches(pattern, name.slice(0, owner))
+  }
+  return false
 }
 
 export function parseGame(value: unknown): Game {

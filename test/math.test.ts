@@ -63,3 +63,45 @@ test('game code sees the portable math while it runs, and the platform gets its 
   assert.deepEqual(seen, [true, true])
   assert.notEqual(Math.sin, PORTABLE.sin)
 })
+
+test('portable hypot gives the same length as the platform for any number of values', () => {
+  assert.equal(PORTABLE.hypot.length, Math.hypot.length)
+  const cases: number[][] = [[], [0], [-0, 0], [3, 4], [1, 2, 3], [Number.MIN_VALUE, Number.MIN_VALUE], [Number.MAX_VALUE, Number.MAX_VALUE], [NaN, 1], [NaN, -Infinity]]
+  for (let i = 1; i <= 100; i++) cases.push([i / 7, i / 11, i / 13])
+  assert.deepEqual(cases.map((values) => PORTABLE.hypot(...values)), cases.map((values) => Math.hypot(...values)))
+  let converted = 0
+  assert.equal(PORTABLE.hypot(Infinity, { valueOf() { converted++; return 1 } }), Infinity)
+  assert.equal(converted, 1)
+  assert.throws(() => PORTABLE.hypot(Infinity, Symbol('x')), TypeError)
+})
+
+test('portable hypot rejects BigInt and ignores array methods a game replaced', () => {
+  const game = defineGame({
+    entities: { state: { length: 0, errors: '' } },
+    update(w) {
+      const errors: string[] = []
+      for (const value of [1n, Object(1n), { valueOf: () => 1n }]) {
+        try {
+          Reflect.apply(Math.hypot, Math, [Infinity, value])
+          errors.push('none')
+        } catch (error) {
+          errors.push(error instanceof Error ? error.message : String(error))
+        }
+      }
+      const iterator = Array.prototype[Symbol.iterator]
+      const map = Array.prototype.map
+      try {
+        Reflect.set(Array.prototype, Symbol.iterator, function* () { yield 9 })
+        Reflect.set(Array.prototype, 'map', function () { return [9] })
+        w.state.length = Math.hypot(3, 4)
+      } finally {
+        Array.prototype[Symbol.iterator] = iterator
+        Array.prototype.map = map
+      }
+      w.state.errors = errors[0] + '|' + errors[1] + '|' + errors[2]
+    },
+  })
+  const { world } = simulate(game, { ticks: 1 })
+  assert.equal(world.state.length, 5)
+  assert.equal(world.state.errors, Array(3).fill('Cannot convert a BigInt value to a number').join('|'))
+})

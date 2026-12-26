@@ -388,7 +388,9 @@ function child(settings: { key: string; bundle: string; metrics: string }): void
       new vm.Script(code, { filename: settings.bundle, importModuleDynamically }).runInContext(realm)
     }
     const { where } = realm[settings.key]
-    const call = `globalThis[${JSON.stringify(settings.key)}].run(${JSON.stringify(request)})`
+    // The game sees no bridge to the child, as a page has none.
+    const key = JSON.stringify(settings.key)
+    const call = `((bridge) => bridge.run(${JSON.stringify(request)}))((() => { const bridge = globalThis[${key}]; delete globalThis[${key}]; return bridge })())`
     let reply: unknown
     try {
       reply = new vm.Script(call, { filename: 'threejam-run', importModuleDynamically }).runInContext(realm, { timeout })

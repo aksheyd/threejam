@@ -82,11 +82,42 @@ let running = 0
 let raised = 0
 let plans: Readonly<Record<Window, readonly Swap[]>> | undefined
 // What game code put in place of a swapped property, or null where it deleted one. sim keeps the guard up for a whole run and a page lowers it between batches of ticks, so each raise puts these back, and game code sees one run whatever the batches.
-const theirs = new Map<Swap, PropertyDescriptor | null>()
+export type GuardState = Map<Swap, PropertyDescriptor | null>
+let theirs: GuardState = new Map()
+let lowerActive: (() => void) | undefined
+let activeWindow: Window = 'run'
 
 // Each run starts with the guard's own stand-ins, whatever game code put in their place in the run before.
-export function newRun(): void {
-  theirs.clear()
+export function newRun(): GuardState {
+  return new Map()
+}
+
+function select(state: GuardState): void {
+  if (theirs === state) return
+  if (raised > 0) {
+    lowerActive?.()
+    theirs = state
+    lowerActive = raise(activeWindow)
+  } else {
+    theirs = state
+  }
+}
+
+let activeRuns = 0
+const defaultState: GuardState = theirs
+
+export function inRun<T>(state: GuardState, fn: () => T): T {
+  const previous = theirs
+  // An outer throughout keeps the session's state between its ticks; a session nested in another gives the outer one back.
+  const restore = raised === 0 || activeRuns > 0
+  select(state)
+  activeRuns += 1
+  try {
+    return guarded(fn)
+  } finally {
+    activeRuns -= 1
+    if (restore) select(previous)
+  }
 }
 
 // Swaps the clock, unseeded randomness, timers, garbage collection, the locale, and the time zone for errors or fixed values, and Math's functions for portable ones, while fn runs. It changes the platform's own objects, not only the globals that name them, so no prototype or constructor game code can walk to leads back to the originals; it keeps runs repeatable, not code contained.
@@ -116,13 +147,22 @@ export function throughout<T>(ticks: () => T): T {
 }
 
 function up<T>(window: Window, fn: () => T): T {
-  const lower = raised === 0 ? raise(window) : undefined
+  const outer = raised === 0
+  if (outer) {
+    activeWindow = window
+    lowerActive = raise(window)
+  }
   raised += 1
   try {
     return fn()
   } finally {
     raised -= 1
-    lower?.()
+    if (outer) {
+      const lower = lowerActive
+      lowerActive = undefined
+      lower?.()
+      theirs = defaultState
+    }
   }
 }
 
@@ -216,8 +256,19 @@ function dates(): Change[] {
     construct(target, args, newTarget) {
       if (args.length === 0) refuse('new Date()', CLOCK)
       if (args.length > 1) refuse('new Date(year, month, ...)', `${ZONE}, so use new Date(Date.UTC(year, month, ...))`)
-      checkDate(args[0], 'new Date')
-      return Reflect.construct(target, args, newTarget)
+      let value: unknown = args[0]
+      if (isObject(value) || typeof value === 'function') {
+        let existing = false
+        try {
+          Reflect.apply(dateTime, value, [])
+          existing = true
+        } catch {
+          // Other objects convert to a primitive before Date reads them.
+        }
+        if (!existing) value = toPrimitive(value)
+      }
+      checkDate(value, 'new Date')
+      return Reflect.construct(target, [value], newTarget)
     },
   })
   const parse = native.parse
@@ -225,7 +276,20 @@ function dates(): Change[] {
     { owner: globalThis, key: 'Date', value: date },
     { owner: prototype, key: 'constructor', value: date },
     { owner: native, key: 'now', value: blocked('Date.now()', CLOCK) },
-    { owner: native, key: 'parse', value: (text: unknown) => (checkDate(text, 'Date.parse'), Reflect.apply(parse, native, [text])) },
+    {
+      owner: native,
+      key: 'parse',
+      value: (text: unknown) => {
+        let value = text
+        if (isObject(text) || typeof text === 'function') {
+          const primitive = toPrimitive(text, 'string')
+          if (typeof primitive === 'symbol') throw new TypeError('Cannot convert a Symbol value to a string')
+          value = String(primitive)
+        }
+        checkDate(value, 'Date.parse')
+        return Reflect.apply(parse, native, [value])
+      },
+    },
   ]
   for (const [key, instead] of LOCAL_TIME) {
     if (typeof Reflect.get(prototype, key) === 'function') changes.push({ owner: prototype, key, value: blocked(`date.${key}()`, `${ZONE}, so use ${instead}`) })
@@ -235,6 +299,25 @@ function dates(): Change[] {
     if (typeof method === 'function') changes.push({ owner: prototype, key, value: inLocale(method, true) })
   }
   return changes
+}
+
+const dateTime: Function = Date.prototype.getTime
+
+function toPrimitive(value: object, hint: 'default' | 'string' = 'default'): unknown {
+  const exotic: unknown = Reflect.get(value, Symbol.toPrimitive)
+  if (exotic !== undefined && exotic !== null) {
+    if (typeof exotic !== 'function') throw new TypeError('Symbol.toPrimitive is not a function')
+    const result: unknown = Reflect.apply(exotic, value, [hint])
+    if (!isObject(result) && typeof result !== 'function') return result
+    throw new TypeError('Cannot convert object to primitive value')
+  }
+  for (const key of hint === 'string' ? ['toString', 'valueOf'] : ['valueOf', 'toString']) {
+    const method: unknown = Reflect.get(value, key)
+    if (typeof method !== 'function') continue
+    const result: unknown = Reflect.apply(method, value, [])
+    if (!isObject(result) && typeof result !== 'function') return result
+  }
+  throw new TypeError('Cannot convert object to primitive value')
 }
 
 function checkDate(value: unknown, call: string): void {

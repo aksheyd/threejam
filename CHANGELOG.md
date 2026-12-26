@@ -4,9 +4,43 @@ Every release of [`threejam`](https://www.npmjs.com/package/threejam), newest fi
 
 ## Unreleased
 
+### Breaking changes
+
+- Plain arrays in game state refuse holes and extra properties, as typed lists do. Fill a sparse grid with `null`, or use an object, and keep extra data in separate fields.
+- A reconstructed library game whose callbacks are used by games in different folders with different files needs `{ folder }`, or `{ models }` and `{ assets }`, when it uses an image, sound file, or model.
+- Two entities or parts can't have the same name. Rename one of them.
+- Text refuses characters outside the pixel font, such as `ſ`, that uppercase to one of its letters. Use the letters of the font.
+- `SharedArrayBuffer` is `undefined` in sim, as it is in a normal browser page.
+
 ### Added
 
 - `benchmark` measures startup, simulation throughput, screenshots, memory, and parallel runs of built-in 2D and 3D games.
+
+### Fixed
+
+- `Math.hypot` rejects BigInt values as the platform does, and `pick()` recognizes parts by their naming in copied state.
+- A missing entry in an array of parts gives an error naming that part, and the portable `Math.hypot` reports the same function length as the platform's.
+
+- Perspective cameras give a direction and a projection at very small zoom and very small distances.
+
+- Printing a circular object with no prototype, or assigning one to an entity, gives the usual text or game error.
+
+- `--only` and `pick()` select an entity's own parts, even when entity names contain `.parts`.
+
+- `look` faces targets that are extremely far away or extremely close.
+
+- `Math.hypot` gives the same result in every browser during `start`, `update`, and drivers.
+- Custom fields and nested data keep names such as `toString` and `__proto__`, and typed lists refuse holes.
+- A perspective camera needs a positive `near` whatever order its fields are set in, and a refused change of model leaves the previous model in place.
+- Entities and their nested data refuse changes to their prototype and attempts to make them non-extensible.
+- A failed spawn leaves the entity and its parts as they were, and two entities can't have the same name.
+- Each session keeps its own changes to built-in functions, the engine copies game data independently of those changes, and dates refuse objects that turn into strings that depend on the time zone.
+- Library sessions refuse invalid game settings, as sim does.
+- Plain arrays refuse holes, as typed lists do, and text refuses characters outside the pixel font that uppercase to one of its letters.
+- A reconstructed library game whose callbacks are used in different folders reads the same files as before when those folders hold the same assets, and otherwise fails only when it uses an image, sound file, or model, unless the caller passes a folder or the files.
+- sim gives games the same globals as a page does, and a page discards printed lines, which only sim returns.
+- check, sim, shot, run, and export refuse asynchronous `start` and `update` callbacks in the sandbox, as the browser does.
+- shot removes every temporary folder its Chrome made on Linux, even when Chrome is stopped.
 
 ## [0.0.8](https://github.com/aksheyd/threejam/compare/v0.0.7...v0.0.8) - 2026-12-26
 
