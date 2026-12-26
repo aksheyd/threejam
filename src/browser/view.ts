@@ -1,7 +1,7 @@
 import * as THREE from 'three'
 import { FONT_ADVANCE, FONT_ROWS, glyph } from '../font.ts'
 import type { Drawable, Entities, EntitiesOf, Eye, Fog, Game, Light, ReadonlyDeep, Shape, World } from '../types.ts'
-import { cloneModel, isModelObject, type LoadedModel } from './models.ts'
+import { cloneModel, disposePrimitiveSkin, isModelObject, updatePrimitiveSkins, type LoadedModel } from './models.ts'
 
 // Flat shapes and text show their color as it is, with a MeshBasicMaterial, and lights shade solids, with a MeshStandardMaterial.
 export type EntityMesh = THREE.Mesh<THREE.BufferGeometry, THREE.MeshBasicMaterial | THREE.MeshStandardMaterial>
@@ -86,6 +86,7 @@ interface ModelInstance {
   activeClip: number
   tint: string
   opacity: number
+  readonly unlit: Map<THREE.MeshStandardMaterial, THREE.MeshBasicMaterial>
 }
 
 export class View {
@@ -99,6 +100,7 @@ export class View {
   readonly #materials = new WeakMap<EntityMesh, Materials>()
   readonly #modelOpacity = new WeakMap<THREE.Material, { readonly opacity: number; readonly transparent: boolean }>()
   readonly #modelColors = new WeakMap<THREE.Material, THREE.Color>()
+  readonly #lit = new WeakMap<THREE.Material, THREE.MeshStandardMaterial>()
   #lights: THREE.Light[] = []
   #kinds = ''
   readonly #objects = new Map<string, EntityMesh>()
@@ -152,6 +154,7 @@ export class View {
       this.#place(mesh, drawable, { eye, solids })
       mesh.renderOrder = orders.get(drawable) ?? SOLID_ORDER
     }
+    for (const root of this.#modelRoots.values()) if (root.visible) updatePrimitiveSkins(root)
     const setup: ViewSetup = { THREE, scene: this.#scene, hud: this.#hud, camera, renderer: this.#renderer, objects: this.#objects, models: this.#modelRoots, world }
     if (!this.#started) {
       this.#started = true
@@ -309,7 +312,12 @@ export class View {
             for (const material of Array.isArray(obj.material) ? obj.material : [obj.material]) if (material) materials.add(material)
           }
           if (obj instanceof THREE.SkinnedMesh) skeletons.add(obj.skeleton)
+          disposePrimitiveSkin(obj)
         })
+        for (const [original, unlit] of inst.unlit) {
+          materials.add(original)
+          materials.add(unlit)
+        }
         for (const material of materials) material.dispose()
         for (const skeleton of skeletons) skeleton.dispose()
       }
@@ -325,7 +333,7 @@ export class View {
         }
       })
       const mixer = new THREE.AnimationMixer(root)
-      inst = { modelName: drawable.model, root, mixer, clips: loaded.clipsFor(root), actions: new Map(), activeClip: -1, tint: '#ffffff', opacity: 1 }
+      inst = { modelName: drawable.model, root, mixer, clips: loaded.clipsFor(root), actions: new Map(), activeClip: -1, tint: '#ffffff', opacity: 1, unlit: new Map() }
       this.#modelInstances.set(drawable.name, inst)
       this.#modelRoots.set(drawable.name, root)
     }
@@ -341,13 +349,14 @@ export class View {
     inst.tint = drawable.color
     inst.opacity = drawable.opacity
     const tintColor = tintChanged ? new THREE.Color(drawable.color) : undefined
+    const unlit = inst.unlit
     inst.root.traverse((obj) => {
       if (!isModelObject(obj)) return
       obj.castShadow = obj instanceof THREE.Mesh && !drawable.hud && drawable.castShadow && drawable.opacity === 1
       obj.receiveShadow = !drawable.hud && drawable.receiveShadow
       obj.renderOrder = renderOrder
-      if (!tintChanged && !opacityChanged) return
-      const mats = Array.isArray(obj.material) ? obj.material : [obj.material]
+      if (obj instanceof THREE.Mesh && unlit.size > 0) setMaterials(obj, (mat) => this.#lit.get(mat) ?? mat)
+      const mats = tintChanged || opacityChanged ? (Array.isArray(obj.material) ? obj.material : [obj.material]) : []
       for (const mat of mats) {
         if (!mat) continue
         if (opacityChanged) {
@@ -369,6 +378,7 @@ export class View {
           mat.color.copy(base).multiply(tintColor)
         }
       }
+      if (obj instanceof THREE.Mesh && drawable.hud) setMaterials(obj, (mat) => this.#unlitMaterial(mat, unlit))
     })
 
     // Deterministic skeletal / node animation pose from engine animTime.
@@ -402,6 +412,34 @@ export class View {
     const t = duration <= 0 ? 0 : drawable.animLoop ? ((drawable.animTime % duration) + duration) % duration : Math.max(0, Math.min(duration, drawable.animTime))
     action.time = t
     inst.mixer.update(0)
+  }
+
+  // The HUD has no lights, so its models show their own colors, as its solid shapes do.
+  #unlitMaterial(mat: THREE.Material, unlit: ModelInstance['unlit']): THREE.Material {
+    if (!(mat instanceof THREE.MeshStandardMaterial)) return mat
+    let flat = unlit.get(mat)
+    if (flat === undefined) {
+      flat = new THREE.MeshBasicMaterial({
+        color: mat.color.clone(),
+        map: mat.map,
+        opacity: mat.opacity,
+        transparent: mat.transparent,
+        alphaTest: mat.alphaTest,
+        side: mat.side,
+        vertexColors: mat.vertexColors,
+        wireframe: mat.wireframe,
+      })
+      unlit.set(mat, flat)
+      this.#lit.set(flat, mat)
+    } else {
+      flat.color.copy(mat.color)
+      flat.opacity = mat.opacity
+      if (flat.transparent !== mat.transparent) {
+        flat.transparent = mat.transparent
+        flat.needsUpdate = true
+      }
+    }
+    return flat
   }
 
   #material(mesh: EntityMesh, drawable: Exclude<Drawable, { kind: 'model' }>): THREE.MeshBasicMaterial | THREE.MeshStandardMaterial {
@@ -487,6 +525,17 @@ function tiledLabel(columns: number, tile: number, rows: number): THREE.BufferGe
   geometry.setAttribute('uv', new THREE.Float32BufferAttribute(uvs, 2))
   geometry.setIndex(indices)
   return geometry
+}
+
+function setMaterials(mesh: THREE.Mesh, change: (material: THREE.Material) => THREE.Material): void {
+  const current = mesh.material
+  if (Array.isArray(current)) {
+    const next = current.map(change)
+    if (next.some((material, i) => material !== current[i])) mesh.material = next
+  } else if (current) {
+    const next = change(current)
+    if (next !== current) mesh.material = next
+  }
 }
 
 function makeFog(fog: Fog, background: string): THREE.Fog | THREE.FogExp2 {

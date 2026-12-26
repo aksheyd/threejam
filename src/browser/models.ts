@@ -214,13 +214,15 @@ async function buildThreeModel(parsed: ParsedGlb): Promise<LoadedModel> {
         material = colored
       }
       let mesh: THREE.Mesh
-      if (skeleton && prim.attributes?.JOINTS_0 !== undefined && prim.attributes?.WEIGHTS_0 !== undefined) {
+      const isSkinned = skeleton !== undefined && prim.attributes?.JOINTS_0 !== undefined && prim.attributes?.WEIGHTS_0 !== undefined
+      const isLineOrPoints = prim.mode !== undefined && prim.mode <= 3
+      if (skeleton && isSkinned && !isLineOrPoints) {
         const skinned = new THREE.SkinnedMesh(geometry, material)
         skinned.bindMode = THREE.AttachedBindMode
         skinned.bind(skeleton, new THREE.Matrix4())
         scene.add(skinned)
         mesh = skinned
-      } else if (prim.mode !== undefined && prim.mode <= 3) {
+      } else if (isLineOrPoints) {
         const source = material
         const options = {
           color: source.color,
@@ -246,7 +248,13 @@ async function buildThreeModel(parsed: ParsedGlb): Promise<LoadedModel> {
           }
           object = prim.mode === 1 ? new THREE.LineSegments(geometry, line) : prim.mode === 2 ? new THREE.LineLoop(geometry, line) : new THREE.Line(geometry, line)
         }
-        nodeObjects[i].add(object)
+        if (skeleton && isSkinned) {
+          primitiveSkins.set(object, { geometry, bones: skeleton.bones, inverses: skeleton.boneInverses })
+          object.frustumCulled = false
+          scene.add(object)
+        } else {
+          nodeObjects[i].add(object)
+        }
         setPrimitive(object, i, k, weights)
         continue
       } else {
@@ -547,6 +555,95 @@ export function cloneModel(model: LoadedModel): THREE.Group {
       })
       obj.bind(new THREE.Skeleton(bones, src.skeleton.boneInverses), src.bindMatrix)
     }
+    const skin = primitiveSkins.get(src)
+    if (skin !== undefined && (obj instanceof THREE.Line || obj instanceof THREE.Points)) {
+      const bones = skin.bones.map((b) => {
+        const m = mapped.get(b)
+        return m instanceof THREE.Bone ? m : b
+      })
+      const update = bindPrimitiveSkin(obj, { geometry: skin.geometry, bones, inverses: skin.inverses })
+      if (update !== undefined) {
+        const list = updates.get(cloned) ?? []
+        list.push(update)
+        updates.set(cloned, list)
+      }
+    }
   }
   return cloned
+}
+
+interface PrimitiveSkin {
+  readonly geometry: THREE.BufferGeometry
+  readonly bones: readonly THREE.Bone[]
+  readonly inverses: readonly THREE.Matrix4[]
+}
+
+const primitiveSkins = new WeakMap<THREE.Object3D, PrimitiveSkin>()
+const deformed = new WeakMap<THREE.Object3D, THREE.BufferGeometry>()
+const updates = new WeakMap<THREE.Object3D, (() => void)[]>()
+
+// Three.js skins only meshes, so each copy of a skinned line or point set deforms its own positions.
+function bindPrimitiveSkin(obj: THREE.Line | THREE.Points, skin: PrimitiveSkin): (() => void) | undefined {
+  const source = skin.geometry.getAttribute('position')
+  const joints = skin.geometry.getAttribute('skinIndex')
+  const weights = skin.geometry.getAttribute('skinWeight')
+  if (source === undefined || joints === undefined || weights === undefined) return
+  const geometry = skin.geometry.clone()
+  geometry.morphAttributes = {}
+  const position = new THREE.BufferAttribute(new Float32Array(source.count * 3), 3)
+  position.setUsage(THREE.DynamicDrawUsage)
+  geometry.setAttribute('position', position)
+  obj.geometry = geometry
+  deformed.set(obj, geometry)
+
+  const morphs = skin.geometry.morphAttributes.position ?? []
+  const matrices = skin.bones.map(() => new THREE.Matrix4())
+  const inverse = new THREE.Matrix4()
+  const vertex = new THREE.Vector3()
+  const moved = new THREE.Vector3()
+  const result = new THREE.Vector3()
+  let previous: number[] = []
+  const update = (): void => {
+    inverse.copy(obj.matrixWorld).invert()
+    const current: number[] = [...(obj.morphTargetInfluences ?? [])]
+    for (let k = 0; k < skin.bones.length; k++) {
+      matrices[k].multiplyMatrices(inverse, skin.bones[k].matrixWorld).multiply(skin.inverses[k] ?? IDENTITY)
+      current.push(...matrices[k].elements)
+    }
+    if (current.length === previous.length && current.every((value, k) => value === previous[k])) return
+    previous = current
+    for (let i = 0; i < source.count; i++) {
+      vertex.fromBufferAttribute(source, i)
+      for (let k = 0; k < morphs.length; k++) {
+        const weight = obj.morphTargetInfluences?.[k] ?? 0
+        if (weight !== 0) vertex.addScaledVector(moved.fromBufferAttribute(morphs[k], i), weight)
+      }
+      result.set(0, 0, 0)
+      for (let k = 0; k < 4; k++) {
+        const weight = weights.getComponent(i, k)
+        if (weight === 0) continue
+        const matrix = matrices[joints.getComponent(i, k)]
+        if (matrix !== undefined) result.addScaledVector(moved.copy(vertex).applyMatrix4(matrix), weight)
+      }
+      position.setXYZ(i, result.x, result.y, result.z)
+    }
+    position.needsUpdate = true
+    geometry.computeBoundingSphere()
+  }
+  obj.onBeforeRender = update
+  return update
+}
+
+const IDENTITY = new THREE.Matrix4()
+
+export function disposePrimitiveSkin(obj: THREE.Object3D): void {
+  deformed.get(obj)?.dispose()
+}
+
+// Updates skinned points and lines before a custom view reads them.
+export function updatePrimitiveSkins(root: THREE.Object3D): void {
+  const list = updates.get(root)
+  if (list === undefined) return
+  root.updateMatrixWorld(true)
+  for (const update of list) update()
 }

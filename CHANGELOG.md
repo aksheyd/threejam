@@ -109,6 +109,8 @@ Every release of [`threejam`](https://www.npmjs.com/package/threejam), newest fi
 - shot removes every temporary folder its Chrome made on Linux, even when Chrome is stopped.
 - export and shot replace output files in one step, so another process reads either the previous file or the complete new one. Symbolic links still lead to the file that is written.
 - On Windows, stopping a screenshot no longer prints a `taskkill` error when a browser process has already ended.
+- Models on the HUD show their own colors and textures without lighting, as solid shapes on the HUD do.
+- Skinned GLB points and lines are drawn and follow their bones; a custom view finds them as `THREE.Points` and `THREE.Line` objects.
 
 ## [0.0.8](https://github.com/aksheyd/threejam/compare/v0.0.7...v0.0.8) - 2026-12-26
 
