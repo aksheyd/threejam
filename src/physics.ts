@@ -452,6 +452,59 @@ function solveContactFriction(p: Pair): void {
   }
 }
 
+interface ContactGeometry {
+  readonly nx: number
+  readonly ny: number
+  readonly nz: number
+  readonly depth: number
+}
+
+// The normal points from B to A.
+function markGround(a: Stored, b: Stored, ny: number): void {
+  if (a.engine.rigidbody === 'dynamic' && ny > GROUND_THRESHOLD) {
+    a.engine.grounded = true
+    a.engine.groundedOn = b.name
+  }
+  if (b.engine.rigidbody === 'dynamic' && -ny > GROUND_THRESHOLD) {
+    b.engine.grounded = true
+    b.engine.groundedOn = a.name
+  }
+}
+
+function integrateVelocity(entity: Stored, motion: { vx: number; vy: number; vz: number }, g: Point3, force: readonly [number, number, number] | undefined, invMass: number, h: number, lx: boolean, ly: boolean, lz: boolean): void {
+  const e = entity.engine
+  const ax = g.x * e.gravityScale + (force ? force[0] * invMass : 0)
+  const ay = g.y * e.gravityScale + (force ? force[1] * invMass : 0)
+  const az = g.z * e.gravityScale + (force ? force[2] * invMass : 0)
+  if (lx) motion.vx = 0
+  else motion.vx += ax * h
+  if (ly) motion.vy = 0
+  else motion.vy += ay * h
+  if (lz) motion.vz = 0
+  else motion.vz += az * h
+  if (e.linearDrag > 0) {
+    const damp = 1 / (1 + e.linearDrag * h)
+    motion.vx *= damp
+    motion.vy *= damp
+    motion.vz *= damp
+  }
+}
+
+function applyLinearImpulse(a: Stored, b: Stored, ix: number, iy: number, iz: number, invA: number, invB: number): void {
+  const ea = a.engine
+  const eb = b.engine
+  if (ea.rigidbody === 'dynamic') {
+    if (!ea.lockPositionX) ea.vx += ix * invA
+    if (!ea.lockPositionY) ea.vy += iy * invA
+    if (!ea.lockPositionZ) ea.vz += iz * invA
+  }
+  if (eb.rigidbody === 'dynamic') {
+    if (!eb.lockPositionX) eb.vx -= ix * invB
+    if (!eb.lockPositionY) eb.vy -= iy * invB
+    if (!eb.lockPositionZ) eb.vz -= iz * invB
+  }
+}
+
 export class PhysicsWorld {
   readonly #all: readonly Stored[]
   readonly #byName: ReadonlyMap<string, Stored>
@@ -710,27 +763,8 @@ export class PhysicsWorld {
     this.#writeRates(body)
   }
 
-  step(dt: number): void {
-    this.#checkModels(false)
-    if (!this.#hasPhysics && this.#jointList.length === 0) {
-      this.#forces.clear()
-      return
-    }
-    this.link()
-    if (this.#legacy()) {
-      this.#torques.clear()
-      for (const b of this.#bodies.values()) {
-        if (b.kprev !== undefined) b.kprev = undefined
-        if (b.synced && b.entity.engine.rigidbody === 'dynamic' && b.asleep) this.#wake(b)
-      }
-      this.#legacyStep(dt)
-      return
-    }
-    this.#rigidStep(dt)
-  }
-
-  // Worlds whose dynamic bodies all lock their rotation, with no joints and no cylinder or capsule pairs, keep the linear solver.
-  #legacy(): boolean {
+  // Worlds whose dynamic bodies all lock their rotation, with no joints and no cylinder or capsule pairs, use the linear contact response.
+  #linear(): boolean {
     if (this.#jointList.length > 0) return false
     let hasCylinder = false
     let hasCapsule = false
@@ -746,93 +780,52 @@ export class PhysicsWorld {
     return !(hasCylinder || (hasCapsule && hasBox))
   }
 
-  #legacyStep(dt: number): void {
-    if (!this.#hasPhysics) {
-      this.#forces.clear()
-      return
-    }
-
-    // Carry dynamic bodies standing on a moved kinematic platform.
-    for (const entity of this.#all) {
-      if (entity.owner !== undefined || !entity.hasPhysics || !entity.engine.visible) continue
-      const e = entity.engine
-      if (e.rigidbody === 'kinematic') {
-        const prev = this.#prevKinematic.get(entity)
-        if (prev !== undefined) {
-          const dx = e.x - prev[0]
-          const dy = e.y - prev[1]
-          const dz = e.z - prev[2]
-          if (dx !== 0 || dy !== 0 || dz !== 0) {
-            for (const rider of this.#all) {
-              if (rider.owner !== undefined || !rider.hasPhysics || !rider.engine.visible) continue
-              if (rider.engine.rigidbody === 'dynamic' && rider.engine.grounded && rider.engine.groundedOn === entity.name) {
-                rider.engine.x += dx
-                rider.engine.y += dy
-                rider.engine.z += dz
-              }
-            }
-          }
-          prev[0] = e.x
-          prev[1] = e.y
-          prev[2] = e.z
-        } else {
-          this.#prevKinematic.set(entity, [e.x, e.y, e.z])
+  // Riders that lock rotation ride along with the kinematic platform under them.
+  #carry(platform: Stored, dx: number, dy: number, dz: number, linear: boolean): void {
+    if (dx === 0 && dy === 0 && dz === 0) return
+    for (const rider of this.#all) {
+      if (rider.owner !== undefined || !rider.hasPhysics || !rider.engine.visible) continue
+      const e = rider.engine
+      if (e.rigidbody === 'dynamic' && e.lockRotation && e.grounded && e.groundedOn === platform.name) {
+        e.x += dx
+        e.y += dy
+        e.z += dz
+        if (!linear) {
+          const b = this.#bodyOf(rider)
+          b.cx += dx
+          b.cy += dy
+          b.cz += dz
+          b.carried = true
         }
       }
     }
+  }
 
-    const g = this.#gravity
-    // 1. Integrate dynamic bodies.
-    for (const entity of this.#all) {
-      if (entity.owner !== undefined || !entity.hasPhysics || !entity.engine.visible) continue
-      const e = entity.engine
-      if (e.rigidbody !== 'dynamic') continue
-      const invMass = 1 / e.mass
-      const force = this.#forces.get(entity)
-      const ax = g.x * e.gravityScale + (force ? force[0] * invMass : 0)
-      const ay = g.y * e.gravityScale + (force ? force[1] * invMass : 0)
-      const az = g.z * e.gravityScale + (force ? force[2] * invMass : 0)
-      if (!e.lockPositionX) e.vx += ax * dt
-      else e.vx = 0
-      if (!e.lockPositionY) e.vy += ay * dt
-      else e.vy = 0
-      if (!e.lockPositionZ) e.vz += az * dt
-      else e.vz = 0
+  #recordContact(contacts: Map<string, ContactEvent>, a: Stored, b: Stored, m: ContactGeometry, point: { readonly px: number; readonly py: number; readonly pz: number }): void {
+    const key = `${a.order}:${b.order}`
+    contacts.set(key, Object.freeze({
+      phase: this.#prevContacts.has(key) ? 'stay' : 'enter',
+      a: a.name,
+      b: b.name,
+      normal: pt(m.nx, m.ny, m.nz),
+      point: pt(point.px, point.py, point.pz),
+      depth: m.depth,
+    }))
+  }
 
-      if (e.linearDrag > 0) {
-        const damp = 1 / (1 + e.linearDrag * dt)
-        e.vx *= damp
-        e.vy *= damp
-        e.vz *= damp
-      }
-
-      e.x += e.vx * dt
-      e.y += e.vy * dt
-      e.z += e.vz * dt
-
-      if (e.lockRotation) {
-        e.vYaw = 0
-        e.vPitch = 0
-        e.vAngle = 0
-      } else {
-        if (e.angularDrag > 0) {
-          const adamp = 1 / (1 + e.angularDrag * dt)
-          e.vYaw *= adamp
-          e.vPitch *= adamp
-          e.vAngle *= adamp
-        }
-        if (e.lockRotationY) e.vYaw = 0
-        else e.yaw += e.vYaw * dt
-        if (e.lockRotationX) e.vPitch = 0
-        else e.pitch += e.vPitch * dt
-        if (e.lockRotationZ) e.vAngle = 0
-        else e.angle += e.vAngle * dt
-      }
-      e.grounded = false
-      e.groundedOn = ''
+  #recordTriggers(triggers: Map<string, TriggerEvent>, a: Stored, b: Stored, keep = false): void {
+    if (a.engine.trigger) {
+      const key = `${a.order}>${b.order}`
+      if (!keep || !triggers.has(key)) triggers.set(key, Object.freeze({ phase: this.#prevTriggers.has(key) ? 'stay' : 'enter', trigger: a.name, other: b.name }))
     }
-    this.#forces.clear()
+    if (b.engine.trigger) {
+      const key = `${b.order}>${a.order}`
+      if (!keep || !triggers.has(key)) triggers.set(key, Object.freeze({ phase: this.#prevTriggers.has(key) ? 'stay' : 'enter', trigger: b.name, other: a.name }))
+    }
+  }
 
+  // Linear worlds redetect contacts on every iteration, correcting positions and velocities together.
+  #solveLinear(nowContacts: Map<string, ContactEvent>, nowTriggers: Map<string, TriggerEvent>): void {
     // 2. Gather active colliders in deterministic entity order.
     const bodies: BodySnapshot[] = []
     for (const entity of this.#all) {
@@ -841,11 +834,7 @@ export class PhysicsWorld {
       bodies.push({ entity, shape: shapeOfEntity(entity, this.#models) })
     }
 
-    // Track contacts detected during solver or post-solve.
-    const nowContacts = new Map<string, ContactEvent>()
-    const nowTriggers = new Map<string, TriggerEvent>()
-
-    // 3. Iterative rigid body solver for solid pairs.
+    // Iterative solver for solid pairs.
     for (let iter = 0; iter < SOLVER_ITERATIONS; iter++) {
       for (let i = 0; i < bodies.length; i++) {
         const aSnap = bodies[i]
@@ -863,30 +852,8 @@ export class PhysicsWorld {
           const m = collide(bodies[i].shape, bodies[j].shape)
           if (m === null) continue
 
-          // Record contact during solver pass.
-          const key = `${aSnap.entity.order}:${bSnap.entity.order}`
-          const prev = this.#prevContacts.get(key)
-          nowContacts.set(
-            key,
-            Object.freeze({
-              phase: prev ? 'stay' : 'enter',
-              a: aSnap.entity.name,
-              b: bSnap.entity.name,
-              normal: pt(m.nx, m.ny, m.nz),
-              point: pt(m.px, m.py, m.pz),
-              depth: m.depth,
-            }),
-          )
-
-          // Grounded detection: normal points from B to A.
-          if (aDyn && m.ny > GROUND_THRESHOLD) {
-            ea.grounded = true
-            ea.groundedOn = bSnap.entity.name
-          }
-          if (bDyn && -m.ny > GROUND_THRESHOLD) {
-            eb.grounded = true
-            eb.groundedOn = aSnap.entity.name
-          }
+          this.#recordContact(nowContacts, aSnap.entity, bSnap.entity, m, m)
+          markGround(aSnap.entity, bSnap.entity, m.ny)
 
           // Positional correction.
           const invA = aDyn ? 1 / ea.mass : 0
@@ -919,16 +886,7 @@ export class PhysicsWorld {
             const ix = jNorm * m.nx
             const iy = jNorm * m.ny
             const iz = jNorm * m.nz
-            if (aDyn) {
-              if (!ea.lockPositionX) ea.vx += ix * invA
-              if (!ea.lockPositionY) ea.vy += iy * invA
-              if (!ea.lockPositionZ) ea.vz += iz * invA
-            }
-            if (bDyn) {
-              if (!eb.lockPositionX) eb.vx -= ix * invB
-              if (!eb.lockPositionY) eb.vy -= iy * invB
-              if (!eb.lockPositionZ) eb.vz -= iz * invB
-            }
+            applyLinearImpulse(aSnap.entity, bSnap.entity, ix, iy, iz, invA, invB)
 
             // Coulomb friction along tangent.
             const friction = Math.sqrt(ea.friction * eb.friction)
@@ -949,16 +907,7 @@ export class PhysicsWorld {
                 let jt = -tLen / invSum
                 const maxFriction = jNorm * friction
                 if (Math.abs(jt) > maxFriction) jt = -maxFriction
-                if (aDyn) {
-                  if (!ea.lockPositionX) ea.vx += ux * jt * invA
-                  if (!ea.lockPositionY) ea.vy += uy * jt * invA
-                  if (!ea.lockPositionZ) ea.vz += uz * jt * invA
-                }
-                if (bDyn) {
-                  if (!eb.lockPositionX) eb.vx -= ux * jt * invB
-                  if (!eb.lockPositionY) eb.vy -= uy * jt * invB
-                  if (!eb.lockPositionZ) eb.vz -= uz * jt * invB
-                }
+                applyLinearImpulse(aSnap.entity, bSnap.entity, ux * jt, uy * jt, uz * jt, invA, invB)
               }
             }
           }
@@ -977,52 +926,130 @@ export class PhysicsWorld {
         if (ea.trigger || eb.trigger) {
           if (!aabbOverlap(aSnap.shape.aabb, bSnap.shape.aabb)) continue
           if (collide(aSnap.shape, bSnap.shape) === null) continue
-          if (ea.trigger) {
-            const key = `${aSnap.entity.order}>${bSnap.entity.order}`
-            nowTriggers.set(key, Object.freeze({ phase: this.#prevTriggers.has(key) ? 'stay' : 'enter', trigger: aSnap.entity.name, other: bSnap.entity.name }))
-          }
-          if (eb.trigger) {
-            const key = `${bSnap.entity.order}>${aSnap.entity.order}`
-            nowTriggers.set(key, Object.freeze({ phase: this.#prevTriggers.has(key) ? 'stay' : 'enter', trigger: bSnap.entity.name, other: aSnap.entity.name }))
-          }
+          this.#recordTriggers(nowTriggers, aSnap.entity, bSnap.entity)
         } else if (ea.rigidbody !== 'dynamic' && eb.rigidbody !== 'dynamic' && (ea.rigidbody === 'kinematic' || eb.rigidbody === 'kinematic')) {
           if (!aabbOverlap(aSnap.shape.aabb, bSnap.shape.aabb)) continue
           const m = collide(aSnap.shape, bSnap.shape)
           if (m === null) continue
-          const key = `${aSnap.entity.order}:${bSnap.entity.order}`
-          nowContacts.set(
-            key,
-            Object.freeze({
-              phase: this.#prevContacts.has(key) ? 'stay' : 'enter',
-              a: aSnap.entity.name,
-              b: bSnap.entity.name,
-              normal: pt(m.nx, m.ny, m.nz),
-              point: pt(m.px, m.py, m.pz),
-              depth: m.depth,
-            }),
-          )
+          this.#recordContact(nowContacts, aSnap.entity, bSnap.entity, m, m)
         }
       }
     }
+  }
 
-    // 5. Emit exit events for contacts/triggers that ended.
-    const contactsOut: ContactEvent[] = [...nowContacts.values()]
-    for (const [key, prev] of this.#prevContacts) {
-      if (!nowContacts.has(key)) {
-        contactsOut.push(Object.freeze({ phase: 'exit', a: prev.a, b: prev.b, normal: ZERO3, point: ZERO3, depth: 0 }))
+  #solveRigid(
+    bodies: readonly BodyState[],
+    joints: readonly Joint<BodyState>[],
+    dt: number,
+    nowContacts: Map<string, ContactEvent>,
+    nowTriggers: Map<string, TriggerEvent>,
+  ): void {
+    const substeps = this.#jointList.length > 0 ? 2 : 1
+    const h = dt / substeps
+    const bounce = new Map<string, number>()
+    for (const b of bodies) {
+      const e = b.entity.engine
+      if (e.rigidbody === 'dynamic') {
+        if (!b.asleep) {
+          e.grounded = false
+          e.groundedOn = ''
+        }
+      }
+      b.touching.clear()
+    }
+
+    for (let sub = 0; sub < substeps; sub++) {
+      this.#integrate(bodies, h)
+      const pairs = this.#narrow(bodies, nowContacts, nowTriggers, bounce, sub === 0)
+      this.#islands(bodies, pairs, joints)
+      const active = pairs.filter((p) => p.solved)
+      const jointRows = joints.filter((j) => !j.a.asleep || (j.b !== undefined && !j.b.asleep && j.b.dynamic)).map((j) => ({ j, rows: prepare(j) }))
+      for (const p of active) warmContacts(p)
+      for (const { j, rows } of jointRows) warmStart(j, rows)
+      for (let iter = 0; iter < RIGID_ITERATIONS; iter++) {
+        for (const p of active) solveContactVelocity(p, false)
+        for (const p of active) solveContactVelocity(p, true)
+        for (const { j, rows } of jointRows) solveVelocity(j, rows, h)
+      }
+      for (const p of active) this.#warm.set(p.key, p.cache)
+      for (let pass = 0; pass < POSITION_PASSES; pass++) {
+        for (const p of active) this.#solveContactPosition(p)
+        for (const { j } of jointRows) solvePosition(j, this.#jointBias, 0.2, (b, x, y, z) => this.#turn(b as BodyState, x, y, z))
+      }
+      for (const b of bodies) {
+        if (!b.dynamic || !b.turns) continue
+        if (b.locked !== undefined) this.#holdLocks(b)
+        const w = Math.sqrt(b.wx * b.wx + b.wy * b.wy + b.wz * b.wz)
+        if (b.locked !== undefined) {
+          const most = Math.max(Math.abs(b.rates[0]), Math.abs(b.rates[1]), Math.abs(b.rates[2]))
+          if (most > MAX_SPIN) {
+            const k = MAX_SPIN / most
+            b.rates[0] *= k
+            b.rates[1] *= k
+            b.rates[2] *= k
+            this.#holdLocks(b)
+          }
+        } else if (w > MAX_SPIN) {
+          const k = MAX_SPIN / w
+          b.wx *= k
+          b.wy *= k
+          b.wz *= k
+        }
+      }
+      if (sub === substeps - 1) {
+        for (const j of joints) {
+          const c = j.cache
+          const k = 1 / h
+          if (j.init.kind === 'distance') j.reaction = [c[0] * c[9] * k, c[0] * c[10] * k, c[0] * c[11] * k]
+          else j.reaction = [c[0] * k, c[1] * k, c[2] * k]
+        }
       }
     }
-    const triggersOut: TriggerEvent[] = [...nowTriggers.values()]
-    for (const [key, prev] of this.#prevTriggers) {
-      if (!nowTriggers.has(key)) {
-        triggersOut.push(Object.freeze({ phase: 'exit', trigger: prev.trigger, other: prev.other }))
-      }
-    }
+    for (const j of this.#jointList) if (j.linked) measure(j)
+    for (const j of this.#jointList) if (!joints.includes(j)) j.cache.fill(0)
+    this.#forces.clear()
+    this.#torques.clear()
 
-    this.#prevContacts = new Map([...nowContacts.entries()].map(([k, v]) => [k, { a: v.a, b: v.b }]))
-    this.#prevTriggers = new Map([...nowTriggers.entries()].map(([k, v]) => [k, { trigger: v.trigger, other: v.other }]))
-    this.#contacts = Object.freeze(contactsOut)
-    this.#triggers = Object.freeze(triggersOut)
+    this.#sleep(bodies)
+
+    for (const b of bodies) {
+      if (!b.dynamic) continue
+      const e = b.entity.engine
+      if (!b.asleep) {
+        const r = b.rot
+        e.x = b.cx - (r[0] * b.ox + r[1] * b.oy + r[2] * b.oz) + 0
+        e.y = b.cy - (r[3] * b.ox + r[4] * b.oy + r[5] * b.oz) + 0
+        e.z = b.cz - (r[6] * b.ox + r[7] * b.oy + r[8] * b.oz) + 0
+        e.vx = b.vx + 0
+        e.vy = b.vy + 0
+        e.vz = b.vz + 0
+        if (b.turns) {
+          const t = b.locked !== undefined ? { yaw: b.euler[0], pitch: b.euler[1], angle: b.euler[2] } : physicsTurn(b.rot, e)
+          e.yaw = t.yaw + 0
+          e.pitch = t.pitch + 0
+          e.angle = t.angle + 0
+          const rates = this.#rates(b)
+          e.vYaw = rates[0] + 0
+          e.vPitch = rates[1] + 0
+          e.vAngle = rates[2] + 0
+        } else if (e.lockRotation) {
+          e.vYaw = 0
+          e.vPitch = 0
+          e.vAngle = 0
+        }
+      } else {
+        e.vx = 0
+        e.vy = 0
+        e.vz = 0
+        if (b.turns) {
+          e.vYaw = 0
+          e.vPitch = 0
+          e.vAngle = 0
+        }
+      }
+      this.#remember(b)
+    }
+    for (const b of bodies) if (!b.dynamic) this.#remember(b)
   }
 
   // Imports the game's edits to the entity's fields into the body's solver state.
@@ -1210,97 +1237,120 @@ export class PhysicsWorld {
     this.#remember(b)
   }
 
-  #rigidStep(dt: number): void {
+  step(dt: number): void {
+    this.#checkModels(false)
+    if (!this.#hasPhysics && this.#jointList.length === 0) {
+      this.#forces.clear()
+      return
+    }
+    this.link()
+    const linear = this.#linear()
     const all = this.#all
     const bodies: BodyState[] = []
-    for (const entity of all) {
-      if (entity.owner !== undefined || !entity.hasPhysics) continue
-      const b = this.#bodyOf(entity)
-      if (!entity.engine.visible) {
-        if (b.seen) {
-          b.seen = false
-          // Whatever rested on it now has nothing under it.
-          for (const other of this.#bodies.values()) if (other.dynamic && other.touching.has(entity.order)) this.#wake(other)
-          for (const joint of this.#jointList) if (joint.a === b || joint.b === b) this.#wakeJoint(joint)
+    if (linear) {
+      this.#torques.clear()
+      for (const b of this.#bodies.values()) {
+        if (b.kprev !== undefined) b.kprev = undefined
+        if (b.synced && b.entity.engine.rigidbody === 'dynamic' && b.asleep) this.#wake(b)
+      }
+      if (!this.#hasPhysics) {
+        this.#forces.clear()
+        return
+      }
+      // Carry dynamic bodies standing on a moved kinematic platform.
+      for (const entity of all) {
+        if (entity.owner !== undefined || !entity.hasPhysics || !entity.engine.visible) continue
+        const e = entity.engine
+        if (e.rigidbody !== 'kinematic') continue
+        const prev = this.#prevKinematic.get(entity)
+        if (prev !== undefined) {
+          this.#carry(entity, e.x - prev[0], e.y - prev[1], e.z - prev[2], true)
+          prev[0] = e.x
+          prev[1] = e.y
+          prev[2] = e.z
+        } else {
+          this.#prevKinematic.set(entity, [e.x, e.y, e.z])
         }
-        continue
       }
-      this.#sync(b, false)
-      bodies.push(b)
-    }
-    // A collider turned off or into a trigger also wakes what touched it.
-    for (const b of bodies) {
-      const e = b.entity.engine
-      const solid = e.collider !== 'none' && !e.trigger
-      if (b.solid && !solid) for (const other of bodies) if (other.dynamic && other.touching.has(b.entity.order)) this.#wake(other)
-      b.solid = solid
     }
 
-    // A static or kinematic body the game moved or changed wakes what touched it and what is joined to it.
-    for (const b of bodies) {
-      b.carried = false
-      if (b.dynamic || !b.disturbed) continue
-      for (const other of bodies) if (other.dynamic && other.touching.has(b.entity.order)) this.#wake(other)
-      for (const joint of this.#jointList) if (joint.a === b || joint.b === b) this.#wakeJoint(joint)
-    }
-
-    for (const b of bodies) {
-      const e = b.entity.engine
-      b.kvx = b.kvy = b.kvz = b.kwx = b.kwy = b.kwz = 0
-      if (e.rigidbody !== 'kinematic') {
-        this.#prevKinematic.delete(b.entity)
-        b.kprev = undefined
-        continue
-      }
-      const prev = b.kprev
-      if (prev !== undefined) {
-        const dx = e.x - prev.x
-        const dy = e.y - prev.y
-        const dz = e.z - prev.z
-        // Riders that lock rotation ride along as the linear solver carries them.
-        if (dx !== 0 || dy !== 0 || dz !== 0) {
-          for (const rider of bodies) {
-            const re = rider.entity.engine
-            if (re.rigidbody === 'dynamic' && re.lockRotation && re.grounded && re.groundedOn === b.entity.name) {
-              re.x += dx
-              re.y += dy
-              re.z += dz
-              rider.cx += dx
-              rider.cy += dy
-              rider.cz += dz
-              rider.carried = true
-            }
+    if (!linear) {
+      for (const entity of all) {
+        if (entity.owner !== undefined || !entity.hasPhysics) continue
+        const b = this.#bodyOf(entity)
+        if (!entity.engine.visible) {
+          if (b.seen) {
+            b.seen = false
+            // Whatever rested on it now has nothing under it.
+            for (const other of this.#bodies.values()) if (other.dynamic && other.touching.has(entity.order)) this.#wake(other)
+            for (const joint of this.#jointList) if (joint.a === b || joint.b === b) this.#wakeJoint(joint)
           }
+          continue
         }
-        const cap = (v: number, most: number) => Math.max(0 - most, Math.min(most, v))
-        const qd = prev.q
-        const qc = b.q
-        // qc * conj(qd)
-        const nx = 0 - qd[0]
-        const ny = 0 - qd[1]
-        const nz = 0 - qd[2]
-        let dw = qc[3] * qd[3] - qc[0] * nx - qc[1] * ny - qc[2] * nz
-        let ex = qc[3] * nx + qc[0] * qd[3] + qc[1] * nz - qc[2] * ny
-        let ey = qc[3] * ny - qc[0] * nz + qc[1] * qd[3] + qc[2] * nx
-        let ez = qc[3] * nz + qc[0] * ny - qc[1] * nx + qc[2] * qd[3]
-        if (dw < 0) {
-          dw = 0 - dw
-          ex = 0 - ex
-          ey = 0 - ey
-          ez = 0 - ez
-        }
-        const s = Math.sqrt(ex * ex + ey * ey + ez * ez)
-        const turn = s > 1e-12 ? (2 * atan2(s, dw)) / s / dt : 0
-        const moved = dx !== 0 || dy !== 0 || dz !== 0 || turn !== 0
-        b.kvx = cap((b.cx - prev.cx) / dt, KINEMATIC_SPEED)
-        b.kvy = cap((b.cy - prev.cy) / dt, KINEMATIC_SPEED)
-        b.kvz = cap((b.cz - prev.cz) / dt, KINEMATIC_SPEED)
-        b.kwx = cap(ex * turn, KINEMATIC_SPIN)
-        b.kwy = cap(ey * turn, KINEMATIC_SPIN)
-        b.kwz = cap(ez * turn, KINEMATIC_SPIN)
-        if (moved) for (const other of bodies) if (other.dynamic && other.touching.has(b.entity.order)) this.#wake(other)
+        this.#sync(b, false)
+        bodies.push(b)
       }
-      b.kprev = { x: e.x, y: e.y, z: e.z, cx: b.cx, cy: b.cy, cz: b.cz, q: [b.q[0], b.q[1], b.q[2], b.q[3]] }
+      // A collider turned off or into a trigger also wakes what touched it.
+      for (const b of bodies) {
+        const e = b.entity.engine
+        const solid = e.collider !== 'none' && !e.trigger
+        if (b.solid && !solid) for (const other of bodies) if (other.dynamic && other.touching.has(b.entity.order)) this.#wake(other)
+        b.solid = solid
+      }
+
+      // A static or kinematic body the game moved or changed wakes what touched it and what is joined to it.
+      for (const b of bodies) {
+        b.carried = false
+        if (b.dynamic || !b.disturbed) continue
+        for (const other of bodies) if (other.dynamic && other.touching.has(b.entity.order)) this.#wake(other)
+        for (const joint of this.#jointList) if (joint.a === b || joint.b === b) this.#wakeJoint(joint)
+      }
+
+      for (const b of bodies) {
+        const e = b.entity.engine
+        b.kvx = b.kvy = b.kvz = b.kwx = b.kwy = b.kwz = 0
+        if (e.rigidbody !== 'kinematic') {
+          this.#prevKinematic.delete(b.entity)
+          b.kprev = undefined
+          continue
+        }
+        const prev = b.kprev
+        if (prev !== undefined) {
+          const dx = e.x - prev.x
+          const dy = e.y - prev.y
+          const dz = e.z - prev.z
+          this.#carry(b.entity, dx, dy, dz, false)
+          const cap = (v: number, most: number) => Math.max(0 - most, Math.min(most, v))
+          const qd = prev.q
+          const qc = b.q
+          // qc * conj(qd)
+          const nx = 0 - qd[0]
+          const ny = 0 - qd[1]
+          const nz = 0 - qd[2]
+          let dw = qc[3] * qd[3] - qc[0] * nx - qc[1] * ny - qc[2] * nz
+          let ex = qc[3] * nx + qc[0] * qd[3] + qc[1] * nz - qc[2] * ny
+          let ey = qc[3] * ny - qc[0] * nz + qc[1] * qd[3] + qc[2] * nx
+          let ez = qc[3] * nz + qc[0] * ny - qc[1] * nx + qc[2] * qd[3]
+          if (dw < 0) {
+            dw = 0 - dw
+            ex = 0 - ex
+            ey = 0 - ey
+            ez = 0 - ez
+          }
+          const s = Math.sqrt(ex * ex + ey * ey + ez * ez)
+          const turn = s > 1e-12 ? (2 * atan2(s, dw)) / s / dt : 0
+          const moved = dx !== 0 || dy !== 0 || dz !== 0 || turn !== 0
+          b.kvx = cap((b.cx - prev.cx) / dt, KINEMATIC_SPEED)
+          b.kvy = cap((b.cy - prev.cy) / dt, KINEMATIC_SPEED)
+          b.kvz = cap((b.cz - prev.cz) / dt, KINEMATIC_SPEED)
+          b.kwx = cap(ex * turn, KINEMATIC_SPIN)
+          b.kwy = cap(ey * turn, KINEMATIC_SPIN)
+          b.kwz = cap(ez * turn, KINEMATIC_SPIN)
+          if (moved) for (const other of bodies) if (other.dynamic && other.touching.has(b.entity.order)) this.#wake(other)
+        }
+        b.kprev = { x: e.x, y: e.y, z: e.z, cx: b.cx, cy: b.cy, cz: b.cz, q: [b.q[0], b.q[1], b.q[2], b.q[3]] }
+      }
+
     }
 
     // Pairs linked by a joint that does not collide.
@@ -1336,114 +1386,17 @@ export class PhysicsWorld {
       if (this.#forces.has(b.entity) || this.#torques.has(b.entity)) this.#wake(b)
     }
 
-    const substeps = this.#jointList.length > 0 ? 2 : 1
-    const h = dt / substeps
     const nowContacts = new Map<string, ContactEvent>()
     const nowTriggers = new Map<string, TriggerEvent>()
-    const bounce = new Map<string, number>()
-    for (const b of bodies) {
-      const e = b.entity.engine
-      if (e.rigidbody === 'dynamic') {
-        if (!b.asleep) {
-          e.grounded = false
-          e.groundedOn = ''
-        }
-      }
-      b.touching.clear()
+    if (linear) {
+      this.#integrate(bodies, dt, true)
+      this.#forces.clear()
+      this.#solveLinear(nowContacts, nowTriggers)
+    } else {
+      this.#solveRigid(bodies, joints, dt, nowContacts, nowTriggers)
+      for (const key of [...this.#warm.keys()]) if (!nowContacts.has(key)) this.#warm.delete(key)
+      this.#slept = nowContacts
     }
-
-    for (let sub = 0; sub < substeps; sub++) {
-      this.#integrate(bodies, h)
-      const pairs = this.#narrow(bodies, nowContacts, nowTriggers, bounce, sub === 0)
-      this.#islands(bodies, pairs, joints)
-      const active = pairs.filter((p) => p.solved)
-      const jointRows = joints.filter((j) => !j.a.asleep || (j.b !== undefined && !j.b.asleep && j.b.dynamic)).map((j) => ({ j, rows: prepare(j) }))
-      for (const p of active) warmContacts(p)
-      for (const { j, rows } of jointRows) warmStart(j, rows)
-      for (let iter = 0; iter < RIGID_ITERATIONS; iter++) {
-        for (const p of active) solveContactVelocity(p, false)
-        for (const p of active) solveContactVelocity(p, true)
-        for (const { j, rows } of jointRows) solveVelocity(j, rows, h)
-      }
-      for (const p of active) this.#warm.set(p.key, p.cache)
-      for (let pass = 0; pass < POSITION_PASSES; pass++) {
-        for (const p of active) this.#solveContactPosition(p)
-        for (const { j } of jointRows) solvePosition(j, this.#jointBias, 0.2, (b, x, y, z) => this.#turn(b as BodyState, x, y, z))
-      }
-      for (const b of bodies) {
-        if (!b.dynamic || !b.turns) continue
-        if (b.locked !== undefined) this.#holdLocks(b)
-        const w = Math.sqrt(b.wx * b.wx + b.wy * b.wy + b.wz * b.wz)
-        if (b.locked !== undefined) {
-          const most = Math.max(Math.abs(b.rates[0]), Math.abs(b.rates[1]), Math.abs(b.rates[2]))
-          if (most > MAX_SPIN) {
-            const k = MAX_SPIN / most
-            b.rates[0] *= k
-            b.rates[1] *= k
-            b.rates[2] *= k
-            this.#holdLocks(b)
-          }
-        } else if (w > MAX_SPIN) {
-          const k = MAX_SPIN / w
-          b.wx *= k
-          b.wy *= k
-          b.wz *= k
-        }
-      }
-      if (sub === substeps - 1) {
-        for (const j of joints) {
-          const c = j.cache
-          const k = 1 / h
-          if (j.init.kind === 'distance') j.reaction = [c[0] * c[9] * k, c[0] * c[10] * k, c[0] * c[11] * k]
-          else j.reaction = [c[0] * k, c[1] * k, c[2] * k]
-        }
-      }
-    }
-    for (const j of this.#jointList) if (j.linked) measure(j)
-    for (const j of this.#jointList) if (!joints.includes(j)) j.cache.fill(0)
-    this.#forces.clear()
-    this.#torques.clear()
-
-    this.#sleep(bodies)
-
-    for (const b of bodies) {
-      if (!b.dynamic) continue
-      const e = b.entity.engine
-      if (!b.asleep) {
-        const r = b.rot
-        e.x = b.cx - (r[0] * b.ox + r[1] * b.oy + r[2] * b.oz) + 0
-        e.y = b.cy - (r[3] * b.ox + r[4] * b.oy + r[5] * b.oz) + 0
-        e.z = b.cz - (r[6] * b.ox + r[7] * b.oy + r[8] * b.oz) + 0
-        e.vx = b.vx + 0
-        e.vy = b.vy + 0
-        e.vz = b.vz + 0
-        if (b.turns) {
-          const t = b.locked !== undefined ? { yaw: b.euler[0], pitch: b.euler[1], angle: b.euler[2] } : physicsTurn(b.rot, e)
-          e.yaw = t.yaw + 0
-          e.pitch = t.pitch + 0
-          e.angle = t.angle + 0
-          const rates = this.#rates(b)
-          e.vYaw = rates[0] + 0
-          e.vPitch = rates[1] + 0
-          e.vAngle = rates[2] + 0
-        } else if (e.lockRotation) {
-          e.vYaw = 0
-          e.vPitch = 0
-          e.vAngle = 0
-        }
-      } else {
-        e.vx = 0
-        e.vy = 0
-        e.vz = 0
-        if (b.turns) {
-          e.vYaw = 0
-          e.vPitch = 0
-          e.vAngle = 0
-        }
-      }
-      this.#remember(b)
-    }
-    for (const b of bodies) if (!b.dynamic) this.#remember(b)
 
     const contactsOut: ContactEvent[] = [...nowContacts.values()]
     for (const [key, prev] of this.#prevContacts) {
@@ -1453,35 +1406,51 @@ export class PhysicsWorld {
     for (const [key, prev] of this.#prevTriggers) {
       if (!nowTriggers.has(key)) triggersOut.push(Object.freeze({ phase: 'exit', trigger: prev.trigger, other: prev.other }))
     }
-    for (const key of [...this.#warm.keys()]) if (!nowContacts.has(key)) this.#warm.delete(key)
-    this.#slept = nowContacts
     this.#prevContacts = new Map([...nowContacts.entries()].map(([k, v]) => [k, { a: v.a, b: v.b }]))
     this.#prevTriggers = new Map([...nowTriggers.entries()].map(([k, v]) => [k, { trigger: v.trigger, other: v.other }]))
     this.#contacts = Object.freeze(contactsOut)
     this.#triggers = Object.freeze(triggersOut)
   }
 
-  #integrate(bodies: readonly BodyState[], h: number): void {
+  #integrate(bodies: readonly BodyState[], h: number, linear = false): void {
     const g = this.#gravity
+    if (linear) {
+      for (const entity of this.#all) {
+        if (entity.owner !== undefined || !entity.hasPhysics || !entity.engine.visible) continue
+        const e = entity.engine
+        if (e.rigidbody !== 'dynamic') continue
+        integrateVelocity(entity, e, g, this.#forces.get(entity), 1 / e.mass, h, e.lockPositionX, e.lockPositionY, e.lockPositionZ)
+        e.x += e.vx * h
+        e.y += e.vy * h
+        e.z += e.vz * h
+
+        if (e.lockRotation) {
+          e.vYaw = 0
+          e.vPitch = 0
+          e.vAngle = 0
+        } else {
+          if (e.angularDrag > 0) {
+            const adamp = 1 / (1 + e.angularDrag * h)
+            e.vYaw *= adamp
+            e.vPitch *= adamp
+            e.vAngle *= adamp
+          }
+          if (e.lockRotationY) e.vYaw = 0
+          else e.yaw += e.vYaw * h
+          if (e.lockRotationX) e.vPitch = 0
+          else e.pitch += e.vPitch * h
+          if (e.lockRotationZ) e.vAngle = 0
+          else e.angle += e.vAngle * h
+        }
+        e.grounded = false
+        e.groundedOn = ''
+      }
+      return
+    }
     for (const b of bodies) {
       if (!b.dynamic || b.asleep) continue
       const e = b.entity.engine
-      const force = this.#forces.get(b.entity)
-      const ax = g.x * e.gravityScale + (force ? force[0] * b.invMass : 0)
-      const ay = g.y * e.gravityScale + (force ? force[1] * b.invMass : 0)
-      const az = g.z * e.gravityScale + (force ? force[2] * b.invMass : 0)
-      if (b.lx) b.vx = 0
-      else b.vx += ax * h
-      if (b.ly) b.vy = 0
-      else b.vy += ay * h
-      if (b.lz) b.vz = 0
-      else b.vz += az * h
-      if (e.linearDrag > 0) {
-        const damp = 1 / (1 + e.linearDrag * h)
-        b.vx *= damp
-        b.vy *= damp
-        b.vz *= damp
-      }
+      integrateVelocity(b.entity, b, g, this.#forces.get(b.entity), b.invMass, h, b.lx, b.ly, b.lz)
       b.cx += b.vx * h
       b.cy += b.vy * h
       b.cz += b.vz * h
@@ -1608,20 +1577,13 @@ export class PhysicsWorld {
         const hit = collide(sa, sb)
         if (hit === null) continue
         if (trigger) {
-          if (ea.trigger) {
-            const k = `${a.entity.order}>${b.entity.order}`
-            if (!nowTriggers.has(k)) nowTriggers.set(k, Object.freeze({ phase: this.#prevTriggers.has(k) ? 'stay' : 'enter', trigger: a.entity.name, other: b.entity.name }))
-          }
-          if (eb.trigger) {
-            const k = `${b.entity.order}>${a.entity.order}`
-            if (!nowTriggers.has(k)) nowTriggers.set(k, Object.freeze({ phase: this.#prevTriggers.has(k) ? 'stay' : 'enter', trigger: b.entity.name, other: a.entity.name }))
-          }
+          this.#recordTriggers(nowTriggers, a.entity, b.entity, true)
           continue
         }
         a.touching.add(b.entity.order)
         b.touching.add(a.entity.order)
         if (!a.dynamic && !b.dynamic) {
-          nowContacts.set(key, Object.freeze({ phase: this.#prevContacts.has(key) ? 'stay' : 'enter', a: a.entity.name, b: b.entity.name, normal: pt(hit.nx, hit.ny, hit.nz), point: pt(hit.px, hit.py, hit.pz), depth: hit.depth }))
+          this.#recordContact(nowContacts, a.entity, b.entity, hit, hit)
           continue
         }
         if (a.asleep || b.asleep) {
@@ -1632,21 +1594,14 @@ export class PhysicsWorld {
           }
           const m = manifoldOf(sa, sb, hit)
           const deep = deepest(m)
-          nowContacts.set(key, Object.freeze({ phase: this.#prevContacts.has(key) ? 'stay' : 'enter', a: a.entity.name, b: b.entity.name, normal: pt(m.nx, m.ny, m.nz), point: pt(deep.px, deep.py, deep.pz), depth: m.depth }))
+          this.#recordContact(nowContacts, a.entity, b.entity, m, deep)
           pairs.push({ key, a, b, manifold: m, cache: new Map(), points: [], solved: false, nx: m.nx, ny: m.ny, nz: m.nz, mu: 0 })
           continue
         }
         const m = manifoldOf(sa, sb, hit)
         const deep = deepest(m)
-        nowContacts.set(key, Object.freeze({ phase: this.#prevContacts.has(key) ? 'stay' : 'enter', a: a.entity.name, b: b.entity.name, normal: pt(m.nx, m.ny, m.nz), point: pt(deep.px, deep.py, deep.pz), depth: m.depth }))
-        if (a.dynamic && m.ny > GROUND_THRESHOLD) {
-          ea.grounded = true
-          ea.groundedOn = b.entity.name
-        }
-        if (b.dynamic && 0 - m.ny > GROUND_THRESHOLD) {
-          eb.grounded = true
-          eb.groundedOn = a.entity.name
-        }
+        this.#recordContact(nowContacts, a.entity, b.entity, m, deep)
+        markGround(a.entity, b.entity, m.ny)
         pairs.push(this.#pair(key, a, b, m, bounce, first))
       }
     }
