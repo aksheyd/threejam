@@ -220,8 +220,8 @@ test('AGENTS.md and the commands guide show every command and name each of its f
 
 test('AGENTS.md and the agents guide name the same MCP tools, which are every command but the one for people, and so does the skill once a release brings it up to date', () => {
   const tools = items(between(MANUAL, '`npx threejam --mcp` serves ', ' as MCP tools'))
-  const forPeople = between(MANUAL, 'as MCP tools. `', '` is for people')
-  same([...tools, forPeople], commands().map((command) => command.name), 'commands')
+  const forPeople = items(between(MANUAL, 'as MCP tools. ', ' are for people'))
+  same([...tools, ...forPeople], commands().map((command) => command.name), 'commands')
   assert.deepEqual(items(between(readFileSync(join(ROOT, 'docs', 'agents.md'), 'utf8'), '# serve ', ' as MCP tools')), tools, 'docs/agents.md should name the MCP tools AGENTS.md does')
   if (SKILL_DUE) assert.deepEqual(items(between(readFileSync(join(ROOT, 'skills', 'threejam', 'SKILL.md'), 'utf8'), 'registers ', ' as tools')), tools, `the skill should name the MCP tools AGENTS.md does${SKILL_WHY}`)
 })

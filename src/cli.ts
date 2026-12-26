@@ -45,9 +45,10 @@ function digits(pattern: RegExp, schema: z.ZodNumber) {
   return z.preprocess((value) => (typeof value === 'string' && pattern.test(value) ? Number(value) : value), schema)
 }
 
-function whole(min: number) {
-  const error = expected(`a whole number from ${min} up`)
-  return digits(/^\d+$/, z.number({ error }).int({ error }).min(min, { error }))
+function whole(min: number, max?: number) {
+  const error = expected(max === undefined ? `a whole number from ${min} up` : `a whole number from ${min} to ${max}`)
+  const schema = z.number({ error }).int({ error }).min(min, { error })
+  return digits(/^\d+$/, max === undefined ? schema : schema.max(max, { error }))
 }
 
 function integer() {
@@ -548,6 +549,30 @@ const cli = Cli.create('threejam', {
         const scripts = (c.options.script ?? []).map(scriptAddress)
         await runGame(c.args.dir, { ticks: 1, seed: c.options.seed, timeout: c.options.timeout })
         return await exportGame({ dir: c.args.dir, out, seed: c.options.seed, scripts, timeout: c.options.timeout })
+      } catch (error) {
+        return c.error(failure(error))
+      }
+    },
+  })
+  .command('benchmark', {
+    description: 'Measure startup, simulation throughput, screenshots, memory, and parallel runs of built-in 2D and 3D games, and print rounded local results',
+    options: z.object({
+      ticks: whole(1, 100000).optional().describe('Ticks of each simulation, from 1 to 100000 (default 1200)'),
+      parallel: whole(1, 16).optional().describe('Simulations in the parallel batch of each game, from 1 to 16 (default 4)'),
+      skipShot: z.boolean().optional().describe('Skip screenshots, for a machine without Chrome'),
+      out: z.string().optional().describe(`JSON path for a private copy of the results, ${PATHS}`),
+      timeout,
+    }),
+    alias: { out: 'o' },
+    examples: [
+      { description: 'Benchmark both games, with screenshots', options: {} },
+      { description: 'Benchmark without a browser and save the results', options: { ticks: 600, skipShot: true, out: 'benchmark.json' } },
+    ],
+    mcp: false,
+    async run(c) {
+      try {
+        const { benchmark } = await import('./benchmark.ts')
+        return await benchmark(c.options)
       } catch (error) {
         return c.error(failure(error))
       }

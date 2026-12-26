@@ -11,7 +11,7 @@ const NO_COMMAND = new Set(['--help', '-h', '--llms', '--llms-full', '--mcp', '-
 export const FORMATS = ['toon', 'json', 'yaml', 'md', 'jsonl'] as const
 
 // ThreeJam's commands, then incur's own, with the subcommands or shells each of those takes.
-const COMMANDS = ['new', 'check', 'sim', 'shot', 'run', 'export']
+const COMMANDS = ['new', 'check', 'sim', 'shot', 'run', 'export', 'benchmark']
 const BUILT_IN: ReadonlyMap<string, readonly string[]> = new Map([
   ['mcp', ['add', 'doctor']],
   ['skills', ['add', 'list']],

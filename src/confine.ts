@@ -130,7 +130,7 @@ export function confinePlugin({ roots, seeds }: ConfineOptions): esbuild.Plugin 
   }
 }
 
-const INTERNAL_METRICS = /^metrics(?:-output)?\.(?:ts|js)$/
+const INTERNAL_METRICS = /^(?:metrics(?:-output)?|benchmark)\.(?:ts|js)$/
 
 function shown(file: string): string {
   const rest = relative(process.cwd(), file)

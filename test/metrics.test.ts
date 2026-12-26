@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { ChildProcess, spawnSync } from 'node:child_process'
 import { subscribe, unsubscribe } from 'node:diagnostics_channel'
-import { chmodSync, existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { join, relative } from 'node:path'
 import { afterEach, test } from 'node:test'
 import pong from '../games/pong/game.ts'
@@ -221,7 +221,7 @@ test('sandboxed runs, seeds, and page bundles report metrics without changing re
     assert.ok((find('sandbox', 'simulation')?.heap?.peakBytes ?? 0) > 0)
     assert.ok((find('sandbox', 'simulation')?.rss?.peakBytes ?? 0) > 0)
 
-    const internal = relative(dir, join(ROOT, 'src', 'metrics.ts')).replaceAll('\\', '/')
+    const internal = relative(realpathSync(dir), realpathSync(join(ROOT, 'src', 'metrics.ts'))).replaceAll('\\', '/')
     writeFileSync(join(dir, 'game.ts'), `import { startMetrics } from '${internal}'\nimport { defineGame } from 'threejam'\nexport default defineGame({ entities: {}, update() { startMetrics() } })\n`)
     await assert.rejects(runGame(dir, { ticks: 1 }), /only ThreeJam's engine imports its internal performance metrics/)
     await assert.rejects(bundlePage(dir), /only ThreeJam's engine imports its internal performance metrics/)
@@ -346,7 +346,7 @@ test('exported games leave out metrics while shot and run pages keep them', asyn
     await exportGame({ dir, out, seed: 1 })
     assert.ok(readFileSync(out, 'utf8').includes('game-owned-metrics-module'))
 
-    const internal = relative(dir, join(ROOT, 'src', 'metrics.ts')).replaceAll('\\', '/')
+    const internal = relative(realpathSync(dir), realpathSync(join(ROOT, 'src', 'metrics.ts'))).replaceAll('\\', '/')
     writeFileSync(join(dir, 'game.ts'), `import { metrics } from '${internal}'\nimport { defineGame } from 'threejam'\nexport default defineGame({ entities: {}, update() { void metrics } })\n`)
     await assert.rejects(exportGame({ dir, out, seed: 1 }), /only ThreeJam's engine imports its internal performance metrics/)
   } finally {

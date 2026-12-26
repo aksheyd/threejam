@@ -66,7 +66,7 @@ test("incur's own refusals print one line with the code USAGE: a missing or frac
 })
 
 test("what incur would refuse with codes of its own, a misspelled command, a subcommand or shell incur lacks, a flag before the command, and a bad value for one of incur's flags, fails as USAGE in ThreeJam's words, while help, the version, and completions still print", () => {
-  const commands = 'new, check, sim, shot, run, export, mcp, skills, and completions'
+  const commands = 'new, check, sim, shot, run, export, benchmark, mcp, skills, and completions'
   const refused: ReadonlyArray<readonly [readonly string[], string]> = [
     [['siim', 'games/pong'], `threejam has no command "siim"; did you mean sim? Its commands are ${commands}`],
     [['nope'], `threejam has no command "nope"; its commands are ${commands}`],

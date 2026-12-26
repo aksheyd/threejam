@@ -1654,8 +1654,18 @@ test("run's page ends on the newest save even when that save builds while the pa
 
   // The script run serves changes once a save that builds has built, as run reloads its pages for it.
   const served = async (text: string) => {
-    for (const deadline = Date.now() + 10_000; !(await (await fetch(new URL('bundle.js', url))).text()).includes(text); await new Promise((wait) => setTimeout(wait, 20))) {
-      if (Date.now() > deadline) throw new Error(`gave up waiting for run to build ${text}`)
+    // The page is small; download the bundle, which is megabytes, only when the page says it was built again.
+    let previous: string | undefined
+    for (const deadline = Date.now() + 30_000; ; await new Promise((wait) => setTimeout(wait, 100))) {
+      const html = await (await fetch(url)).text()
+      const build = /"build":(\d+)/.exec(html)?.[1]
+      if (build === undefined || build !== previous) {
+        previous = build
+        if ((await (await fetch(new URL('bundle.js', url))).text()).includes(text)) return
+      }
+      if (run.exitCode !== null || Date.now() > deadline) {
+        throw new Error(`gave up waiting for run to build ${text}: stdout ${JSON.stringify(out)}, stderr ${JSON.stringify(errors)}`)
+      }
     }
   }
   await late(save(3), save(4), () => served('save: 4'))

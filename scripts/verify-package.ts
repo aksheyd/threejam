@@ -60,7 +60,9 @@ try {
   writeFileSync(join(project, 'viewed', 'view.ts'), view.join('\n'))
   const typed = failure(project, ['check', 'viewed'])
   same([typed.status, typed.message.startsWith("viewed/view.ts:5: Argument of type 'number' is not assignable to parameter of type 'Object3D")], [1, true])
-  done('new, check, sim, shot, export, run, the starter test, a runtime error and a Three.js type error naming their lines, and the MCP command in the project')
+  const benchmark = threejam(project, ['benchmark', '--ticks', '2', '--parallel', '1', '--skip-shot'])
+  same(Array.isArray(benchmark.games) ? benchmark.games.map((game: unknown) => (isRecord(game) ? game.game : undefined)) : undefined, ['2d', '3d'])
+  done('new, check, sim, shot, export, run, benchmark, the starter test, a runtime error and a Three.js type error naming their lines, and the MCP command in the project')
 
   // Once through npx, outside any project, where new writes a project of its own.
   const once = (args: string[]) => threejam(work, args, ['--yes', `--package=${tarball}`, '--'])
