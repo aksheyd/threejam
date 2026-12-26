@@ -203,7 +203,7 @@ const entities = {
   pistol: {
     visible: false,
     parts: {
-      slide: { ...box(0, 0, -0.08, 0.075, 0.075, 0.27, steel), metalness: 0.35 },
+      slide: box(0, 0, -0.08, 0.075, 0.075, 0.27, steel),
       frame: box(0, -0.05, -0.065, 0.065, 0.045, 0.23, metal),
       grip: { ...box(0, -0.13, 0.015, 0.065, 0.15, 0.085, '#202630'), pitch: -0.18 },
       barrel: box(0, 0.005, -0.22, 0.035, 0.035, 0.025, '#11151b'),
@@ -367,6 +367,17 @@ for (const weapon of [entities.pistol, entities.rifle, entities.shotgun]) {
   weapon.parts.arm.y -= 0.08
   weapon.parts.arm.h += 0.16
 }
+for (const [flash, barrel] of [
+  [entities.pistol.parts.flash, entities.pistol.parts.barrel],
+  [entities.rifle.parts.flash, entities.rifle.parts.barrel],
+] as const) {
+  flash.x = barrel.x
+  flash.y = barrel.y
+  flash.z = barrel.z - barrel.d / 2
+}
+entities.shotgun.parts.flash.x = (entities.shotgun.parts.barrelL.x + entities.shotgun.parts.barrelR.x) / 2
+entities.shotgun.parts.flash.y = entities.shotgun.parts.barrelL.y
+entities.shotgun.parts.flash.z = entities.shotgun.parts.barrelL.z - entities.shotgun.parts.barrelL.d / 2
 
 type FPS = World<typeof entities>
 type Enemy = FPS['enemies'][number]
@@ -515,7 +526,34 @@ function movePlayer(world: FPS, ctx: Context): void {
     dx = dx * t + restX - into * ux
     dz = dz * t + restZ - into * uz
   }
+  const startX = p.x
+  const startZ = p.z
   ctx.moveAndSlide(p, { x: dx, y: 0, z: dz }, { mask: LEVEL })
+
+  const enemies = world.enemies.filter((e) => e.visible && p.y - 0.88 < e.y + 1.92 && p.y + 0.88 > e.y)
+  const minimum = (e: Enemy): number => Math.min(BODY_DISTANCE, distance({ x: startX, z: startZ }, e))
+  for (let iteration = 0; iteration < 4; iteration++) {
+    let corrected = false
+    for (const e of enemies) {
+      const d = distance(p, e)
+      const limit = minimum(e)
+      if (d >= limit - 1e-9) continue
+      let ux = d > 1e-9 ? (p.x - e.x) / d : 0
+      let uz = d > 1e-9 ? (p.z - e.z) / d : 0
+      if (d <= 1e-9) {
+        const sd = distance({ x: startX, z: startZ }, e)
+        ux = sd > 1e-9 ? (startX - e.x) / sd : 0
+        uz = sd > 1e-9 ? (startZ - e.z) / sd : 1
+      }
+      ctx.moveAndSlide(p, { x: ux * (limit - d), y: 0, z: uz * (limit - d) }, { mask: LEVEL })
+      corrected = true
+    }
+    if (!corrected) break
+  }
+  if (enemies.some((e) => distance(p, e) < minimum(e) - 1e-6)) {
+    p.x = startX
+    p.z = startZ
+  }
   const vertical = ctx.moveAndSlide(p, { x: 0, y: p.vy * ctx.dt, z: 0 }, { mask: LEVEL })
   p.onGround = false
   for (const hit of vertical.hits) {

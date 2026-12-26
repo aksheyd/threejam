@@ -496,3 +496,32 @@ test('one shotgun blast at the head counts as one headshot', () => {
   assert.ok(1000 - e.health > WEAPONS.shotgun.damage * 2, 'more than one pellet should hit the head')
   assert.equal(h.w.match.headshots, 1)
 })
+
+test('sliding along either side wall cannot carry the player into or through an enemy', () => {
+  for (const side of [-1, 1]) {
+    const h = harness()
+    const x = side * 15.4
+    h.edit((w) => {
+      w.player.x = x
+      w.player.z = 12
+      placeEnemy(w, 0, x, 10)
+    })
+    for (let i = 0; i < 120; i++) {
+      h.edit((w) => {
+        w.enemies[0].x = x
+        w.enemies[0].z = 10
+        w.enemies[0].cooldown = 100000
+        w.enemies[0].windup = 0
+      }, ['W', side < 0 ? 'A' : 'D'])
+      const p = h.w.player
+      const d = Math.sqrt((p.x - x) ** 2 + (p.z - 10) ** 2)
+      assert.ok(d >= 0.625 - 1e-6, `side ${side}, tick ${i}: distance ${d}`)
+      assert.ok(p.z > 10, `side ${side}: player passed the enemy to ${p.z}`)
+      assert.ok(Math.abs(p.x) <= HALF_X - 0.29, `side ${side}: player inside wall at ${p.x}`)
+    }
+    assert.ok(h.w.player.z < 11)
+    const before = h.w.player.z
+    h.step(10, ['S'])
+    assert.ok(h.w.player.z > before + 0.5)
+  }
+})
