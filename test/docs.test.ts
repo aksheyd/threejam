@@ -74,10 +74,11 @@ test("the docs install the skill from the newest release's tag, the skill sends 
     const sources = [...readFileSync(join(ROOT, doc), 'utf8').replaceAll('<wbr>', '').matchAll(/npx skills add (https:[^\s<]+)/g)].map((match) => match[1])
     assert.deepEqual(sources, [source], `${doc} should install the skill from ${source}`)
   }
-  // The skill changes only with a release, which points it at that release's manual, so this holds even with changes under Unreleased.
+  // A release points the skill at that release's manual; before then, a skill updated ahead of the release may point at main.
   const manual = `${String(root.json.homepage)}/blob/v${released[0]}/AGENTS.md`
+  const unreleased = `${String(root.json.homepage)}/blob/main/AGENTS.md`
   const links = [...readFileSync(join(ROOT, 'skills', 'threejam', 'SKILL.md'), 'utf8').matchAll(/https:\S*?\/AGENTS\.md/g)].map((match) => match[0])
-  assert.ok(links.length > 0 && links.every((link) => link === manual), `the skill should send agents to the manual at the newest release's tag, ${manual}, and it links ${links.join(', ') || 'none'}`)
+  assert.ok(links.length > 0 && links.every((link) => link === manual || (!SKILL_DUE && link === unreleased)), `the skill should send agents to the manual at the newest release's tag, ${manual}, and it links ${links.join(', ') || 'none'}`)
 })
 
 const MANUAL = readFileSync(join(ROOT, 'AGENTS.md'), 'utf8')
