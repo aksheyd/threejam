@@ -34,17 +34,18 @@ const entities = {
       notch: { y: -0.075, w: 0.09, h: 0.05, shape: 'triangle', color: '#000000' },
     },
   },
-  score: { x: -1.9, y: 1.38, text: '0', align: 'left', color: WHITE },
-  lives: { x: 1.9, y: 1.38, text: 'LIVES 3', align: 'right', color: WHITE },
-  message: { x: 0, y: 0.45, text: 'ASTEROIDS', size: 0.35, color: WHITE },
-  prompt: { x: 0, y: -0.1, text: 'PRESS SPACE OR CLICK TO START', size: 0.1, color: WHITE },
-  keys_help: { x: 0, y: -0.95, text: 'ARROWS TURN AND THRUST, SPACE FIRES', size: 0.07, color: GREY },
-  mouse_help: { x: 0, y: -1.1, text: 'OR HOLD THE MOUSE TO AIM AND FIRE; RIGHT BUTTON THRUSTS', size: 0.07, color: GREY },
+  score: { x: -1.9, y: 1.38, text: '0', align: 'left', color: WHITE, hud: true },
+  lives: { x: 1.9, y: 1.38, text: 'LIVES 3', align: 'right', color: WHITE, hud: true },
+  message: { x: 0, y: 0.45, text: 'ASTEROIDS', size: 0.35, color: WHITE, hud: true },
+  prompt: { x: 0, y: -0.1, text: 'PRESS SPACE OR CLICK TO START', size: 0.1, color: WHITE, hud: true },
+  keys_help: { x: 0, y: -0.95, text: 'ARROWS TURN AND THRUST, SPACE FIRES', size: 0.07, color: GREY, hud: true },
+  mouse_help: { x: 0, y: -1.1, text: 'OR HOLD THE MOUSE TO AIM AND FIRE; RIGHT BUTTON THRUSTS', size: 0.07, color: GREY, hud: true },
   // first_wave is the big rocks in the first wave, and each wave after has one more, up to most_rocks; the times count ticks.
   game: {
     state: oneOf(['ready', 'play', 'dead', 'over']), score: 0, lives: 3, start_lives: 3, wave: 0, first_wave: 4, most_rocks: 8,
     timer: 0, respawn_ticks: 90, restart_ticks: 60,
   },
+  camera: { lens: 'orthographic' },
 } satisfies Entities
 
 type Asteroids = World<typeof entities>

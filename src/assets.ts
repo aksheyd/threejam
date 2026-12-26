@@ -1,6 +1,7 @@
 import { isColor } from './colors.ts'
 import { GameError, show } from './errors.ts'
-import { SOUNDS, type SoundEntry } from './types.ts'
+import type { Models } from './glb.ts'
+import { SOUNDS, type Point3, type SoundEntry } from './types.ts'
 
 // The files a game may use, by extension, with the type a page serves each as.
 const IMAGE_TYPES: Readonly<Record<string, string>> = {
@@ -12,6 +13,7 @@ const IMAGE_TYPES: Readonly<Record<string, string>> = {
   '.svg': 'image/svg+xml',
 }
 const SOUND_TYPES: Readonly<Record<string, string>> = { '.wav': 'audio/wav', '.mp3': 'audio/mpeg', '.ogg': 'audio/ogg' }
+const MODEL_TYPES: Readonly<Record<string, string>> = { '.glb': 'model/gltf-binary' }
 
 export function isImageFile(name: string): boolean {
   return Object.hasOwn(IMAGE_TYPES, extension(name))
@@ -21,9 +23,13 @@ export function isSoundFile(name: string): boolean {
   return Object.hasOwn(SOUND_TYPES, extension(name))
 }
 
+export function isModelFile(name: string): boolean {
+  return Object.hasOwn(MODEL_TYPES, extension(name))
+}
+
 export function mediaType(name: string): string | undefined {
   const type = extension(name)
-  return IMAGE_TYPES[type] ?? SOUND_TYPES[type]
+  return IMAGE_TYPES[type] ?? SOUND_TYPES[type] ?? MODEL_TYPES[type]
 }
 
 function extension(name: string): string {
@@ -36,10 +42,11 @@ export const FILE_HEAD = 256
 
 // Why an image or sound file that starts with head isn't one the page takes, if it isn't. Chrome reads a raster image's own type, whatever its extension says, and a sound's too, so any type it draws or plays passes under any of the names, but an SVG must be text that starts with "<", after any byte order mark and space.
 export function fileProblem(name: string, head: Uint8Array): string | undefined {
-  const [kind, use] = isSoundFile(name) ? ['sound', 'play'] : ['image', 'draw']
+  const [kind, use] = isSoundFile(name) ? ['sound', 'play'] : isModelFile(name) ? ['model', 'draw'] : ['image', 'draw']
   const named = `${kind} ${show(name)} in the game's folder`
   if (head.length === 0) return `${named} is empty, so the page can't ${use} it`
   if (isSoundFile(name)) return isSound(head) ? undefined : `${named} doesn't start like a WAV, MP3, Ogg, FLAC, MP4, or WebM sound`
+  if (isModelFile(name)) return has(head, 0, 'glTF') ? undefined : `${named} doesn't start like a GLB (glTF 2.0 binary) file`
   if (extension(name) === '.svg') return isSvg(head) ? undefined : `${named} isn't an SVG image, which starts with "<", so the page can't draw it`
   return isRaster(head) ? undefined : `${named} doesn't start like a PNG, JPEG, GIF, WebP, AVIF, BMP, ICO, or CUR image`
 }
@@ -100,13 +107,18 @@ function playsFrame(second: number, third: number): boolean {
 }
 
 // What an image may name: a file in the game's folder, or a sprite the game declares, whose name has no dot.
-export interface Images {
-  // The image and sound files in the game's folder; without them, as when a test imports a game, any file name of the right type passes.
+export interface Assets {
+  // The image, sound, and model files in the game's folder; without them, as when a test imports a game, any file name of the right type passes.
   readonly files: readonly string[] | undefined
   readonly sprites: readonly string[]
+  // Parsed GLB metadata when the loader or page provides it.
+  readonly models?: Models
 }
 
+export type Images = Assets
+
 const IMAGES_ARE = "images are .png, .jpg, .jpeg, .webp, .gif, or .svg files in the game's folder, or sprites the game declares"
+const MODELS_ARE = "models are self-contained .glb files in the game's folder"
 
 export function imageProblem(name: string, { files, sprites }: Images): string | undefined {
   if (!name.includes('.')) {
@@ -118,6 +130,16 @@ export function imageProblem(name: string, { files, sprites }: Images): string |
   if (!isImageFile(name)) return `image ${show(name)} isn't an image file; ${IMAGES_ARE}`
   if (files === undefined || files.includes(name)) return undefined
   return `no image ${show(name)} in the game's folder, ${inventory('image', files.filter(isImageFile))}`
+}
+
+export function modelProblem(name: string, { files }: Images): string | undefined {
+  if (!isModelFile(name)) {
+    const file = files?.find((file) => isModelFile(file) && file.slice(0, file.lastIndexOf('.')) === name)
+    const hint = file === undefined ? '' : `; the folder has ${file}, which model names with its extension`
+    return `model ${show(name)} isn't a GLB file; ${MODELS_ARE}${hint}`
+  }
+  if (files === undefined || files.includes(name)) return undefined
+  return `no model ${show(name)} in the game's folder, ${inventory('model', files.filter(isModelFile))}`
 }
 
 // The most rows a sprite may have, and the most pixels to a row.
@@ -212,20 +234,35 @@ export function soundEntry({ tick, sound, options, files }: { tick: number; soun
 // The lowest and highest pitch a sound may play at, four octaves down and four up. Far past them, Web Audio refuses the frequencies and playback rates a sound needs and throws, which would stop the page where sim plays on.
 export const PITCH_RANGE = { lowest: 1 / 16, highest: 16 } as const
 
-function soundOptions(options: unknown): { volume: number; pitch: number } {
+function soundOptions(options: unknown): { volume: number; pitch: number; at?: Point3; range?: number } {
   if (options === undefined) return { volume: 1, pitch: 1 }
   if (typeof options !== 'object' || options === null || Array.isArray(options)) {
     throw new GameError(`ctx.play takes options like { volume: 0.5, pitch: 2 }, got ${show(options)}`)
   }
-  const unknown = Object.keys(options).find((key) => key !== 'volume' && key !== 'pitch')
-  if (unknown !== undefined) throw new GameError(`ctx.play has no option "${unknown}"; its options are volume and pitch`)
+  const unknown = Object.keys(options).find((key) => key !== 'volume' && key !== 'pitch' && key !== 'at' && key !== 'range')
+  if (unknown !== undefined) throw new GameError(`ctx.play has no option "${unknown}"; its options are volume, pitch, at, and range`)
   const volume = ('volume' in options ? options.volume : undefined) ?? 1
   const pitch = ('pitch' in options ? options.pitch : undefined) ?? 1
   if (typeof volume !== 'number' || !(volume >= 0 && volume <= 1)) throw new GameError(`volume must be from 0 to 1, got ${show(volume)}`)
   if (typeof pitch !== 'number' || !(pitch >= PITCH_RANGE.lowest && pitch <= PITCH_RANGE.highest)) throw new GameError(`pitch must be from 1/16 to 16, four octaves down to four up, got ${show(pitch)}`)
-  return { volume, pitch }
+  const rawAt = 'at' in options ? options.at : undefined
+  const rawRange = 'range' in options ? options.range : undefined
+  if (rawAt === undefined && rawRange === undefined) return { volume, pitch }
+  let at: Point3 | undefined
+  if (rawAt !== undefined) {
+    if (!isObject(rawAt) || typeof rawAt.x !== 'number' || !Number.isFinite(rawAt.x) || typeof rawAt.y !== 'number' || !Number.isFinite(rawAt.y) || typeof rawAt.z !== 'number' || !Number.isFinite(rawAt.z)) {
+      throw new GameError(`at must be a 3D point { x, y, z } of finite numbers, got ${show(rawAt)}`)
+    }
+    at = { x: rawAt.x, y: rawAt.y, z: rawAt.z }
+  }
+  let range: number | undefined
+  if (rawRange !== undefined) {
+    if (typeof rawRange !== 'number' || !Number.isFinite(rawRange) || rawRange <= 0) throw new GameError(`range must be a positive number, got ${show(rawRange)}`)
+    range = rawRange
+  }
+  return { volume, pitch, ...(at === undefined ? {} : { at }), ...(range === undefined ? {} : { range }) }
 }
 
-function inventory(kind: 'image' | 'sound', names: readonly string[]): string {
+function inventory(kind: 'image' | 'sound' | 'model', names: readonly string[]): string {
   return names.length === 0 ? `which has no ${kind} files` : `which has ${names.join(', ')}`
 }

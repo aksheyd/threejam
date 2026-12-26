@@ -1,11 +1,13 @@
 import { parseSprites } from '../assets.ts'
 import { Session, parseGame, pick } from '../engine.ts'
 import { show } from '../errors.ts'
+import type { ModelInfo } from '../glb.ts'
 import { guarded, loading, throughout } from '../guard.ts'
-import { CENTER, keyFromCode, pointerMoves, schedule } from '../input.ts'
+import { CENTER, ZERO, keyFromCode, lookMoves, pointerMoves, schedule } from '../input.ts'
 import { driverFor, isDrive, type Drive, type Driver, type EntityState, type Game, type Key, type Point, type SoundEntry } from '../types.ts'
 import { loadImages, parseAssets, spriteImages, type Assets } from './assets.ts'
 import { barePage } from './bare.ts'
+import { loadModels } from './models.ts'
 import { Recorder } from './playtest.ts'
 import { Speaker } from './sound.ts'
 import { TouchKeys } from './touch.ts'
@@ -23,6 +25,7 @@ export interface ResetOptions {
   readonly press?: readonly string[]
   readonly hold?: readonly string[]
   readonly pointer?: readonly string[]
+  readonly look?: readonly string[]
   readonly set?: readonly string[]
   readonly drive?: boolean
 }
@@ -53,7 +56,7 @@ declare global {
 
 type Source =
   | { readonly kind: 'keyboard' }
-  | { readonly kind: 'schedule'; readonly keysAt: (tick: number) => ReadonlySet<Key>; readonly pointerAt: (tick: number) => Point | undefined }
+  | { readonly kind: 'schedule'; readonly keysAt: (tick: number) => ReadonlySet<Key>; readonly pointerAt: (tick: number) => Point | undefined; readonly lookAt: (tick: number) => Point | undefined }
   | { readonly kind: 'driver'; readonly driver: Driver }
 
 const TICK_MS = 1000 / 60
@@ -92,8 +95,13 @@ export async function play(page: PageModules & { assets: unknown; config: unknow
         .finally(() => window.close())
       notice('Session ended.')
     }
+    let lockedBeforeEsc = false
+    document.addEventListener('pointerlockchange', () => {
+      if (document.pointerLockElement !== null) lockedBeforeEsc = true
+      else setTimeout(() => (lockedBeforeEsc = false), 50)
+    })
     addEventListener('keydown', (event) => {
-      if (event.code === 'Escape') end()
+      if (event.code === 'Escape' && document.pointerLockElement === null && !lockedBeforeEsc) end()
     })
     // An Esc noted before this ran ends the session too, after the page says why a save didn't build, as a later Esc would.
     if (window.THREEJAM_ESCAPED === true) queueMicrotask(end)
@@ -119,13 +127,19 @@ export async function play(page: PageModules & { assets: unknown; config: unknow
   const canvas = document.querySelector('canvas')
   if (!canvas) throw new Error('the page needs a <canvas>')
   if (game.title) document.title = game.title
-  // Every image is ready before the first frame, so no frame shows one half loaded.
-  const files = await loadImages(assets).catch((error: unknown) => {
-    throw reported(error, 'Fix the file and save; the page reloads.')
-  })
+  // Every image and model is ready before the first frame, so no frame shows one half loaded.
+  const [files, models] = await Promise.all([
+    loadImages(assets).catch((error: unknown) => {
+      throw reported(error, 'Fix the file and save; the page reloads.')
+    }),
+    loadModels(assets).catch((error: unknown) => {
+      throw reported(error, 'Fix the file and save; the page reloads.')
+    }),
+  ])
+  const modelInfos: Record<string, ModelInfo> = Object.fromEntries([...models.entries()].map(([name, loaded]) => [name, loaded.info]))
   const custom = settingUp(() => viewOf(page.view), FIX_GAME)
   // A sprite's name has no dot and a file's has one, so neither takes the other's place.
-  const view = settingUp(() => new View({ canvas, game, custom, images: new Map([...files, ...spriteImages(sprites)]) }))
+  const view = settingUp(() => new View({ canvas, game, custom, images: new Map([...files, ...spriteImages(sprites)]), models }))
   const speaker = config.mode === 'shot' ? undefined : new Speaker(assets)
   const seed = config.mode === 'shot' ? 0 : (config.seed ?? Math.floor(Math.random() * 2 ** 31))
   const down = new Set<Key>()
@@ -136,6 +150,8 @@ export async function play(page: PageModules & { assets: unknown; config: unknow
     tapped.add(key)
   }
   let pointer = CENTER
+  let pendingDx = 0
+  let pendingDy = 0
   let session: Session | undefined
   let source: Source = { kind: 'keyboard' }
   let paused = false
@@ -152,7 +168,7 @@ export async function play(page: PageModules & { assets: unknown; config: unknow
   }
   const draw = () => {
     const s = current()
-    view.draw({ drawables: s.drawables(), world: s.world, tick: s.tick })
+    view.draw({ drawables: s.drawables(), eye: s.eye(), lights: s.lights(), world: s.world, tick: s.tick })
   }
   // Runs of ticks happen in a bared page with the guard held up throughout, since doing either on each tick costs more than the tick.
   const ticking = (run: () => void) => bare(() => throughout(run))
@@ -161,13 +177,16 @@ export async function play(page: PageModules & { assets: unknown; config: unknow
     switch (source.kind) {
       case 'keyboard': {
         const keys = [...down, ...tapped]
-        recorder?.add(s.tick + 1, keys, pointer)
-        s.step({ keys, pointer })
+        const delta: Point = pendingDx !== 0 || pendingDy !== 0 ? Object.freeze({ x: pendingDx, y: pendingDy }) : ZERO
+        pendingDx = 0
+        pendingDy = 0
+        recorder?.add(s.tick + 1, keys, pointer, delta)
+        s.step({ keys, pointer, pointerDelta: delta })
         tapped.clear()
         return
       }
       case 'schedule':
-        s.step({ keys: source.keysAt(s.tick + 1), pointer: source.pointerAt(s.tick + 1) })
+        s.step({ keys: source.keysAt(s.tick + 1), pointer: source.pointerAt(s.tick + 1), pointerDelta: source.lookAt(s.tick + 1) })
         return
       case 'driver':
         s.step(s.drive(source.driver))
@@ -180,9 +199,11 @@ export async function play(page: PageModules & { assets: unknown; config: unknow
   }
 
   const reset = (options: ResetOptions = {}): number => {
-    const next = new Session(game, { seed: options.seed ?? seed, set: options.set, assets: Object.keys(assets) })
+    const next = new Session(game, { seed: options.seed ?? seed, set: options.set, assets: Object.keys(assets), models: modelInfos })
     session = next
     heard = 0
+    pendingDx = 0
+    pendingDy = 0
     // The playtest is what a person plays, not what a test schedules or drives, and has no --set changes, which its replay would need too.
     if (options.ticks === undefined && !options.drive && (options.set ?? []).length === 0) recorder?.start(next.seed)
     else recorder?.stop()
@@ -280,6 +301,8 @@ export async function play(page: PageModules & { assets: unknown; config: unknow
           // How far a page got playing on its own depends on how long it ran, so its run starts over, with the keys still held and none that were only tapped.
           if (!paused) {
             tapped.clear()
+            pendingDx = 0
+            pendingDy = 0
             reset(resetWith)
           }
           paused = true
@@ -314,16 +337,41 @@ export async function play(page: PageModules & { assets: unknown; config: unknow
     const key = keyFromCode(event.code)
     if (key) down.delete(key)
   })
-  // The pointer is in world units and stays on the screen, keeping its last place when the mouse leaves the page.
-  const aim = (event: PointerEvent) => {
+  // The pointer is in screen units and stays on the screen, keeping its last place when the mouse leaves the page.
+  const aim = (event: PointerEvent, accumulate: boolean) => {
     const box = canvas.getBoundingClientRect()
+    const locked = document.pointerLockElement === canvas
+    if (locked) {
+      if (accumulate && box.width > 0 && box.height > 0) {
+        pendingDx += (event.movementX / box.width) * 4
+        pendingDy -= (event.movementY / box.height) * 3
+      }
+      return
+    }
     const x = ((event.clientX - box.left) / box.width) * 4 - 2
     const y = 1.5 - ((event.clientY - box.top) / box.height) * 3
-    pointer = Object.freeze({ x: Math.min(2, Math.max(-2, x)), y: Math.min(1.5, Math.max(-1.5, y)) })
+    const prev = pointer
+    const next = Object.freeze({ x: Math.min(2, Math.max(-2, x)), y: Math.min(1.5, Math.max(-1.5, y)) })
+    if (accumulate) {
+      pendingDx += next.x - prev.x
+      pendingDy += next.y - prev.y
+    }
+    pointer = next
+  }
+  if (game.pointerLock) {
+    canvas.addEventListener('click', () => {
+      if (document.pointerLockElement !== canvas) {
+        try {
+          void canvas.requestPointerLock()
+        } catch {
+          // Pointer lock may be unavailable in headless browsers.
+        }
+      }
+    })
   }
   // A button pressed or let go while another is held comes as a pointermove that names it, with buttons saying whether it's down now.
   addEventListener('pointermove', (event) => {
-    aim(event)
+    aim(event, true)
     const button = BUTTONS.get(event.button)
     if (button === undefined) return
     if (event.buttons & button.bit) press(button.key)
@@ -331,7 +379,7 @@ export async function play(page: PageModules & { assets: unknown; config: unknow
   })
   addEventListener('pointerdown', (event) => {
     speaker?.unlock()
-    aim(event)
+    aim(event, false)
     const button = BUTTONS.get(event.button)
     if (button) press(button.key)
   })
@@ -347,6 +395,8 @@ export async function play(page: PageModules & { assets: unknown; config: unknow
   addEventListener('blur', () => {
     down.clear()
     tapped.clear()
+    pendingDx = 0
+    pendingDy = 0
   })
 
   let last = performance.now()
@@ -365,7 +415,8 @@ export async function play(page: PageModules & { assets: unknown; config: unknow
       last = now
       recorder?.pace(now)
       const { sounds } = current()
-      for (; heard < sounds.length; heard++) speaker?.play(sounds[heard])
+      const eye = current().eye()
+      for (; heard < sounds.length; heard++) speaker?.play(sounds[heard], eye)
       touch.show(current().keysRead)
       draw()
     } catch (error) {
@@ -413,6 +464,7 @@ function inputSource(options: ResetOptions, drive: Drive | undefined): Source {
     kind: 'schedule',
     keysAt: schedule({ press: options.press ?? [], hold: options.hold ?? [], ticks, clip: true }),
     pointerAt: pointerMoves({ pointer: options.pointer ?? [], ticks, clip: true }),
+    lookAt: lookMoves({ look: options.look ?? [], ticks, clip: true }),
   }
 }
 

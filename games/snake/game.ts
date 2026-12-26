@@ -43,10 +43,11 @@ const entities = {
   head: { w: 0.19, h: 0.19, color: HEAD },
   eye1: { w: 0.04, h: 0.04, color: '#050f05' },
   eye2: { w: 0.04, h: 0.04, color: '#050f05' },
-  overlay: { w: 4, h: 3, color: '#730000', opacity: 0.4, visible: false },
-  score: { x: 1.8, y: 1.2, text: '0', size: 0.28, align: 'right', color: '#336133' },
-  message: { x: 0, y: 0.65, text: '', size: 0.28, color: LIGHT },
-  hint: { x: 0, y: 0.35, text: HINT, color: LIGHT },
+  overlay: { w: 4, h: 3, color: '#730000', opacity: 0.4, visible: false, hud: true },
+  score: { x: 1.8, y: 1.2, text: '0', size: 0.28, align: 'right', color: '#336133', hud: true },
+  message: { x: 0, y: 0.65, text: '', size: 0.28, color: LIGHT, hud: true },
+  hint: { x: 0, y: 0.35, text: HINT, color: LIGHT, hud: true },
+  camera: { lens: 'orthographic' },
 } satisfies Entities
 
 const APPLE = ['food', 'food_b', 'shine', 'stem', 'leaf'] satisfies (keyof typeof entities)[]

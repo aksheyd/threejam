@@ -10,7 +10,7 @@ import type { Code } from '../src/errors.ts'
 import { glyph } from '../src/font.ts'
 import { PORTABLE } from '../src/math.ts'
 import { ROOT, VERSION, manifestsAbove } from '../src/package.ts'
-import { KEYS, SOUNDS, type Align, type Shape } from '../src/types.ts'
+import { KEYS, SOUNDS, type Align, type Lens, type LightKind, type Shape } from '../src/types.ts'
 
 const TMP = join(ROOT, 'test', '.tmp')
 mkdirSync(TMP, { recursive: true })
@@ -74,10 +74,11 @@ test("the docs install the skill from the newest release's tag, the skill sends 
     const sources = [...readFileSync(join(ROOT, doc), 'utf8').replaceAll('<wbr>', '').matchAll(/npx skills add (https:[^\s<]+)/g)].map((match) => match[1])
     assert.deepEqual(sources, [source], `${doc} should install the skill from ${source}`)
   }
-  // The skill changes only with a release, which points it at that release's manual, so this holds even with changes under Unreleased.
+  // A release points the skill at that release's manual; before then, a skill updated ahead of the release may point at main.
   const manual = `${String(root.json.homepage)}/blob/v${released[0]}/AGENTS.md`
+  const unreleased = `${String(root.json.homepage)}/blob/main/AGENTS.md`
   const links = [...readFileSync(join(ROOT, 'skills', 'threejam', 'SKILL.md'), 'utf8').matchAll(/https:\S*?\/AGENTS\.md/g)].map((match) => match[0])
-  assert.ok(links.length > 0 && links.every((link) => link === manual), `the skill should send agents to the manual at the newest release's tag, ${manual}, and it links ${links.join(', ') || 'none'}`)
+  assert.ok(links.length > 0 && links.every((link) => link === manual || (!SKILL_DUE && link === unreleased)), `the skill should send agents to the manual at the newest release's tag, ${manual}, and it links ${links.join(', ') || 'none'}`)
 })
 
 const MANUAL = readFileSync(join(ROOT, 'AGENTS.md'), 'utf8')
@@ -152,12 +153,16 @@ test('AGENTS.md gives the lowest and highest pitch a sound may play at', () => {
 })
 
 // A Record over a type fails the typecheck once the type gains or loses a member, so these lists change with the code.
-const SHAPES = Object.keys({ square: 0, circle: 0, triangle: 0 } satisfies Record<Shape, 0>)
+const SHAPES = Object.keys({ square: 0, circle: 0, triangle: 0, box: 0, sphere: 0, cylinder: 0, cone: 0 } satisfies Record<Shape, 0>)
+const LENSES = Object.keys({ orthographic: 0, perspective: 0 } satisfies Record<Lens, 0>)
+const LIGHTS = Object.keys({ ambient: 0, point: 0, spot: 0, sun: 0 } satisfies Record<LightKind, 0>)
 const ALIGNS = Object.keys({ left: 0, center: 0, right: 0 } satisfies Record<Align, 0>)
 const CODES = Object.keys({ USAGE: 0, BUILD_ERROR: 0, TYPE_ERROR: 0, GAME_ERROR: 0, TIMEOUT: 0, OUTPUT_TOO_LARGE: 0, BROWSER_ERROR: 0, IO_ERROR: 0, INTERNAL_ERROR: 0 } satisfies Record<Code, 0>)
 
-test('AGENTS.md names exactly the shapes, the text alignments, the characters the font draws, and the Math functions the engine makes portable', () => {
+test('AGENTS.md names exactly the shapes, lenses, lights, text alignments, characters the font draws, and Math functions the engine makes portable', () => {
   same(items(between(MANUAL, '`shape` (', '), `color`')), SHAPES, 'shapes')
+  same(items(between(MANUAL, '- `lens` is ', '. The first visible camera')), LENSES, 'camera lenses')
+  same(items(between(MANUAL, '- `light` is ', '. Lights have').replace(/ \([^)]+\)/g, '')), LIGHTS, 'lights')
   same(items(between(MANUAL, '`align` (', '), `color`')), ALIGNS, 'text alignments')
   const found = /^(.+), and `([^`]+)`$/.exec(between(MANUAL, 'Text uses a 5x7 pixel font with ', '; lowercase draws as capitals'))
   assert.ok(found, "AGENTS.md should list the font's letters and digits, then its marks in one code span")

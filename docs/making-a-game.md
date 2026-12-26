@@ -4,11 +4,12 @@ A game is a folder with a `game.ts`, and `threejam new` writes one you can play 
 
 ```ts
 const entities = {
+  camera: { lens: 'orthographic' },
   paddle: { x: 0, y: -1.3, w: 0.6, h: 0.08, color: 'deepskyblue', speed: 3 },
   ball: { x: 0, y: 1.2, w: 0.12, h: 0.12, shape: 'circle', color: 'orange', visible: false, speed: 1.5 },
-  score: { x: -1.9, y: 1.38, text: 'SCORE 0', align: 'left' },
-  missed: { x: 1.9, y: 1.38, text: 'MISSES 0', align: 'right' },
-  message: { x: 0, y: 0.2, text: 'PRESS SPACE TO START' },
+  score: { x: -1.9, y: 1.38, text: 'SCORE 0', align: 'left', hud: true },
+  missed: { x: 1.9, y: 1.38, text: 'MISSES 0', align: 'right', hud: true },
+  message: { x: 0, y: 0.2, text: 'PRESS SPACE TO START', hud: true },
   game: { state: oneOf(['ready', 'play', 'over']), points: 0, misses: 0, most_misses: 3 },
 } satisfies Entities
 
@@ -41,7 +42,41 @@ function play(world: Catch, ctx: Context): void {
 }
 ```
 
-The screen spans x from -2 to 2 and y from -1.5 to 1.5, an entity's `x, y` is its center, and `ctx.dt` is always 1/60 of a second.
+The orthographic camera looks straight at the x,y plane. The paddle and ball are flat, both at `z: 0`, so their `x, y` centers match the screen, from -2 to 2 across and -1.5 to 1.5 up. `hud: true` keeps the score and prompts on the screen even if you move the camera. `ctx.dt` is always 1/60 of a second.
+
+## Use depth
+
+To see the difference between the two cameras, replace `game.ts` in a separate game folder with this example. The two boxes have the same dimensions. Press Space to switch lenses: in perspective the orange box looks smaller because it's farther away. In the orthographic view they look the same size.
+
+```ts
+import { defineGame, look } from 'threejam'
+
+export default defineGame({
+  entities: {
+    camera: { lens: 'perspective', y: 1, z: 4 },
+    near: { x: -0.8, shape: 'box', color: 'deepskyblue' },
+    far: { x: 0.8, z: -2, shape: 'box', color: 'orange' },
+    sun: { light: 'sun', pitch: -0.7, yaw: 0.5 },
+    fill: { light: 'ambient', power: 0.4 },
+    label: { y: 1.3, text: 'PERSPECTIVE', hud: true },
+  },
+  start({ camera }) {
+    look(camera, { x: 0, y: 0, z: -1 })
+  },
+  update({ camera, near, far, label }, ctx) {
+    if (ctx.input.pressed('Space')) {
+      camera.lens = camera.lens === 'perspective' ? 'orthographic' : 'perspective'
+      label.text = camera.lens
+    }
+    near.yaw += ctx.dt
+    far.yaw = near.yaw
+  },
+})
+```
+
+`w`, `h`, and `d` give a solid's width, height, and depth, each 1 by default. Positive z is toward you. `yaw` turns about y, `pitch` about x, and `angle` about z, all in radians. `look` aims the camera by setting its yaw and pitch. The light from a sun travels the way it faces; a point light shines from its position. With no lights declared you get a sun and ambient light automatically.
+
+For movement in the direction a character faces, import `forward` and use `const heading = forward(player)`. Add `heading.x * speed * ctx.dt` to `player.x` and likewise for y and z. For picking, use `ctx.pick()` for a collider hit under the pointer or `ray(camera, ctx.input.pointer)` for the world-space origin and direction. Declare `rigidbody` and `collider` for deterministic 3D physics, `model` for self-contained animated `.glb` models, and `pointerLock: true` with `ctx.input.pointerDelta` for first-person mouse-look. See [Skyhop](../games/skyhop/game.ts), [Beacon](../games/beacon/game.ts), and [Outpost](../games/fps/game.ts) for playable 3D examples.
 
 ## Check it and prove what it does
 
@@ -50,7 +85,7 @@ With the default seed, the first ball falls at x 1.61, where a paddle that stays
 ```console
 $ npx threejam check games/catch
 ok: true
-entities: 6
+entities: 7
 
 $ npx threejam sim games/catch --ticks 120 --press Space@1 --hold Right@2-40 --filter-output log
 log[1]{tick,text}:

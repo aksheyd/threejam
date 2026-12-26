@@ -1,6 +1,7 @@
 // The side of the sandbox that runs inside the realm each game gets: it fixes the realm's globals, then loads the game and its driver with the guard up and runs one simulation.
 import { parseGame, simulate, untilCondition } from './engine.ts'
 import { RunError, UsageError, type Phase } from './errors.ts'
+import type { Models } from './glb.ts'
 import { loading, withStandIns } from './guard.ts'
 import { defineDriver, driverFor, isDrive, type Drive, type Game, type LogEntry, type Snapshot, type SoundEntry } from './types.ts'
 
@@ -12,6 +13,7 @@ export interface Request {
   readonly press?: readonly string[]
   readonly hold?: readonly string[]
   readonly pointer?: readonly string[]
+  readonly look?: readonly string[]
   readonly set?: readonly string[]
   readonly seed?: number
   readonly every?: number
@@ -19,6 +21,7 @@ export interface Request {
   readonly only?: string
   readonly clip?: boolean
   readonly assets: readonly string[]
+  readonly models?: Models
   // The driver as the command line named it, for messages; its code is in the bundle.
   readonly driver?: string
   // Only the tick and reached go back, for sim --seeds, which prints no entities, log, or sounds.
@@ -96,8 +99,8 @@ function simulated(modules: Modules, request: Request): Omit<Extract<Reply, { ok
   const game = tracked(parseGame(defaultExport(loading(modules.game))))
   const drive = modules.driver === undefined ? undefined : trackedDriver(driverIn(loading(modules.driver), request.driver))
   const until = request.until === undefined ? undefined : untilCondition(request.until)
-  const { ticks, press, hold, pointer, set, seed, every, clip, assets, only } = request
-  const run = simulate(game, { ticks, press, hold, pointer, set, seed, every, clip, assets, drive, until, only })
+  const { ticks, press, hold, pointer, look, set, seed, every, clip, assets, models, only } = request
+  const run = simulate(game, { ticks, press, hold, pointer, look, set, seed, every, clip, assets, models, drive, until, only })
   stage = 'end'
   if (request.outcome) return { snapshots: [], logs: [], sounds: [], tick: run.tick, reached: run.reached }
   const { snapshots } = run

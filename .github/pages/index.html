@@ -4,8 +4,8 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="color-scheme" content="dark">
-  <title>ThreeJam: a 2D game engine on Three.js for coding agents</title>
-  <meta name="description" content="A 2D game engine on Three.js where your coding agent proves what its game does. Install it, read the guides, and play the example games in your browser.">
+  <title>ThreeJam: a 3D game engine for 2D and 3D games</title>
+  <meta name="description" content="A Three.js engine where your coding agent proves what its 2D or 3D game does. Install it, read the guides, and play the example games in your browser.">
   <link rel="icon" href="data:,">
   <style>
     /* Every spacing, type size, color, radius, and duration in the stylesheet comes from this set, apart from the colors each card takes from its game. */
@@ -115,7 +115,7 @@
 <body>
   <header class="top wrap">
     <h1>ThreeJam</h1>
-    <p class="pitch">A 2D game engine on Three.js where your coding agent proves what its game does.</p>
+    <p class="pitch">A Three.js engine where your coding agent proves what its 2D or 3D game does.</p>
     <nav aria-label="ThreeJam's homes">
       <ul>
         <li><a href="https://github.com/aksheyd/threejam">GitHub</a></li>
@@ -130,6 +130,34 @@
       <p class="lede">Each game is one HTML file from <code>threejam export</code>, and each picture is a frame <code>threejam shot</code> draws at a fixed seed and tick. Every game plays with a keyboard, or on a phone or tablet with its on-screen keys.</p>
       <ul class="games">
         <!-- A wide screen shows the first row at once, so its pictures load with the page. -->
+        <li class="card" style="--game: #86c5f0; --on-game: #1b2440">
+          <img src="skyhop.png" width="800" height="600" alt="Skyhop's robot jumping toward a pink gem on the way to the flag" decoding="async">
+          <h3><a href="skyhop.html" aria-label="Play Skyhop">Skyhop</a></h3>
+          <p class="about">Hop across seven floating islands in 3D. Collect five gems on the way to the flag.</p>
+          <p class="keys">Space starts and jumps. Run with W, A, S, and D.</p>
+          <p class="foot"><span class="label">Keyboard or on-screen keys</span><a class="code" href="https://github.com/aksheyd/threejam/tree/main/games/skyhop" aria-label="Skyhop's code">Code</a></p>
+        </li>
+        <li class="card" style="--game: #1a2436">
+          <img src="beacon.png" width="800" height="600" alt="Beacon's first-person 3D arena with floating drones, pillars, and physics crates" decoding="async">
+          <h3><a href="beacon.html" aria-label="Play Beacon">Beacon</a></h3>
+          <p class="about">First-person 3D arena with mouse-look, physics crates, and animated drones.</p>
+          <p class="keys">Move mouse to look (click to lock), W, A, S, D to move, Space to jump, click or F to fire.</p>
+          <p class="foot"><span class="label">Mouse and keyboard</span><a class="code" href="https://github.com/aksheyd/threejam/tree/main/games/beacon" aria-label="Beacon's code">Code</a></p>
+        </li>
+        <li class="card" style="--game: #26384d">
+          <img src="fps.png" width="800" height="600" alt="Outpost in first person, with a rifle aimed at two enemies among shipping containers" decoding="async">
+          <h3><a href="fps.html" aria-label="Play Outpost">Outpost</a></h3>
+          <p class="about">A first-person shooter in an industrial outpost. Clear three waves with a pistol, a rifle, and a shotgun.</p>
+          <p class="keys">WASD moves, the mouse looks, click fires, R reloads, and 1, 2, and 3 switch weapons.</p>
+          <p class="foot"><span class="label">Mouse and keyboard</span><a class="code" href="https://github.com/aksheyd/threejam/tree/main/games/fps" aria-label="Outpost's code">Code</a></p>
+        </li>
+        <li class="card" style="--game: #1c2433">
+          <img src="ragdoll.png" width="800" height="600" alt="Ragdoll's jointed figure tumbling on the floor beside a crate and a GLB robot" decoding="async">
+          <h3><a href="ragdoll.html" aria-label="Play Ragdoll">Ragdoll</a></h3>
+          <p class="about">A 3D ragdoll of eleven bodies held by ten joints. Knock it over and watch it fall.</p>
+          <p class="keys">Space knocks it over, R resets, and W, A, S, and D turn the camera.</p>
+          <p class="foot"><span class="label">Keyboard or on-screen keys</span><a class="code" href="https://github.com/aksheyd/threejam/tree/main/games/ragdoll" aria-label="Ragdoll's code">Code</a></p>
+        </li>
         <li class="card" style="--game: #08080d">
           <img src="pong.png" width="800" height="600" alt="Pong at 0 to 1, the ball crossing low between the paddles" decoding="async">
           <h3><a href="pong.html" aria-label="Play Pong">Pong</a></h3>
@@ -145,7 +173,7 @@
           <p class="foot"><span class="label">Keyboard or on-screen keys</span><a class="code" href="https://github.com/aksheyd/threejam/tree/main/games/breakout" aria-label="Breakout's code">Code</a></p>
         </li>
         <li class="card" style="--game: #0d170d">
-          <img src="snake.png" width="800" height="600" alt="Snake turning up toward an apple, with a score of 2" decoding="async">
+          <img src="snake.png" width="800" height="600" alt="Snake turning up toward an apple, with a score of 2" loading="lazy" decoding="async">
           <h3><a href="snake.html" aria-label="Play Snake">Snake</a></h3>
           <p class="about">Eat apples to grow, and don't hit a wall or yourself.</p>
           <p class="keys">An arrow key starts the snake, and the arrow keys turn it; Space plays again.</p>

@@ -63,7 +63,7 @@ test('assignments are checked where they happen, including inside arrays', () =>
     ['NaN pushed into an array', (w) => w.ball.list.push(Number.NaN), /list\[2\] must be a finite number, got NaN/],
     ['color', (w) => (w.ball.color = 'blurple'), /color must be a CSS color/],
     ['text on a shape', (w) => Reflect.set(w.ball, 'text', 'hi'), /is a shape, so it can't have text/],
-    ['visuals on data', (w) => Reflect.set(w.score, 'color', 'red'), /has no shape or text, so it can't have color/],
+    ['visuals on data', (w) => Reflect.set(w.score, 'color', 'red'), /has no shape, text, or model, so it can't have color/],
     ['a character the font lacks', (w) => (w.title.text = 'café'), /text can't draw "é"/],
     ['a value outside oneOf', (w) => Reflect.set(w.match, 'state', 'paused'), /state must be one of "ready", "play", got "paused"/],
     ['the engine-owned name', (w) => Reflect.set(w.ball, 'name', 'other'), /name is set by the engine/],
@@ -327,9 +327,9 @@ test('key schedules and overrides reject mistakes as usage errors', () => {
     [{ press: ['Spcae@2'] }, /unknown key "Spcae"/],
     [{ set: ['bal.x=1'] }, /no entity matches "bal"/],
     [{ set: ['ball.w=0'] }, /w must be greater than 0/],
-    [{ press: ['Space@2'], drive: () => [] }, /a driver or --press, --hold, and --pointer, not both/],
+    [{ press: ['Space@2'], drive: () => [] }, /a driver or --press, --hold, --pointer, and --look, not both/],
     [{ pointer: ['2.5,0@2'] }, /--pointer "2\.5,0@2": the pointer stays on the screen, with x from -2 to 2 and y from -1\.5 to 1\.5/],
-    [{ pointer: ['0.5@2'] }, /--pointer "0\.5@2" should look like X,Y@T in world units, like 0\.5,-0\.2@30/],
+    [{ pointer: ['0.5@2'] }, /--pointer "0\.5@2" should look like X,Y@T in screen units, like 0\.5,-0\.2@30/],
     [{ pointer: ['0,0@20'] }, /--pointer "0,0@20": tick 20 is after --ticks 10/],
     [{ pointer: ['0,0@3', '1,1@3'] }, /another --pointer already moves it on tick 3/],
   ] as const) {
@@ -426,7 +426,7 @@ test('parts draw right after their entity, at its position, hidden with it, and 
 
 test('parts are declared and changed with the checks entities have, and patterns reach them by name', () => {
   const declare = (entities: Entities) => () => new Session(defineGame({ entities, update() {} }))
-  assert.throws(declare({ a: { parts: { b: { x: 1 } } } }), /entity "a\.parts\.b" has no shape or text/)
+  assert.throws(declare({ a: { parts: { b: { x: 1 } } } }), /entity "a\.parts\.b" has no shape, text, or model/)
   // @ts-expect-error parts can't have parts
   assert.throws(declare({ a: { parts: { b: { w: 1, parts: {} } } } }), /entity "a\.parts\.b": parts can't have parts/)
   // @ts-expect-error parts is an object of named parts or an array of parts
@@ -697,7 +697,7 @@ test('ctx.play records each sound with its tick, volume, and pitch, and an unkno
   assert.match(playing('coin', { volume: 2 }), /volume must be from 0 to 1, got 2/)
   assert.match(playing('coin', { pitch: 0 }), /pitch must be from 1\/16 to 16, four octaves down to four up, got 0/)
   // @ts-expect-error ctx.play's options are volume and pitch
-  assert.match(playing('coin', { speed: 2 }), /ctx\.play has no option "speed"; its options are volume and pitch/)
+  assert.match(playing('coin', { speed: 2 }), /ctx\.play has no option "speed"; its options are volume, pitch, at, and range/)
   const missing = defineGame({ entities: { ball }, update: (_, ctx) => ctx.play('pew.wav') })
   assert.throws(() => simulate(missing, { ticks: 1, assets }), /no sound "pew\.wav" in the game's folder, which has laser\.wav$/)
 })

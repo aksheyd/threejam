@@ -2,6 +2,29 @@
 
 Every release of [`threejam`](https://www.npmjs.com/package/threejam), newest first. Until 1.0, a release can break a game or a script that worked with the one before, and each one that does says how under Breaking changes.
 
+## Unreleased
+
+### Breaking changes
+
+- Dynamic bodies that don't `lockRotation` now tumble, roll, and sleep, so games that relied on them keeping their rotation see them turn. Bodies with `lockRotation` move as before when no other body turns and the world has no joints or cylinder and capsule pairs.
+- Cylinder and capsule colliders now meet boxes, cylinders, and capsules at their exact surfaces, which can change contacts on rotated edges.
+- A model collider with no `colliderSize` now surrounds the model's bounds instead of centering on the model's origin.
+- In Node, `simulate` and `Session` now read the models and assets in the folder of the file that called `defineGame`, so a model, image, or sound the folder lacks fails as it does in `sim`.
+- `z`, `yaw`, `pitch`, `d`, `lens`, `light`, and `hud` are now engine fields. Rename any custom fields with those names. `fov` and `zoom` are reserved only on cameras, `power` and `range` only on lights. Games without a camera keep the default orthographic view.
+- In `view.ts`, `camera` can now be perspective or orthographic, and an entity mesh's material can be standard or basic. Narrow the type before using properties specific to one kind. Meshes now sit at their actual z positions; use `renderOrder` for layering flat meshes and `hud` for screen overlays.
+
+### Added
+
+- A 3D world with perspective and orthographic cameras, boxes, spheres, cylinders, cones, lights (including spot lights), fog, PBR material fields, shadows, and a HUD, all declared in `game.ts`. `look`, `forward`, `ray`, and `worldToScreen` handle aiming, camera rays, and screen projection.
+- Opt-in deterministic 3D rigid body physics (`rigidbody`, `collider` for box, sphere, capsule, and cylinder, `trigger`, `mass`, `bounce`, `friction`, drag, axis locks, and collision layers), contact and trigger events, and overlap, sweep, slide, raycast, and screen-point `ctx.pick` queries.
+- Joints (`fixed`, `hinge`, `ball`, and `distance`) declared in `joints`, with `ctx.joints` to enable them, drive hinge motors, read their angles, and `relink()`. `ctx.applyTorque`, and an optional world point `at` for `applyForce` and `applyImpulse`.
+- [Outpost](games/fps), a first-person shooter with three weapons, three waves of enemies, pickups, and enemies that become ragdolls.
+- [Ragdoll](games/ragdoll), a 3D playground with a jointed ragdoll, a tumbling crate, and a GLB prop.
+- GLB models now draw normal, metallic-roughness, emissive, and occlusion maps, texture samplers and a second UV set, CUBICSPLINE animation, morph targets and their weights, and sparse accessors, and skinned meshes follow their bones by index.
+- Self-contained GLB (glTF 2.0 binary) models with deterministic engine-driven node and skeletal animations, sandboxed without external URIs, validated by `check`, and supported in `sim`, `shot`, `run`, and `export`.
+- First-person mouse-look controls (`pointerLock: true`, `ctx.input.pointerDelta`, `--look`, and driver support) recorded by `run --record` and replayed identically in `sim`, `shot`, and drivers.
+- [Skyhop](games/skyhop) rewritten on engine physics with an animated GLB character, and a new first-person 3D starter game, [Beacon](games/beacon). Existing 2D examples keep their exact appearance.
+
 ## [0.0.7](https://github.com/aksheyd/threejam/compare/v0.0.6...v0.0.7) - 2026-10-08
 
 `check` reads the start of every image and sound file in a game's folder and fails on one the page couldn't use, `run --port` and `--host` serve the page where you choose, and command lines that incur refused with its own codes, and MCP calls the MCP SDK refused with none, fail as `USAGE`, in ThreeJam's words. A sound's `pitch` must now be from 1/16 to 16. `run`, `shot`, `check`, `sim`, and the MCP server stop cleanly in more cases, and a file that never ends, like a FIFO, can't hold a command for good. From [#33](https://github.com/aksheyd/threejam/pull/33) through [#57](https://github.com/aksheyd/threejam/pull/57).

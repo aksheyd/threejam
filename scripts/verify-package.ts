@@ -38,7 +38,7 @@ try {
   same(readFileSync(join(project, PACKAGE, skill), 'utf8') === readFileSync(join(ROOT, skill), 'utf8'), true)
   done('installed it in a project with install scripts off, with the manual but not its section for contributors, and the skill')
   same(threejam(project, ['new', 'catch']).files, ['game.ts', 'game.test.ts'])
-  same(threejam(project, ['check', 'catch']), { ok: true, entities: 6 })
+  same(threejam(project, ['check', 'catch']), { ok: true, entities: 7 })
   const input = ['--press', 'Space@1', '--hold', 'Right@2-40']
   same(threejam(project, ['sim', 'catch', '--ticks', '120', ...input, '--only', 'game', '--fields', 'points']).entities, [{ name: 'game', points: 1 }])
   same(threejam(project, ['shot', 'catch', '--at', '1,98', ...input, '-o', 'frames/catch.png']).files, ['frames/catch-001.png', 'frames/catch-098.png'])
@@ -67,7 +67,7 @@ try {
   const created = once(['new', 'solo'])
   same(created.files, ['game.ts', 'game.test.ts', 'package.json', 'tsconfig.json'])
   same(isRecord(created.cta) && typeof created.cta.description === 'string' && created.cta.description.startsWith('Run npm install in solo first'), true)
-  same(once(['check', 'solo']), { ok: true, entities: 6 })
+  same(once(['check', 'solo']), { ok: true, entities: 7 })
   same(once(['sim', 'solo', '--ticks', '110', '--press', 'Space@1', '--only', 'game', '--fields', 'misses']).entities, [{ name: 'game', misses: 1 }])
   same(once(['export', 'solo', '-o', 'solo.html']).file, 'solo.html')
   const copy = (existsSync(npxCache) ? readdirSync(npxCache) : []).filter((entry) => !cached.has(entry)).map((entry) => join(npxCache, entry, PACKAGE))

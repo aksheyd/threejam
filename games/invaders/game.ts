@@ -36,13 +36,13 @@ function bomb(kind: 'aimed' | 'random') {
 }
 
 const entities = {
-  score_label: { x: -1.58, y: 1.41, text: 'SCORE', size: 0.105, color: WHITE },
-  score: { x: -1.58, y: 1.27, text: '0000', size: 0.105, color: WHITE },
-  lives: { x: -1.78, y: -1.37, text: '3', size: 0.105, color: GREEN },
-  message: { x: 0, y: 1.41, text: 'PRESS SPACE TO START', size: 0.105, color: WHITE },
-  hint: { x: 0, y: 1.175, text: '', size: 0.07, color: WHITE },
-  life1: { x: -1.6, y: -1.37, w: 0.156, h: 0.096, image: 'cannon', color: GREEN },
-  life2: { x: -1.4, y: -1.37, w: 0.156, h: 0.096, image: 'cannon', color: GREEN },
+  score_label: { x: -1.58, y: 1.41, text: 'SCORE', size: 0.105, color: WHITE, hud: true },
+  score: { x: -1.58, y: 1.27, text: '0000', size: 0.105, color: WHITE, hud: true },
+  lives: { x: -1.78, y: -1.37, text: '3', size: 0.105, color: GREEN, hud: true },
+  message: { x: 0, y: 1.41, text: 'PRESS SPACE TO START', size: 0.105, color: WHITE, hud: true },
+  hint: { x: 0, y: 1.175, text: '', size: 0.07, color: WHITE, hud: true },
+  life1: { x: -1.6, y: -1.37, w: 0.156, h: 0.096, image: 'cannon', color: GREEN, hud: true },
+  life2: { x: -1.4, y: -1.37, w: 0.156, h: 0.096, image: 'cannon', color: GREEN, hud: true },
   ground: { x: 0, y: -1.24, w: 4, h: 0.015, color: GREEN },
   // One row per bunker, holding its lit cells top row first.
   bunkers: grid(BUNKERS, BUNKER_CELLS.length, ({ row, col }) => shieldCell(row, col)),
@@ -63,6 +63,7 @@ const entities = {
   bomb1: bomb('aimed'),
   bomb2: bomb('random'),
   bomb3: bomb('random'),
+  camera: { lens: 'orthographic' },
 } satisfies Entities
 
 type Invaders = World<typeof entities>

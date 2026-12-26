@@ -1,16 +1,18 @@
 import { ChildProcess, spawn, type ChildProcessWithoutNullStreams } from 'node:child_process'
 import { subscribe } from 'node:diagnostics_channel'
 import { setMaxListeners } from 'node:events'
-import { accessSync, closeSync, constants, existsSync, mkdtempSync, openSync, readFileSync, readSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { accessSync, closeSync, constants, existsSync, mkdtempSync, openSync, readFileSync, readSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { SourceMap } from 'node:module'
 import { availableParallelism, constants as osConstants, tmpdir, totalmem } from 'node:os'
 import { basename, delimiter, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { getSystemErrorMap } from 'node:util'
 import * as esbuild from 'esbuild'
-import { FILE_HEAD, fileProblem, isImageFile, isSoundFile } from './assets.ts'
+import { FILE_HEAD, fileProblem, isModelFile, isSoundFile } from './assets.ts'
 import { confinePlugin, confineRoots, real, within } from './confine.ts'
+import { assetsIn, modelsIn } from './folder.ts'
 import { BrowserError, BuildError, GameError, IoError, RunError, UsageError, show, type Phase } from './errors.ts'
+import { glbProblem } from './glb.ts'
 import { ENGINE, NAME, ROOT, TYPES, engineFile, manifestsAbove } from './package.ts'
 import { SANDBOX, type Failure, type Place, type Reply, type Request, type Stage, type Thrown } from './sandbox.ts'
 import type { LogEntry, Snapshot, SoundEntry } from './types.ts'
@@ -63,16 +65,23 @@ export function named(path: string): string {
   return isAbsolute(path) ? absolute : `${path === '' ? '""' : path.replaceAll(sep, '/')} (${absolute})`
 }
 
-// Sorted, since folders list their files in a different order on each OS.
-export function assetsIn(folder: string): string[] {
-  const files = readdirSync(folder, { withFileTypes: true }).filter((entry) => entry.isFile() && (isImageFile(entry.name) || isSoundFile(entry.name)))
-  return files.map((entry) => entry.name).sort()
-}
+export { assetsIn, modelsIn }
 
-// The page loads every image and sound file in the game's folder, so check refuses one that can't be read, then names every one that doesn't start like a file of a type the page takes.
+// The page loads every image, sound, and model file in the game's folder, so check refuses one that can't be read, then names every one that isn't valid.
 export function checkAssets(folder: string): void {
   const problems: string[] = []
   for (const name of assetsIn(folder)) {
+    if (isModelFile(name)) {
+      let bytes: Buffer
+      try {
+        bytes = readFileSync(join(folder, name))
+      } catch (error) {
+        throw new IoError(`couldn't read model ${show(name)} in the game's folder: ${reasonOf(error)}`)
+      }
+      const problem = glbProblem(name, bytes)
+      if (problem !== undefined) problems.push(problem)
+      continue
+    }
     const head = new Uint8Array(FILE_HEAD)
     let length: number
     try {
@@ -107,6 +116,7 @@ export interface RunOptions {
   readonly press?: readonly string[]
   readonly hold?: readonly string[]
   readonly pointer?: readonly string[]
+  readonly look?: readonly string[]
   readonly driver?: string
   readonly set?: readonly string[]
   readonly seed?: number
@@ -137,13 +147,14 @@ type Runner = (seed: number | undefined, cancel?: AbortSignal) => Promise<Run>
 // Reads and bundles a game and its driver once, for runs that differ only in their seed, each in a sandbox of its own.
 async function loadGame(dir: string, options: RunOptions & { readonly outcome?: boolean }): Promise<Runner> {
   const files = gameFiles(dir)
+  const models = modelsIn(files.folder, files.assets)
   const driver = options.driver === undefined ? undefined : driverFile(options.driver)
   const seconds = timeLimit(options.timeout)
   const { code, map } = await bundle(files, driver, seconds)
-  const { ticks, press, hold, pointer, set, every, until, only, clip, outcome } = options
+  const { ticks, press, hold, pointer, look, set, every, until, only, clip, outcome } = options
   const timeout = Math.min(Math.ceil(seconds * 1000), 2 ** 32 - 1)
   return async (seed, cancel) => {
-    const request: Request = { ticks, press, hold, pointer, set, seed, every, until, only, clip, outcome, assets: files.assets, driver: options.driver }
+    const request: Request = { ticks, press, hold, pointer, look, set, seed, every, until, only, clip, outcome, assets: files.assets, models, driver: options.driver }
     const reply = parseReply(await inChild({ code, request: JSON.stringify(request), timeout, cancel, every }))
     if (reply.ok) return reply
     throw failed(reply.failure, map, seconds)

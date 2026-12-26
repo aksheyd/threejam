@@ -23,11 +23,11 @@ const entities = {
     h: 0.07,
     ...ROWS[row],
   })),
-  score_text: { x: -1.335, y: 1.29, text: '0', size: 0.21, align: 'right', color: LIGHT },
-  lives_icon: { x: 1.6, y: 1.29, w: 0.05, h: 0.05, color: '#ffffff' },
-  lives_text: { x: 1.76, y: 1.29, text: '3', size: 0.21, color: LIGHT },
-  message: { x: 0, y: -0.2, text: '', size: 0.28 },
-  prompt: { x: 0, y: -0.6, text: 'PRESS SPACE', size: 0.14, color: LIGHT },
+  score_text: { x: -1.335, y: 1.29, text: '0', size: 0.21, align: 'right', color: LIGHT, hud: true },
+  lives_icon: { x: 1.6, y: 1.29, w: 0.05, h: 0.05, color: '#ffffff', hud: true },
+  lives_text: { x: 1.76, y: 1.29, text: '3', size: 0.21, color: LIGHT, hud: true },
+  message: { x: 0, y: -0.2, text: '', size: 0.28, hud: true },
+  prompt: { x: 0, y: -0.6, text: 'PRESS SPACE', size: 0.14, color: LIGHT, hud: true },
   paddle: { x: 0, y: -1.3, w: 0.4, h: 0.05, color: '#408cff', speed: 2.6 },
   // max_angle is in degrees from straight up, and restart_delay in ticks.
   ball: {
@@ -36,6 +36,7 @@ const entities = {
     hits: 0, hit_orange: false, hit_red: false, end_ticks: 0,
   },
   game: { state: oneOf(['ready', 'playing', 'over', 'won']), score: 0, lives: 3, lives_per_game: 3, bricks_left: 0, can_restart: false },
+  camera: { lens: 'orthographic' },
 } satisfies Entities
 
 type Breakout = World<typeof entities>

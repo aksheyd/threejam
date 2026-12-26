@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import { ChildProcess } from 'node:child_process'
 import { subscribe, unsubscribe } from 'node:diagnostics_channel'
 import { once } from 'node:events'
-import { copyFileSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
+import { copyFileSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, relative, sep } from 'node:path'
 import { after, test, type TestContext } from 'node:test'
@@ -10,7 +10,8 @@ import { pathToFileURL } from 'node:url'
 import type { BoundingBox, HTTPRequest, KeyInput, Page } from 'puppeteer-core'
 import pong from '../games/pong/game.ts'
 import { PITCH_RANGE } from '../src/assets.ts'
-import { parseGame, simulate } from '../src/engine.ts'
+import { parseGame } from '../src/engine.ts'
+import { simulate } from '../src/node.ts'
 import { RunError } from '../src/errors.ts'
 import { exportGame } from '../src/export.ts'
 import { isSoundFile } from '../src/assets.ts'
@@ -18,9 +19,11 @@ import { checkAssets, runGame } from '../src/load.ts'
 import { ROOT } from '../src/package.ts'
 import { buildPage, serve } from '../src/serve.ts'
 import { openPage, shoot } from '../src/shot.ts'
+import { ray } from '../src/space.ts'
 import { isDrive, type Drive, type Snapshot } from '../src/types.ts'
 import { CHROME as chrome, testChrome, type TestChrome } from './chrome.ts'
 import { spawnCli } from './children.ts'
+import { GlbBuilder, png } from './models.ts'
 import { PROBE, checkProbe } from './probe.ts'
 
 const TMP = join(ROOT, 'test', '.tmp')
@@ -340,6 +343,85 @@ test('from the first frame the page draws images with square pixels and turned p
     )
     assert.deepEqual(actual.pixels, [[255, 0, 0], [0, 255, 0], [0, 0, 255], [255, 255, 255], [255, 0, 255], [0, 0, 0]])
     assert.deepEqual(actual.state, expected)
+  } finally {
+    server.close()
+    await page.dispose()
+  }
+})
+
+test('solids hide what is behind them, flat and faded shapes draw back to front under the HUD, and both cameras see points where ray puts them', { skip: !chrome && 'needs Chrome' }, async (t) => {
+  const camera = { x: 3, y: 2, z: 4, angle: 0.2, yaw: 0.6, pitch: -0.3, fov: 0.8, zoom: 1.2 }
+  const dot = ({ origin, direction }: ReturnType<typeof ray>, distance: number) => ({
+    x: origin.x + distance * direction.x, y: origin.y + distance * direction.y, z: origin.z + distance * direction.z,
+    w: 0.1, h: 0.1, d: 0.1, shape: 'sphere', visible: false,
+  })
+  const entities = {
+    front: { lens: 'orthographic' },
+    turned: { ...camera, lens: 'perspective', visible: false },
+    level: { ...camera, lens: 'orthographic', visible: false },
+    light: { light: 'ambient' },
+    note: { x: 1, y: 1, w: 0.4, h: 0.4, color: '#ffffff', hud: true },
+    near_box: { x: -1, y: 1, z: 1, w: 0.4, h: 0.4, d: 0.4, shape: 'box', color: '#ff0000' },
+    far_box: { x: -1, y: 1, z: -1, w: 0.8, h: 0.8, d: 0.4, shape: 'box', color: '#0000ff' },
+    behind: { x: -1, y: 1, z: -2, w: 1, h: 1, color: '#00ff00' },
+    near_card: { y: 1, z: 0.5, w: 0.2, h: 0.2, color: '#ff00ff' },
+    far_card: { y: 1, w: 0.4, h: 0.4, color: '#ffff00' },
+    under_note: { x: 1, y: 1, z: 5, w: 0.8, h: 0.8, d: 0.1, shape: 'box', color: '#00ffff' },
+    glass: { y: -1, z: 1, w: 0.4, h: 0.4, d: 0.4, shape: 'box', color: '#ff0000', opacity: 0.5 },
+    seen: { y: -1, z: -1, w: 0.8, h: 0.8, d: 0.4, shape: 'box', color: '#0000ff' },
+    orange: { ...dot(ray({ ...camera, lens: 'perspective' }, { x: 1, y: 0.5 }), 5), color: '#ff8800' },
+    blue: { ...dot(ray({ ...camera, lens: 'orthographic' }, { x: -1, y: 0.75 }), 1), color: '#0088ff' },
+  }
+  const dir = mkdtempSync(join(TMP, 'space-'))
+  made.push(dir)
+  writeFileSync(join(dir, 'game.ts'), `export default {
+    background: '#000000',
+    entities: ${JSON.stringify(entities)},
+    update({ front, turned, level, orange, blue, light }, { tick }) {
+      front.visible = tick === 3
+      turned.visible = orange.visible = tick === 1
+      level.visible = blue.visible = tick === 2
+      light.visible = tick !== 3
+    },
+  }`)
+  const page = await buildPage({ dir, config: { mode: 'shot' } })
+  const server = await serve({ page })
+  try {
+    const tab = await newTab(t)
+    await openPage(tab, server.url)
+    await tab.waitForFunction('window.engine !== undefined')
+    const pixels = await tab.evaluate(() => {
+      window.engine.reset({ seed: 0 })
+      const context = document.createElement('canvas').getContext('2d')
+      const canvas = document.querySelector('canvas')
+      if (!context || !canvas) throw new Error('the page has no canvas to read')
+      const at = (x: number, y: number) => {
+        context.drawImage(canvas, x, y, 1, 1, 0, 0, 1, 1)
+        return [...context.getImageData(0, 0, 1, 1).data.slice(0, 3)]
+      }
+      const boxes = [at(200, 100), at(200, 45), at(200, 8)]
+      const cards = [at(400, 100), at(400, 70)]
+      const hud = [at(600, 100), at(600, 40)]
+      const glass = at(400, 500)
+      window.engine.advanceTo(1)
+      const orange = at(600, 200)
+      window.engine.advanceTo(2)
+      const blue = at(200, 150)
+      window.engine.advanceTo(3)
+      return { boxes, cards, hud, glass, orange, blue, dark: at(200, 100) }
+    })
+    // Even in white ambient light, the standard material reflects a little less than its base color.
+    const lit = (actual: number[], expected: number[]) => assert.ok(actual.every((channel, i) => Math.abs(channel - expected[i]) <= 4), `${actual} should be close to ${expected}`)
+    lit(pixels.boxes[0], [255, 0, 0])
+    lit(pixels.boxes[1], [0, 0, 255])
+    assert.deepEqual(pixels.boxes[2], [0, 255, 0])
+    assert.deepEqual(pixels.cards, [[255, 0, 255], [255, 255, 0]])
+    assert.deepEqual(pixels.hud[0], [255, 255, 255])
+    lit(pixels.hud[1], [0, 255, 255])
+    assert.ok(pixels.glass[0] > 100 && pixels.glass[2] > 100, 'a faded box should show the box behind it')
+    lit(pixels.orange, [255, 136, 0])
+    lit(pixels.blue, [0, 136, 255])
+    assert.deepEqual(pixels.dark, [0, 0, 0])
   } finally {
     server.close()
     await page.dispose()
@@ -1888,4 +1970,317 @@ async function stuckPages(): Promise<string[]> {
 // The stuck pages run beside the page tests before this one, so its own duration leaves their time out, and it reports it instead.
 test("shot's page gets --timeout too, from the moment it loads, so a view.ts that never returns fails with TIMEOUT and Chrome is killed", { skip: !chrome && 'needs Chrome' }, async (t) => {
   for (const line of await stuckShots()) t.diagnostic(line)
+})
+
+// Reads pixels of a game's page at each tick, from a folder of the given files.
+async function frames(t: TestContext, game: string, files: Record<string, Uint8Array>, ticks: readonly number[], spots: readonly (readonly [number, number])[]): Promise<number[][][]> {
+  const dir = mkdtempSync(join(TMP, 'frames-'))
+  made.push(dir)
+  writeFileSync(join(dir, 'game.ts'), game)
+  for (const [name, bytes] of Object.entries(files)) writeFileSync(join(dir, name), bytes)
+  const page = await buildPage({ dir, config: { mode: 'shot' } })
+  const server = await serve({ page })
+  try {
+    const tab = await newTab(t)
+    const seen = watch(tab)
+    await openPage(tab, server.url)
+    await tab.waitForFunction('window.engine !== undefined')
+    const out = await tab.evaluate(
+      (ticks: number[], spots: [number, number][]) => {
+        const copy = document.createElement('canvas')
+        copy.width = 800
+        copy.height = 600
+        const context = copy.getContext('2d')
+        const canvas = document.querySelector('canvas')
+        if (!context || !canvas) throw new Error('the page has no canvas to read')
+        return ticks.map((tick) => {
+          window.engine.reset({ seed: 0 })
+          window.engine.advanceTo(tick)
+          context.drawImage(canvas, 0, 0)
+          return spots.map(([x, y]) => [...context.getImageData(x, y, 1, 1).data.slice(0, 3)])
+        })
+      },
+      [...ticks],
+      spots.map(([x, y]): [number, number] => [x, y]),
+    )
+    assert.deepEqual(seen.errors, [])
+    return out
+  } finally {
+    server.close()
+    await page.dispose()
+  }
+}
+
+// A game that shows models in a row under an orthographic camera, lit from the front.
+function modelGame(models: readonly { readonly model: string; readonly x: number; readonly extra?: string }[], lights = "sun: { light: 'sun', pitch: 0, power: 1 }"): string {
+  const rows = models.map((m, i) => `    m${i}: { model: '${m.model}', x: ${m.x}${m.extra ?? ''} },`).join('\n')
+  return `import { defineGame } from 'threejam'\n\nexport default defineGame({\n  background: '#000000',\n  entities: {\n    camera: { lens: 'orthographic', z: 5 },\n    ${lights},\n${rows}\n  },\n  update() {},\n})\n`
+}
+
+const at = (x: number, y: number): [number, number] => [Math.round(400 + x * 200), Math.round(300 - y * 200)]
+
+test('a skinned GLB whose bones share a name animates, and embedded PNG, JPEG, and WebP textures show their colors', { skip: !chrome && 'needs Chrome' }, async (t) => {
+  const g = new GlbBuilder()
+  const quad = g.quad(0.6)
+  const joints = g.bytes(Array(24).fill(0), 5121, 'VEC4')
+  const weights = g.floats(Array(6).fill([1, 0, 0, 0]).flat(), 'VEC4')
+  const times = g.floats([0, 1], 'SCALAR', { min: [0], max: [1] })
+  const moves = g.floats([0, 0, 0, 0, 0.8, 0], 'VEC3')
+  const ibm = g.floats([1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1], 'MAT4')
+  g.json.meshes = [{ primitives: [{ ...quad, attributes: { ...(quad.attributes as object), JOINTS_0: joints, WEIGHTS_0: weights } }] }]
+  g.json.materials = [{ pbrMetallicRoughness: { baseColorFactor: [1, 0, 0, 1] }, extensions: { KHR_materials_unlit: {} } }]
+  ;(g.json.meshes as { primitives: Record<string, unknown>[] }[])[0].primitives[0].material = 0
+  g.json.nodes = [{ mesh: 0, skin: 0 }, { name: 'bone' }, { name: 'bone', translation: [0, 0, 0] }]
+  g.json.scenes = [{ nodes: [0, 1, 2] }]
+  g.json.skins = [{ joints: [1, 2], inverseBindMatrices: ibm }]
+  g.json.animations = [{ name: 'rise', samplers: [{ input: times, output: moves }], channels: [{ sampler: 0, target: { node: 1, path: 'translation' } }] }]
+  const files: Record<string, Uint8Array> = { 'skin.glb': g.build() }
+  const samples: [string, string][] = [
+    ['png.jpg', 'image/png'],
+    ['jpg.png', 'image/jpeg'],
+    ['webp.gif', 'image/webp'],
+  ]
+  for (const [i, [sample, mime]] of samples.entries()) {
+    const m = new GlbBuilder()
+    const image = m.image(readFileSync(join(ROOT, 'test', 'samples', sample)), mime)
+    m.json.textures = [{ source: image }]
+    m.json.materials = [{ pbrMetallicRoughness: { baseColorTexture: { index: 0 } }, extensions: { KHR_materials_unlit: {} } }]
+    m.json.meshes = [{ primitives: [m.quad(0.4, 0)] }]
+    m.json.nodes = [{ mesh: 0 }]
+    m.json.scenes = [{ nodes: [0] }]
+    files[`tex${i}.glb`] = m.build()
+  }
+  const game = modelGame([
+    { model: 'skin.glb', x: -1.2, extra: ", animation: 'rise', animLoop: false" },
+    { model: 'tex0.glb', x: -0.3 },
+    { model: 'tex1.glb', x: 0.4 },
+    { model: 'tex2.glb', x: 1.1 },
+  ])
+  const [first, later] = await frames(t, game, files, [0, 60], [at(-1.2, 0), at(-1.2, 0.8), at(-0.3, 0), at(0.4, 0), at(1.1, 0)])
+  assert.deepEqual(first[0], [255, 0, 0])
+  assert.deepEqual(first[1], [0, 0, 0])
+  assert.deepEqual(later[0], [0, 0, 0])
+  assert.deepEqual(later[1], [255, 0, 0])
+  for (const [i, p] of first.slice(2).entries()) assert.ok(p[0] >= 248 && p[1] <= 8 && p[2] <= 8, `${samples[i][1]} pixel ${p}, want the sample's red`)
+})
+
+test('normal, metallic-roughness, emissive, and occlusion maps, samplers, CUBICSPLINE, and morph weights change what the page draws', { skip: !chrome && 'needs Chrome' }, async (t) => {
+  const files: Record<string, Uint8Array> = {}
+  const make = (name: string, material: Record<string, unknown>, textures: readonly Uint8Array[] = [], sampler?: Record<string, unknown>, uv?: readonly number[]) => {
+    const m = new GlbBuilder()
+    m.json.images = []
+    m.json.textures = textures.map((bytes) => ({ source: m.image(bytes, 'image/png'), ...(sampler ? { sampler: 0 } : {}) }))
+    if (sampler) m.json.samplers = [sampler]
+    m.json.materials = [material]
+    const extra = uv === undefined ? {} : { TEXCOORD_0: m.floats(uv, 'VEC2') }
+    m.json.meshes = [{ primitives: [m.quad(0.5, 0, extra)] }]
+    m.json.nodes = [{ mesh: 0 }]
+    m.json.scenes = [{ nodes: [0] }]
+    files[name] = m.build()
+  }
+  const white = { pbrMetallicRoughness: { baseColorFactor: [0.4, 0.4, 0.4, 1], metallicFactor: 0, roughnessFactor: 1 } }
+  make('plain.glb', white)
+  // A normal map tilted toward +x.
+  make('normal.glb', { ...white, normalTexture: { index: 0 } }, [png(1, 1, () => [255, 128, 160, 255])])
+  make('emissive.glb', { ...white, emissiveFactor: [1, 1, 1], emissiveTexture: { index: 0 } }, [png(1, 1, () => [0, 0, 255, 255])])
+  make('occlusion.glb', { ...white, occlusionTexture: { index: 0, strength: 1 } }, [png(1, 1, () => [0, 0, 0, 255])])
+  make('rough.glb', { pbrMetallicRoughness: { baseColorFactor: [0.4, 0.4, 0.4, 1], metallicFactor: 1, roughnessFactor: 1, metallicRoughnessTexture: { index: 0 } } }, [png(1, 1, () => [255, 255, 255, 255])])
+  // Two texels, red then blue, sampled NEAREST and clamped outside 0..1.
+  const pair = png(2, 1, (x) => (x === 0 ? [255, 0, 0, 255] : [0, 0, 255, 255]))
+  const unlit = { pbrMetallicRoughness: { baseColorTexture: { index: 0 } }, extensions: { KHR_materials_unlit: {} } }
+  make('nearest.glb', unlit, [pair], { magFilter: 9728, minFilter: 9728 })
+  make('clamp.glb', unlit, [pair], { magFilter: 9728, minFilter: 9728, wrapS: 33071, wrapT: 33071 }, [1, 1, 2, 1, 2, 0, 1, 1, 2, 0, 1, 0])
+  make('repeat.glb', unlit, [pair], { magFilter: 9728, minFilter: 9728, wrapS: 10497, wrapT: 10497 }, [1, 1, 2, 1, 2, 0, 1, 1, 2, 0, 1, 0])
+  const lights = "sun: { light: 'sun', yaw: 0, pitch: 0, power: 0.3 }, sky: { light: 'ambient', power: 0.15 }"
+  const lit = modelGame(
+    [
+      { model: 'plain.glb', x: -1.5 },
+      { model: 'normal.glb', x: -0.9 },
+      { model: 'emissive.glb', x: -0.3 },
+      { model: 'occlusion.glb', x: 0.3 },
+      { model: 'rough.glb', x: 0.9 },
+    ],
+    lights,
+  )
+  const [[plain, normal, emissive, occlusion, rough]] = await frames(t, lit, files, [0], [at(-1.5, 0), at(-0.9, 0), at(-0.3, 0), at(0.3, 0), at(0.9, 0)])
+  const sum = (p: number[]) => p[0] + p[1] + p[2]
+  assert.ok(sum(normal) < sum(plain) - 10, `normal ${normal} plain ${plain}`)
+  assert.ok(emissive[2] > emissive[0] + 60, `emissive ${emissive}`)
+  assert.ok(sum(occlusion) < sum(plain) - 10, `occlusion ${occlusion} plain ${plain}`)
+  assert.notDeepEqual(rough, plain)
+  const sampled = modelGame([
+    { model: 'nearest.glb', x: -1 },
+    { model: 'clamp.glb', x: 0 },
+    { model: 'repeat.glb', x: 1 },
+  ])
+  const [[left, right, clampL, clampR, repeatL]] = await frames(t, sampled, files, [0], [at(-1.1, 0), at(-0.9, 0), at(-0.1, 0), at(0.1, 0), at(0.9, 0)])
+  assert.deepEqual(left, [255, 0, 0])
+  assert.deepEqual(right, [0, 0, 255])
+  assert.deepEqual(clampL, [0, 0, 255])
+  assert.deepEqual(clampR, [0, 0, 255])
+  assert.deepEqual(repeatL, [255, 0, 0])
+
+  // CUBICSPLINE translation with flat tangents is linear-eased: at a quarter of the way, 0.15625 of the distance.
+  const c = new GlbBuilder()
+  c.json.materials = [{ pbrMetallicRoughness: { baseColorFactor: [0, 1, 0, 1] }, extensions: { KHR_materials_unlit: {} } }]
+  c.json.meshes = [{ primitives: [c.quad(0.2, 0)] }]
+  c.json.nodes = [{ mesh: 0 }]
+  c.json.scenes = [{ nodes: [0] }]
+  const input = c.floats([0, 1], 'SCALAR', { min: [0], max: [1] })
+  const output = c.floats([0, 0, 0, -1, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0], 'VEC3')
+  c.json.animations = [{ name: 'slide', samplers: [{ input, output, interpolation: 'CUBICSPLINE' }], channels: [{ sampler: 0, target: { node: 0, path: 'translation' } }] }]
+  // A morph target that moves the quad's right edge out by 0.8, animated by weights.
+  const k = new GlbBuilder()
+  k.json.materials = [{ pbrMetallicRoughness: { baseColorFactor: [0, 0, 1, 1] }, extensions: { KHR_materials_unlit: {} } }]
+  const target = k.floats([0, 0, 0, 0.8, 0, 0, 0.8, 0, 0, 0, 0, 0, 0.8, 0, 0, 0, 0, 0], 'VEC3', { min: [0, 0, 0], max: [0.8, 0, 0] })
+  k.json.meshes = [{ primitives: [{ ...k.quad(0.2, 0), targets: [{ POSITION: target }] }], weights: [0] }]
+  k.json.nodes = [{ mesh: 0 }]
+  k.json.scenes = [{ nodes: [0] }]
+  const win = k.floats([0, 1], 'SCALAR', { min: [0], max: [1] })
+  const wout = k.floats([0, 1], 'SCALAR')
+  k.json.animations = [{ name: 'grow', samplers: [{ input: win, output: wout }], channels: [{ sampler: 0, target: { node: 0, path: 'weights' } }] }]
+  const moving = modelGame([
+    { model: 'cubic.glb', x: 0, extra: ", y: 0.8, animation: 'slide', animLoop: false" },
+    { model: 'morph.glb', x: -0.5, extra: ", y: -0.8, animation: 'grow', animLoop: false" },
+  ])
+  // At tick 15 of 60 the quad is at -1 + 2·0.15625 = -0.6875.
+  const shots = await frames(t, moving, { 'cubic.glb': c.build(), 'morph.glb': k.build() }, [0, 15, 60], [at(-0.6875, 0.8), at(-0.4, 0.8), at(0.2, -0.8)])
+  assert.deepEqual(shots[1][0], [0, 255, 0])
+  assert.deepEqual(shots[1][1], [0, 0, 0])
+  assert.deepEqual(shots[0][2], [0, 0, 0])
+  assert.deepEqual(shots[2][2], [0, 0, 255])
+})
+
+test('spot lights, linear and exp2 fog, near and far planes, and material and shadow fields change what the page draws', { skip: !chrome && 'needs Chrome' }, async (t) => {
+  const game = (extra: string, entities: string, camera = "lens: 'orthographic', z: 5") =>
+    `import { defineGame } from 'threejam'\n\nexport default defineGame({\n  background: '#000000',\n${extra}\n  entities: {\n    camera: { ${camera} },\n${entities}\n  },\n  update() {},\n})\n`
+  const wall = "wall: { w: 4, h: 3, d: 0.1, shape: 'box', color: '#ffffff' },"
+  const spot = game('', `    ${wall}\n    spot: { light: 'spot', z: 3, color: '#ffffff', power: 1, range: 6, cone: 0.15 },`)
+  const [[inside, outside]] = await frames(t, spot, {}, [0], [at(0, 0), at(1.5, 0)])
+  assert.ok(inside[0] > 50 && outside[0] < 10, `spot ${inside} ${outside}`)
+
+  const cube = "cube: { z: 0, w: 4, h: 3, d: 0.1, shape: 'box', color: '#ffffff' },\n    sky: { light: 'ambient', power: 1 },"
+  const linear = game("  fog: { near: 4, far: 6, color: '#ff0000' },", `    ${cube}`)
+  const exp2 = game("  fog: { kind: 'exp2', density: 0.2, color: '#ff0000' },", `    ${cube}`)
+  const [[lin]] = await frames(t, linear, {}, [0], [at(0, 0)])
+  const [[exp]] = await frames(t, exp2, {}, [0], [at(0, 0)])
+  // Linear fog halfway between near 4 and far 6 at depth 5; exp2 at 1 - exp(-(0.2·5)²).
+  assert.ok(lin[0] > 200 && lin[1] > 60 && lin[1] < 200, `linear fog ${lin}`)
+  assert.ok(exp[0] > 200 && exp[1] < lin[1] && exp[1] > 20, `exp2 fog ${exp}`)
+
+  const clipped = game('', `    near: { x: -1, z: 4.5, w: 0.5, h: 0.5, d: 0.1, shape: 'box', color: '#ff0000' },\n    mid: { x: 0, z: 2, w: 0.5, h: 0.5, d: 0.1, shape: 'box', color: '#ff0000' },\n    far: { x: 1, z: -3, w: 0.5, h: 0.5, d: 0.1, shape: 'box', color: '#ff0000' },\n    sky: { light: 'ambient', power: 1 },`, "lens: 'orthographic', z: 5, near: 1, far: 6")
+  const [clip] = await frames(t, clipped, {}, [0], [at(-1, 0), at(0, 0), at(1, 0)])
+  assert.deepEqual(clip[0], [0, 0, 0])
+  assert.ok(clip[1][0] > 100, `mid ${clip[1]}`)
+  assert.deepEqual(clip[2], [0, 0, 0])
+
+  const box = (x: number, fields: string) => `    b${x.toString().replace(/[-.]/g, '_')}: { x: ${x}, w: 0.4, h: 0.4, d: 0.1, shape: 'box', color: '#8090a0', ${fields} },`
+  const mats = game(
+    '',
+    [
+      box(-1.6, 'roughness: 1, metalness: 0'),
+      box(-1, 'roughness: 0, metalness: 1'),
+      box(-0.4, "emissive: '#ff00ff', emissiveIntensity: 1"),
+      box(0.2, 'wireframe: true'),
+      "    sun: { light: 'sun', yaw: 0.5, pitch: -0.3, power: 1 },",
+    ].join('\n'),
+  )
+  const [[matte, metal, glow, wire]] = await frames(t, mats, {}, [0], [at(-1.6, 0), at(-1, 0), at(-0.4, 0), at(0.2, 0.08)])
+  assert.notDeepEqual(metal, matte)
+  assert.ok(glow[0] > 200 && glow[2] > 200, `emissive ${glow}`)
+  assert.deepEqual(wire, [0, 0, 0])
+
+  const shadow = (cast: boolean, receive: boolean) =>
+    game(
+      '',
+      `    floor: { y: -0.05, w: 4, h: 0.1, d: 4, shape: 'box', color: '#ffffff', receiveShadow: ${receive} },\n    caster: { y: 0.6, w: 0.4, h: 0.1, d: 0.4, shape: 'box', color: '#ffffff', castShadow: ${cast} },\n    sun: { light: 'sun', yaw: 0.6, pitch: -1.1, power: 1, range: 8 },`,
+      "lens: 'perspective', fov: 0.9, y: 3, z: 3, pitch: -0.75",
+    )
+  const probe = (cast: boolean, receive: boolean) => frames(t, shadow(cast, receive), {}, [0], Array.from({ length: 40 }, (_, i): [number, number] => [300 + (i % 8) * 25, 250 + Math.floor(i / 8) * 25]))
+  const [withCast] = await probe(true, true)
+  const [noCast] = await probe(false, true)
+  const [noReceive] = await probe(true, false)
+  const darker = withCast.map((p, i) => (p[0] < noCast[i][0] - 20 ? i : -1)).filter((i) => i >= 0)
+  assert.ok(darker.length > 0, 'the caster casts no shadow')
+  for (const i of darker) assert.ok(noReceive[i][0] >= noCast[i][0] - 5, `received shadow at ${i}`)
+})
+
+test('run --record with pointer lock writes pointerDelta changes and replays to the same camera', { skip: !chrome && 'needs Chrome' }, async (t) => {
+  const LOOK = [
+    "import { defineGame } from 'threejam'",
+    '',
+    'export default defineGame({',
+    '  pointerLock: true,',
+    "  entities: { camera: { lens: 'perspective', yaw: 0, pitch: 0 } },",
+    '  update({ camera }, ctx) {',
+    '    camera.yaw -= ctx.input.pointerDelta.x',
+    '    camera.pitch += ctx.input.pointerDelta.y',
+    '  },',
+    '})',
+    '',
+  ].join('\n')
+  const dir = mkdtempSync(join(TMP, 'lock-'))
+  made.push(dir)
+  writeFileSync(join(dir, 'game.ts'), LOOK)
+  const shown = relative(ROOT, dir).replaceAll(sep, '/')
+  const record = `${shown}/tests/look.ts`
+  const run = spawnCli(['run', shown, '--serve-only', '--seed', '3', '--record', record], t.signal)
+  let out = ''
+  run.stdout.on('data', (chunk) => (out += chunk))
+  const exited = new Promise((done) => run.once('close', done))
+  await until('run to serve the page', () => out.includes('\n'))
+  const url = out.slice(out.lastIndexOf(' ') + 1, -1)
+  const tab = await newTab(t)
+  await openPage(tab, url)
+  await tab.waitForFunction('window.engine !== undefined')
+  const ticks = async (count: number) => {
+    const from = await tab.evaluate(() => window.engine.tick)
+    await tab.waitForFunction((last: number) => window.engine.tick >= last, {}, from + count)
+  }
+  // The page sees the canvas as locked, as it does once the browser grants pointer lock.
+  await tab.evaluate(() => {
+    const canvas = document.querySelector('canvas')
+    Object.defineProperty(document, 'pointerLockElement', { get: () => canvas, configurable: true })
+    const move = (dx: number, dy: number) => {
+      const event = new PointerEvent('pointermove', { bubbles: true, movementX: dx, movementY: dy })
+      canvas?.dispatchEvent(event)
+    }
+    move(40, -20)
+    move(10, 5)
+  })
+  await ticks(3)
+  const played = await tab.evaluate(() => (window.engine.pause(), { tick: window.engine.tick, entities: window.engine.state() }))
+  await tab.evaluate(() => Reflect.deleteProperty(document, 'pointerLockElement'))
+  await tab.keyboard.press('Escape')
+  assert.equal(await exited, 0)
+  const [camera] = played.entities
+  assert.ok(Number(camera.yaw) !== 0 && Number(camera.pitch) !== 0, JSON.stringify(camera))
+  const saved = readFileSync(join(ROOT, record), 'utf8')
+  assert.match(saved, /at\(\d+, \[[^\]]*\], (null|\{[^}]*\}), \{ x: [-\d.e]+, y: [-\d.e]+ \}\)/)
+  const game = parseGame(Reflect.get(await import(pathToFileURL(join(dir, 'game.ts')).href), 'default'))
+  const drive: unknown = Reflect.get(await import(pathToFileURL(join(ROOT, record)).href), 'default')
+  assert.ok(isDrive(drive))
+  assert.deepEqual(simulate(game, { ticks: played.tick, seed: 3, drive }).snapshots[0].entities, played.entities)
+})
+
+test('a later morph target keeps its normals when the first target has none', { skip: !chrome && 'needs Chrome' }, async (t) => {
+  const morph = (tilted: boolean) => {
+    const k = new GlbBuilder()
+    k.json.materials = [{ pbrMetallicRoughness: { baseColorFactor: [0.6, 0.6, 0.6, 1], metallicFactor: 0, roughnessFactor: 1 } }]
+    const zero = k.floats(Array(12).fill(0), 'VEC3', { min: [0, 0, 0], max: [0, 0, 0] })
+    const turn = k.floats(Array(4).fill(tilted ? [0.9, 0, -0.7] : [0, 0, 0]).flat(), 'VEC3')
+    k.json.meshes = [{ primitives: [{ ...k.quad(0.4, 0), targets: [{ POSITION: zero }, { POSITION: zero, NORMAL: turn }] }], weights: [0, 1] }]
+    k.json.nodes = [{ mesh: 0 }]
+    k.json.scenes = [{ nodes: [0] }]
+    return k.build()
+  }
+  const game = modelGame(
+    [
+      { model: 'flat.glb', x: -0.7 },
+      { model: 'tilt.glb', x: 0.7 },
+    ],
+    "sun: { light: 'sun', yaw: 0, pitch: 0, power: 1 }, sky: { light: 'ambient', power: 0.1 }",
+  )
+  const [[flat, tilt]] = await frames(t, game, { 'flat.glb': morph(false), 'tilt.glb': morph(true) }, [0], [at(-0.7, 0), at(0.7, 0)])
+  assert.ok(tilt[0] + tilt[1] + tilt[2] < flat[0] + flat[1] + flat[2] - 20, `tilt ${tilt} flat ${flat}`)
 })

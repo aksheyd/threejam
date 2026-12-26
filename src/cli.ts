@@ -69,12 +69,16 @@ const inputs = {
   pointer: z
     .array(z.string())
     .optional()
-    .describe('Move the pointer to X,Y in world units on a tick, like 0.5,-0.2@30, where it stays until the next move; X,Y alone starts it there; repeatable'),
+    .describe('Move the pointer to X,Y in screen units on a tick, like 0.5,-0.2@30, where it stays until the next move; X,Y alone starts it there; repeatable'),
+  look: z
+    .array(z.string())
+    .optional()
+    .describe('Apply relative mouse-look delta DX,DY in screen units on a tick or span, like 0.1,0@1-10; repeatable'),
   driver: z
     .string()
     .optional()
     .describe(
-      'A file whose default export picks the input before each tick: ({ world, tick, keys, pointer, random }) => keys or { keys, pointer }, ' +
+      'A file whose default export picks the input before each tick: ({ world, tick, keys, pointer, pointerDelta, random }) => keys or { keys, pointer, pointerDelta }, ' +
         `where keys and pointer are the tick before; ${PATHS}`,
     ),
   set: z
@@ -179,6 +183,7 @@ interface Inputs {
   readonly press?: readonly string[]
   readonly hold?: readonly string[]
   readonly pointer?: readonly string[]
+  readonly look?: readonly string[]
   readonly driver?: string
   readonly set?: readonly string[]
   readonly seed?: number
@@ -188,7 +193,7 @@ interface Inputs {
 function inputFlags(inputs: Inputs): string {
   const flag = (name: string, values: readonly string[] | undefined) => (values ?? []).map((value) => ` --${name} ${shellWord(value)}`).join('')
   const driver = inputs.driver === undefined ? '' : ` --driver ${shellWord(inputs.driver)}`
-  return `${flag('press', inputs.press)}${flag('hold', inputs.hold)}${flag('pointer', inputs.pointer)}${driver}${flag('set', inputs.set)}`
+  return `${flag('press', inputs.press)}${flag('hold', inputs.hold)}${flag('pointer', inputs.pointer)}${flag('look', inputs.look)}${driver}${flag('set', inputs.set)}`
 }
 
 function shotCommand({ dir, ticks, inputs }: { dir: string; ticks: number; inputs: Inputs }): string {
@@ -282,7 +287,7 @@ function shown(entities: readonly EntityState[], { fields, exact }: { fields: st
 }
 
 const cli = Cli.create('threejam', {
-  description: 'ThreeJam: make games from TypeScript files, test them without a window, and play them in a browser',
+  description: 'ThreeJam: make 2D and 3D games from TypeScript files, test them without a window, and play them in a browser',
   version: VERSION,
   mcp: {
     // incur reads this only for mcp add, so only mcp add looks through the PATH, whose folders may be slow to reach, like one on a network drive.
@@ -291,7 +296,8 @@ const cli = Cli.create('threejam', {
     },
     tools: { discovery: 'direct' },
     instructions:
-      'A ThreeJam game is a folder with a game.ts that exports defineGame({ entities, start, update }), plus any images and sounds it uses; new starts one. ' +
+      'A ThreeJam game is a folder with a game.ts that exports defineGame({ entities, start, update }), plus any images, sounds, and GLB models it uses; new starts one. ' +
+      'For a 3D game, add a perspective camera, give entities rigidbody and collider fields for physics, and connect bodies with joints to build ragdolls; AGENTS.md and the threejam skill describe these fields. ' +
       'After each edit run check; prove behavior with sim, which runs exact ticks (60 a second) with scripted keys, mouse, and pointer or a driver, ' +
       'lists the sounds played, and can stop at the first tick a condition holds, or run many seeds and count how often and how soon it held; look at frames with shot. ' +
       'The same files, flags, and seed always give the same result. ' +
@@ -318,7 +324,7 @@ const cli = Cli.create('threejam', {
   })
   .command('new', {
     description:
-      'Start a game: write a small playable game.ts and its test into a new or empty folder, plus a package.json and tsconfig.json when no project above it depends on ThreeJam',
+      'Start a game: write a small playable game.ts and its test into a new or empty folder, plus a package.json and tsconfig.json when no project above it depends on ThreeJam. For a 3D game, add a perspective camera and rigid bodies with colliders, as AGENTS.md describes',
     args: z.object({ dir: folderArg(`Folder to create, which must be new or empty, ${PATHS}`) }),
     examples: [
       { args: { dir: 'games/catch' }, description: 'Add a game to a project that depends on ThreeJam' },
@@ -349,7 +355,10 @@ const cli = Cli.create('threejam', {
       "Check a game: TypeScript types of game.ts and view.ts, the imports its page bundles, entities, sprites, and the images they name, start and the first tick in a sandbox, then that each image and sound file in its folder can be read and starts like an image or sound of a type the page takes",
     args,
     options: z.object({ timeout }),
-    examples: [{ args: { dir: 'games/pong' }, description: 'Check Pong after an edit' }],
+    examples: [
+      { args: { dir: 'games/pong' }, description: 'Check Pong after an edit' },
+      { args: { dir: 'games/ragdoll' }, description: 'Check a 3D game with physics and joints' },
+    ],
     mcp: { annotations: runsGame },
     async run(c) {
       try {
@@ -409,6 +418,8 @@ const cli = Cli.create('threejam', {
         description: 'Start a match, hold W for a second, and print where the ball and left paddle are',
       },
       { args: { dir: 'games/pong' }, options: { ticks: 600, every: 60, only: 'ball' }, description: 'Follow the ball once a second' },
+      { args: { dir: 'games/ragdoll' }, options: { ticks: 450, every: 90, only: 'bodies[1],crate,hero', fields: 'x,y,z,angle,grounded' }, description: 'Watch a 3D ragdoll fall and settle, with a crate and a GLB model' },
+      { args: { dir: 'games/fps' }, options: { ticks: 30, press: ['Space@1'], look: ['0.1,0@10'], only: 'camera', fields: 'x,y,z,yaw,pitch' }, description: 'Test first-person mouse-look in Outpost' },
       {
         args: { dir: 'games/pong' },
         options: { ticks: 3600, press: ['Space@1'], until: 'match.left=1', only: 'match' },
@@ -428,17 +439,17 @@ const cli = Cli.create('threejam', {
     mcp: { annotations: runsGame },
     async run(c) {
       try {
-        const { ticks, press, hold, pointer, driver, set, seed, seeds, every, only, fields, exact = false, until, timeout } = c.options
+        const { ticks, press, hold, pointer, look, driver, set, seed, seeds, every, only, fields, exact = false, until, timeout } = c.options
         if (seeds !== undefined) {
           refuseWithSeeds({ seed, only, fields, every, exact })
-          const { reply, again } = await acrossSeeds(seeds, { dir: c.args.dir, ticks, inputs: { press, hold, pointer, driver, set }, until, timeout })
+          const { reply, again } = await acrossSeeds(seeds, { dir: c.args.dir, ticks, inputs: { press, hold, pointer, look, driver, set }, until, timeout })
           return c.ok(reply, { cta: { commands: [again] } })
         }
-        const run = await runGame(c.args.dir, { ticks, press, hold, pointer, driver, set, seed, every, until, only, timeout })
+        const run = await runGame(c.args.dir, { ticks, press, hold, pointer, look, driver, set, seed, every, until, only, timeout })
         const printed = run.snapshots.map((snapshot) => ({ tick: snapshot.tick, entities: shown(snapshot.entities, { fields, exact }) }))
         const data = every ? { snapshots: printed } : printed[0]
         const result = until === undefined ? data : { tick: run.tick, reached: run.reached, ...data }
-        const again = shotCommand({ dir: c.args.dir, ticks: run.tick, inputs: { press, hold, pointer, driver, set, seed } })
+        const again = shotCommand({ dir: c.args.dir, ticks: run.tick, inputs: { press, hold, pointer, look, driver, set, seed } })
         const log = run.logs.length > 0 ? { log: run.logs } : {}
         const sounds = run.sounds.length > 0 ? { sounds: run.sounds } : {}
         const reply = { ...result, ...log, ...sounds }
@@ -468,10 +479,10 @@ const cli = Cli.create('threejam', {
     async run(c) {
       try {
         const at = parseTicks(c.options.at ?? '1')
-        const { press, hold, pointer, driver, set, seed, timeout, out } = c.options
+        const { press, hold, pointer, look, driver, set, seed, timeout, out } = c.options
         framePaths(out, at)
-        await runGame(c.args.dir, { ticks: Math.max(...at), press, hold, pointer, driver, set, seed, clip: true, timeout })
-        return { files: await shoot({ dir: c.args.dir, at, out, press, hold, pointer, driver, set, seed, timeout }) }
+        await runGame(c.args.dir, { ticks: Math.max(...at), press, hold, pointer, look, driver, set, seed, clip: true, timeout })
+        return { files: await shoot({ dir: c.args.dir, at, out, press, hold, pointer, look, driver, set, seed, timeout }) }
       } catch (error) {
         return c.error(failure(error))
       }
@@ -513,7 +524,7 @@ const cli = Cli.create('threejam', {
   })
   .command('export', {
     description:
-      'Write a game as one HTML file that plays offline when opened from disk, with the engine, Three.js, the game, its view.ts, and its images and sounds inside',
+      'Write a game as one HTML file that plays offline when opened from disk, with the engine, Three.js, the game, its view.ts, and its images, sounds, and GLB models inside',
     args,
     options: z.object({
       out: z.string().optional().describe(`HTML path, ${PATHS} (default: the game folder's name, like pong.html)`),

@@ -11,12 +11,13 @@ const GREY = '#808080'
 const WHITE = '#f2f2f2'
 
 const entities = {
-  left_score: { x: -0.5, y: 1.2, text: '0', size: 0.28, color: GREY },
-  right_score: { x: 0.5, y: 1.2, text: '0', size: 0.28, color: GREY },
-  winner: { x: 0, y: 0.5, text: '', color: WHITE },
-  prompt: { x: 0, y: -0.5, text: 'PRESS SPACE TO START', color: WHITE },
-  left_keys: { x: -1, y: -1, text: 'W / S', color: GREY },
-  right_keys: { x: 1, y: -1, text: 'UP / DOWN', color: GREY },
+  // The scores are behind the ball, which can cross them.
+  left_score: { x: -0.5, y: 1.2, z: -1, text: '0', size: 0.28, color: GREY },
+  right_score: { x: 0.5, y: 1.2, z: -1, text: '0', size: 0.28, color: GREY },
+  winner: { x: 0, y: 0.5, text: '', color: WHITE, hud: true },
+  prompt: { x: 0, y: -0.5, text: 'PRESS SPACE TO START', color: WHITE, hud: true },
+  left_keys: { x: -1, y: -1, text: 'W / S', color: GREY, hud: true },
+  right_keys: { x: 1, y: -1, text: 'UP / DOWN', color: GREY, hud: true },
   match: { state: oneOf(['ready', 'play', 'over']), left: 0, right: 0, win_score: 7 },
   left_paddle: { x: -1.85, y: 0, w: 0.08, h: 0.45, color: WHITE, up: oneOf(KEYS, 'W'), down: oneOf(KEYS, 'S'), speed: 2.2 },
   right_paddle: { x: 1.85, y: 0, w: 0.08, h: 0.45, color: WHITE, up: oneOf(KEYS, 'Up'), down: oneOf(KEYS, 'Down'), speed: 2.2 },
@@ -25,6 +26,7 @@ const entities = {
     x: 0, y: 0, w: 0.08, h: 0.08, color: '#ffffff',
     vx: 0, vy: 0, speed: 0, wait: 0, serve_speed: 1.6, max_speed: 3.5, speedup: 1.05, serve_pause: 45,
   },
+  camera: { lens: 'orthographic' },
 } satisfies Entities
 
 type Pong = World<typeof entities>
