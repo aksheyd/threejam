@@ -6,8 +6,10 @@ Every release of [`threejam`](https://www.npmjs.com/package/threejam), newest fi
 
 ### Breaking changes
 
+- GLB animations with no keyframes, times that aren't a list of single numbers, or output values that don't match their keyframes are refused by every command. Previously sim accepted them, and the browser page failed or stopped responding.
 - `ctx.pick()` with an orthographic camera returns the distance from the camera's plane, as it does with a perspective camera. The distance is negative for a hit behind the camera. Previously it included the search distance behind the camera, which depended on `maxDistance`.
 - Plain arrays in game state refuse holes and extra properties, as typed lists do. Fill a sparse grid with `null`, or use an object, and keep extra data in separate fields.
+- GLB models with malformed node transforms, cycles, nodes with more than one parent, mismatched mesh attributes, or invalid primitive modes are refused. sim, run, shot, and export refuse a game folder that holds any broken GLB, as `check` does; fix or remove the unused model.
 - A reconstructed library game whose callbacks are used by games in different folders with different files needs `{ folder }`, or `{ models }` and `{ assets }`, when it uses an image, sound file, or model.
 - Physics queries refuse masks outside the 32-bit range, ignored entries that are neither entities, names, `null`, nor `undefined`, and angles that are not finite. A move, impulse, or physics step whose result isn't finite fails.
 - Rays that start inside a cylinder or capsule hit it at distance 0, as they do other shapes. Ignore that entity in the query to hit what is behind it.
@@ -51,6 +53,7 @@ Every release of [`threejam`](https://www.npmjs.com/package/threejam), newest fi
 - Library sessions refuse invalid game settings, as sim does.
 - Plain arrays refuse holes, as typed lists do, and text refuses characters outside the pixel font that uppercase to one of its letters.
 - A reconstructed library game whose callbacks are used in different folders reads the same files as before when those folders hold the same assets, and otherwise fails only when it uses an image, sound file, or model, unless the caller passes a folder or the files.
+- GLB models with malformed node transforms or mesh attributes are refused, and triangle strips and fans are drawn as the triangles they describe.
 - sim gives games the same globals as a page does, and a page discards printed lines, which only sim returns.
 - check, sim, shot, run, and export refuse asynchronous `start` and `update` callbacks in the sandbox, as the browser does.
 - Raycasts take directions of any length but zero, and physics queries refuse angles that are not finite.
@@ -60,7 +63,14 @@ Every release of [`threejam`](https://www.npmjs.com/package/threejam), newest fi
 - Bodies wake when their support moves and a joint is relinked, joint anchors stay fixed to their entities when collider offsets change, and slow hinge motors keep turning.
 - Rays that start inside a cylinder or capsule hit it at distance 0, as they do other shapes, and physics queries refuse invalid masks, ignored entities, and sliding options; queries still take signed 32-bit masks such as `-1` and skip `null` or `undefined` entries in `ignore`.
 - A rigid distance joint of length zero keeps its two anchors together in every direction.
+- GLB points, lines, line loops, and line strips without skinning are drawn as points and lines; a custom view finds them as `THREE.Points` and `THREE.Line` objects.
+- GLB models draw their vertex colors, and changing a model's opacity keeps the transparency of its materials.
+- GLB models without declared position bounds get bounds from their positions, and sparse animation times give the animation its full length.
+- GLB models whose nodes form a cycle or have more than one parent are refused.
+- Model bounds include initial morph weights, and switching an entity's model frees the materials and animation of the model it had.
+- Text wider than the largest texture the browser takes is drawn whole, and the browser resizes the canvas when only the device pixel ratio changes.
 - shot removes every temporary folder its Chrome made on Linux, even when Chrome is stopped.
+- sim, run, shot, and export refuse a broken GLB in the game folder, as `check` does.
 
 ## [0.0.8](https://github.com/aksheyd/threejam/compare/v0.0.7...v0.0.8) - 2026-12-26
 

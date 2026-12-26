@@ -110,6 +110,8 @@ interface GlbMesh {
 }
 
 interface GlbNode {
+  readonly name?: string
+  readonly weights?: readonly number[]
   readonly mesh?: number
   readonly skin?: number
   readonly children?: readonly number[]
@@ -266,6 +268,17 @@ function validateSelfContained(where: string, doc: GlbDocument, bin: Uint8Array 
   }
 }
 
+// The attributes the page draws, and the types glTF gives each.
+const ATTRIBUTE_TYPES: ReadonlyArray<readonly [string, readonly string[]]> = [
+  ['POSITION', ['VEC3']],
+  ['NORMAL', ['VEC3']],
+  ['TEXCOORD_0', ['VEC2']],
+  ['TEXCOORD_1', ['VEC2']],
+  ['COLOR_0', ['VEC3', 'VEC4']],
+  ['JOINTS_0', ['VEC4']],
+  ['WEIGHTS_0', ['VEC4']],
+]
+
 function int(value: unknown): value is number {
   return typeof value === 'number' && Number.isInteger(value) && value >= 0
 }
@@ -318,21 +331,37 @@ function validateAccessors(where: string, doc: GlbDocument, bin: Uint8Array): vo
     if (!isRecord(anim) || !Array.isArray(anim.samplers)) continue
     for (const channel of Array.isArray(anim.channels) ? anim.channels : []) {
       const sampler = isRecord(channel) && int(channel.sampler) ? anim.samplers[channel.sampler] : undefined
-      if (!isRecord(sampler) || sampler.interpolation !== 'CUBICSPLINE') continue
+      if (!isRecord(sampler)) continue
       const input = int(sampler.input) ? accessors[sampler.input] : undefined
       const output = int(sampler.output) ? accessors[sampler.output] : undefined
       if (!isRecord(input) || !isRecord(output)) continue
-      let per = 3
+      const cubic = sampler.interpolation === 'CUBICSPLINE'
       const target = isRecord(channel.target) ? channel.target : undefined
-      if (target?.path === 'weights' && int(target.node)) {
-        const node = Array.isArray(doc.nodes) ? doc.nodes[target.node] : undefined
-        const mesh = isRecord(node) && int(node.mesh) && Array.isArray(doc.meshes) ? doc.meshes[node.mesh] : undefined
-        const prim = isRecord(mesh) && Array.isArray(mesh.primitives) ? mesh.primitives[0] : undefined
-        const targets = isRecord(prim) && Array.isArray(prim.targets) ? prim.targets.length : 1
-        per = 3 * Math.max(1, targets)
+      const path = target?.path
+      const node = int(target?.node) && Array.isArray(doc.nodes) ? doc.nodes[target.node] : undefined
+      const mesh = path === 'weights' && isRecord(node) && int(node.mesh) && Array.isArray(doc.meshes) ? doc.meshes[node.mesh] : undefined
+      const prim = isRecord(mesh) && Array.isArray(mesh.primitives) ? mesh.primitives[0] : undefined
+      const morphs = isRecord(prim) && Array.isArray(prim.targets) ? prim.targets.length : 0
+      const targets = path === 'weights' ? Math.max(1, morphs) : 1
+      if (cubic) {
+        const per = 3 * targets
+        if (output.count !== Number(input.count ?? 0) * per) {
+          throw new GameError(`${where} has a CUBICSPLINE sampler whose output count ${String(output.count)} isn't ${per} times its input count ${String(input.count)}`)
+        }
       }
-      if (output.count !== Number(input.count ?? 0) * per) {
-        throw new GameError(`${where} has a CUBICSPLINE sampler whose output count ${String(output.count)} isn't ${per} times its input count ${String(input.count)}`)
+      // Only channels the page draws need to make a track; the others are left out there.
+      if (!isRecord(node)) continue
+      if (path !== 'translation' && path !== 'rotation' && path !== 'scale' && path !== 'weights') continue
+      if (path === 'weights' && morphs === 0) continue
+      const count = Number(input.count)
+      if (input.type !== 'SCALAR' || count === 0) {
+        throw new GameError(`${where} has an animation of ${path} whose times must be one or more SCALAR values`)
+      }
+      const size = path === 'rotation' ? 4 : path === 'weights' ? targets : 3
+      const expected = count * size * (cubic ? 3 : 1)
+      const actual = Number(output.count) * TYPE_COMPONENTS[String(output.type)]
+      if (actual !== expected) {
+        throw new GameError(`${where} has an animation of ${path} with ${actual} output values; its keyframes need ${expected}`)
       }
     }
   }
@@ -359,6 +388,37 @@ function validateStructure(where: string, doc: GlbDocument, bin: Uint8Array): vo
     if (node.mesh !== undefined && !ref(node.mesh, meshes.length)) throw new GameError(`${where} node ${i} names a mesh it does not have`)
     if (node.skin !== undefined && !ref(node.skin, skins.length)) throw new GameError(`${where} node ${i} names a skin it does not have`)
     if (node.weights !== undefined && !list(node.weights, `weights of node ${i}`).every((w) => typeof w === 'number')) throw new GameError(`${where} node ${i} has invalid weights`)
+    for (const [field, size] of [['matrix', 16], ['translation', 3], ['rotation', 4], ['scale', 3]] as const) {
+      const value: unknown = node[field]
+      if (value !== undefined && !(Array.isArray(value) && value.length === size && value.every((n: unknown) => typeof n === 'number' && Number.isFinite(n)))) {
+        throw new GameError(`${where} node ${i} has an invalid ${field}; it must be ${size} finite numbers`)
+      }
+    }
+  }
+  // glTF nodes form trees: each node has at most one parent, and no node is its own ancestor.
+  const parents = new Set<number>()
+  for (const node of nodes) {
+    if (!isRecord(node) || !Array.isArray(node.children)) continue
+    for (const child of node.children) {
+      if (typeof child !== 'number') continue
+      if (parents.has(child)) throw new GameError(`${where} node ${child} has more than one parent`)
+      parents.add(child)
+    }
+  }
+  const reached = new Set<number>()
+  const pending = nodes.flatMap((_, i) => (parents.has(i) ? [] : [i]))
+  while (pending.length > 0) {
+    const i = pending.pop()
+    if (i === undefined || reached.has(i)) continue
+    reached.add(i)
+    const node = nodes[i]
+    if (isRecord(node) && Array.isArray(node.children)) {
+      for (const child of node.children) if (typeof child === 'number') pending.push(child)
+    }
+  }
+  if (reached.size !== nodes.length) {
+    const cycle = nodes.findIndex((_, i) => !reached.has(i))
+    throw new GameError(`${where} node ${cycle} is part of a cycle or below one`)
   }
   for (const [i, skin] of skins.entries()) {
     if (!isRecord(skin) || !Array.isArray(skin.joints) || skin.joints.length === 0) throw new GameError(`${where} skin ${i} needs a list of joints`)
@@ -380,7 +440,16 @@ function validateStructure(where: string, doc: GlbDocument, bin: Uint8Array): vo
       if (attributes !== undefined) {
         if (!isRecord(attributes)) throw new GameError(`${where} mesh ${i} has invalid attributes`)
         for (const value of Object.values(attributes)) if (!ref(value, accessors.length)) throw new GameError(`${where} mesh ${i} has an attribute that is not an accessor`)
+        const position = ref(attributes.POSITION, accessors.length) ? (accessors[attributes.POSITION as number] as GlbAccessor) : undefined
+        for (const [name, types] of ATTRIBUTE_TYPES) {
+          const index = attributes[name]
+          if (!ref(index, accessors.length)) continue
+          const acc = accessors[index as number] as GlbAccessor
+          if (acc.type === undefined || !types.includes(acc.type)) throw new GameError(`${where} mesh ${i} has ${name} of type ${String(acc.type)}; it must be ${types.join(' or ')}`)
+          if (position !== undefined && acc.count !== position.count) throw new GameError(`${where} mesh ${i} has ${acc.count} values for ${name} and ${position.count} positions`)
+        }
       }
+      if (prim.mode !== undefined && (!int(prim.mode) || prim.mode > 6)) throw new GameError(`${where} mesh ${i} has an invalid primitive mode ${show(prim.mode)}`)
       if (prim.indices !== undefined) {
         const acc = ref(prim.indices, accessors.length) ? (accessors[prim.indices as number] as GlbAccessor) : undefined
         if (acc === undefined || acc.type !== 'SCALAR' || (acc.componentType !== 5121 && acc.componentType !== 5123 && acc.componentType !== 5125)) {
@@ -533,6 +602,7 @@ function readAnimations(where: string, doc: GlbDocument, bin: Uint8Array): Model
   const views = doc.bufferViews ?? []
   const view = new DataView(bin.buffer, bin.byteOffset, bin.byteLength)
   const out: ModelAnimation[] = []
+  const times = new Map<number, number>()
   for (const [i, anim] of animations.entries()) {
     if (!isRecord(anim)) throw new GameError(`${where} has an invalid animation ${i}`)
     const name = typeof anim.name === 'string' && anim.name.length > 0 ? anim.name : String(i)
@@ -543,7 +613,11 @@ function readAnimations(where: string, doc: GlbDocument, bin: Uint8Array): Model
       if (!isRecord(sampler) || typeof sampler.input !== 'number') continue
       const accessor = accessors[sampler.input]
       if (!isRecord(accessor)) throw new GameError(`${where} animation ${show(name)} references invalid input accessor ${sampler.input}`)
-      const maxTime = accessorMaxTime(accessor, views, view)
+      let maxTime = times.get(sampler.input)
+      if (maxTime === undefined) {
+        maxTime = accessorMaxTime(doc, accessor, sampler.input, views, view)
+        times.set(sampler.input, maxTime)
+      }
       if (maxTime > duration) duration = maxTime
     }
     out.push(Object.freeze({ name, duration }))
@@ -551,8 +625,13 @@ function readAnimations(where: string, doc: GlbDocument, bin: Uint8Array): Model
   return out
 }
 
-function accessorMaxTime(accessor: GlbAccessor, views: readonly GlbBufferView[], bin: DataView): number {
+function accessorMaxTime(doc: GlbDocument, accessor: GlbAccessor, index: number, views: readonly GlbBufferView[], bin: DataView): number {
   if (Array.isArray(accessor.max) && typeof accessor.max[0] === 'number' && Number.isFinite(accessor.max[0])) return accessor.max[0]
+  if (accessor.componentType === 5126 && (accessor.sparse !== undefined || accessor.bufferView === undefined)) {
+    let max = 0
+    for (const t of readValues(doc, bin, index, true) ?? []) if (Number.isFinite(t) && t > max) max = t
+    return max
+  }
   if (accessor.componentType !== 5126 || typeof accessor.bufferView !== 'number' || typeof accessor.count !== 'number' || accessor.count <= 0) return 0
   const bv = views[accessor.bufferView]
   if (!bv) return 0
@@ -615,6 +694,118 @@ function transformPoint(m: Mat4, x: number, y: number, z: number): [number, numb
   ]
 }
 
+type Bounds = { readonly min: readonly number[]; readonly max: readonly number[] }
+type ReadValues = (index: number) => Float64Array | undefined
+
+// The most decoded values bounds keep for reuse; past it, an accessor is decoded again when needed.
+const CACHED_VALUES = 1 << 23
+
+const BLOCK_VALUES = 32 * 3
+
+// The least and most of each axis in blocks of vertices, or undefined for an accessor with a value that isn't finite.
+const summaries = new WeakMap<Float64Array, Float64Array | null>()
+
+function summaryOf(values: Float64Array): Float64Array | null {
+  const known = summaries.get(values)
+  if (known !== undefined) return known
+  const out = new Float64Array(Math.ceil(values.length / BLOCK_VALUES) * 6)
+  for (let start = 0, at = 0; start < values.length; start += BLOCK_VALUES, at += 6) {
+    out.fill(Number.POSITIVE_INFINITY, at, at + 3)
+    out.fill(Number.NEGATIVE_INFINITY, at + 3, at + 6)
+    for (let i = start; i < Math.min(values.length, start + BLOCK_VALUES); i++) {
+      const value = values[i]
+      if (!Number.isFinite(value)) {
+        summaries.set(values, null)
+        return null
+      }
+      const axis = i % 3
+      if (value < out[at + axis]) out[at + axis] = value
+      if (value > out[at + 3 + axis]) out[at + 3 + axis] = value
+    }
+  }
+  summaries.set(values, out)
+  return out
+}
+
+interface Delta {
+  readonly values: Float64Array
+  readonly weight: number
+}
+
+function positionBounds(where: string, doc: GlbDocument, read: ReadValues, index: number, targets: readonly Readonly<Record<string, number>>[] = [], weights: readonly number[] = [], prune = false): Bounds | undefined {
+  const values = read(index)
+  if (values === undefined || values.length === 0) return undefined
+  const deltas: Delta[] = []
+  for (const [k, target] of targets.entries()) {
+    const weight = weights[k]
+    if (typeof weight !== 'number' || weight === 0 || target?.POSITION === undefined) continue
+    if (doc.accessors?.[target.POSITION]?.type !== 'VEC3') continue
+    const delta = read(target.POSITION)
+    if (delta !== undefined) deltas.push({ values: delta, weight })
+  }
+  const min = [Number.POSITIVE_INFINITY, Number.POSITIVE_INFINITY, Number.POSITIVE_INFINITY]
+  const max = [Number.NEGATIVE_INFINITY, Number.NEGATIVE_INFINITY, Number.NEGATIVE_INFINITY]
+  const count = deltas.length
+  const scan = (start: number, end: number): void => {
+    let [minX, minY, minZ] = min
+    let [maxX, maxY, maxZ] = max
+    for (let i = start; i < end; i += 3) {
+      let x = values[i]
+      let y = values[i + 1]
+      let z = values[i + 2]
+      for (let k = 0; k < count; k++) {
+        const delta = deltas[k].values
+        if (i >= delta.length) continue
+        const weight = deltas[k].weight
+        x += weight * delta[i]
+        y += weight * delta[i + 1]
+        z += weight * delta[i + 2]
+      }
+      if (!Number.isFinite(x) || !Number.isFinite(y) || !Number.isFinite(z)) throw new GameError(`${where} has a mesh whose bounds aren't finite`)
+      if (x < minX) minX = x
+      if (x > maxX) maxX = x
+      if (y < minY) minY = y
+      if (y > maxY) maxY = y
+      if (z < minZ) minZ = z
+      if (z > maxZ) maxZ = z
+    }
+    min[0] = minX
+    min[1] = minY
+    min[2] = minZ
+    max[0] = maxX
+    max[1] = maxY
+    max[2] = maxZ
+  }
+  const base = prune && count > 0 && values.length >= BLOCK_VALUES * 4 ? summaryOf(values) : null
+  const parts = base === null ? [] : deltas.map((delta) => summaryOf(delta.values))
+  if (base === null || parts.some((part) => part === null) || deltas.some((delta) => !Number.isFinite(delta.weight))) {
+    scan(0, values.length)
+    return { min, max }
+  }
+  // A block whose outer bounds lie inside the bounds found so far can't change them.
+  for (let start = 0, at = 0; start < values.length; start += BLOCK_VALUES, at += 6) {
+    const end = Math.min(values.length, start + BLOCK_VALUES)
+    let inside = start > 0
+    for (let axis = 0; axis < 3 && inside; axis++) {
+      let lo = base[at + axis]
+      let hi = base[at + 3 + axis]
+      for (let k = 0; k < count; k++) {
+        const delta = deltas[k]
+        if (delta.values.length <= start) continue
+        const part = parts[k] as Float64Array
+        const partial = delta.values.length < end
+        const a = delta.weight * (partial ? Math.min(0, part[at + axis]) : part[at + axis])
+        const b = delta.weight * (partial ? Math.max(0, part[at + 3 + axis]) : part[at + 3 + axis])
+        lo += Math.min(a, b)
+        hi += Math.max(a, b)
+      }
+      if (!Number.isFinite(lo) || !Number.isFinite(hi) || lo < min[axis] || hi > max[axis]) inside = false
+    }
+    if (!inside) scan(start, end)
+  }
+  return { min, max }
+}
+
 function readBounds(where: string, doc: GlbDocument, bin: Uint8Array): ModelBounds {
   const nodes = doc.nodes ?? []
   const meshes = doc.meshes ?? []
@@ -631,11 +822,24 @@ function readBounds(where: string, doc: GlbDocument, bin: Uint8Array): ModelBoun
   let maxZ = Number.NEGATIVE_INFINITY
   const seen = new Set<number>()
   const worlds = new Map<number, Mat4>()
+  const derived = new Map<number, { readonly min: readonly number[]; readonly max: readonly number[] } | undefined>()
+  const morphed = new Map<object, Map<string, { readonly min: readonly number[]; readonly max: readonly number[] } | undefined>>()
   const view = new DataView(bin.buffer, bin.byteOffset, bin.byteLength)
+  const decoded = new Map<number, Float64Array | undefined>()
+  let cachedValues = 0
+  const read: ReadValues = (index) => {
+    if (decoded.has(index)) return decoded.get(index)
+    const values = readValues(doc, view, index, true)
+    if (cachedValues + (values?.length ?? 0) <= CACHED_VALUES) {
+      decoded.set(index, values)
+      cachedValues += values?.length ?? 0
+    }
+    return values
+  }
 
-  const grow = (m: Mat4, acc: GlbAccessor) => {
-    const lo = acc.min as number[]
-    const hi = acc.max as number[]
+  const grow = (m: Mat4, acc: GlbAccessor & { readonly min: readonly number[]; readonly max: readonly number[] }) => {
+    const lo = acc.min
+    const hi = acc.max
     const [ax, ay, az] = [boundValue(acc, lo[0]), boundValue(acc, lo[1]), boundValue(acc, lo[2])]
     const [bx, by, bz] = [boundValue(acc, hi[0]), boundValue(acc, hi[1]), boundValue(acc, hi[2])]
     for (const cx of [ax, bx]) {
@@ -687,12 +891,32 @@ function readBounds(where: string, doc: GlbDocument, bin: Uint8Array): ModelBoun
         const posIdx = prim?.attributes?.POSITION
         if (typeof posIdx !== 'number') continue
         const acc = accessors[posIdx]
-        if (!acc || !Array.isArray(acc.min) || !Array.isArray(acc.max) || acc.min.length < 3 || acc.max.length < 3) continue
-        if (![...acc.min.slice(0, 3), ...acc.max.slice(0, 3)].every((n: unknown) => typeof n === 'number' && Number.isFinite(n))) {
-          throw new GameError(`${where} has a mesh whose bounds aren't finite`)
+        if (!acc) continue
+        let bounded: GlbAccessor & { readonly min: readonly number[]; readonly max: readonly number[] }
+        if (Array.isArray(acc.min) && Array.isArray(acc.max) && acc.min.length >= 3 && acc.max.length >= 3) {
+          if (![...acc.min.slice(0, 3), ...acc.max.slice(0, 3)].every((n: unknown) => typeof n === 'number' && Number.isFinite(n))) {
+            throw new GameError(`${where} has a mesh whose bounds aren't finite`)
+          }
+          bounded = { ...acc, min: acc.min, max: acc.max }
+        } else {
+          // Without declared bounds, the positions themselves give them, so physics surrounds what the page draws.
+          if (acc.type !== 'VEC3') continue
+          if (!derived.has(posIdx)) derived.set(posIdx, positionBounds(where, doc, read, posIdx))
+          const bounds = derived.get(posIdx)
+          if (bounds === undefined) continue
+          bounded = { ...acc, min: bounds.min, max: bounds.max, normalized: false }
+        }
+        const weights = node.weights ?? meshes[node.mesh].weights
+        if (acc.type === 'VEC3' && Array.isArray(weights) && Array.isArray(prim.targets) && prim.targets.some((target: Readonly<Record<string, number>>, k: number) => target?.POSITION !== undefined && typeof weights[k] === 'number' && weights[k] !== 0)) {
+          const key = JSON.stringify(weights)
+          let byWeights = morphed.get(prim)
+          if (byWeights === undefined) morphed.set(prim, (byWeights = new Map()))
+          if (!byWeights.has(key)) byWeights.set(key, positionBounds(where, doc, read, posIdx, prim.targets, weights, byWeights.size > 0))
+          const bounds = byWeights.get(key)
+          if (bounds !== undefined) bounded = { ...acc, min: bounds.min, max: bounds.max, normalized: false }
         }
         const skinned = skins !== undefined && prim.attributes?.JOINTS_0 !== undefined && prim.attributes?.WEIGHTS_0 !== undefined
-        for (const m of skinned ? skins : [world]) grow(m, acc)
+        for (const m of skinned ? skins : [world]) grow(m, bounded)
       }
     }
   }

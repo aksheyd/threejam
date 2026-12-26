@@ -149,7 +149,7 @@ type Runner = (seed: number | undefined, cancel?: AbortSignal) => Promise<Run>
 // Reads and bundles a game and its driver once, for runs that differ only in their seed, each in a sandbox of its own.
 async function loadGame(dir: string, options: RunOptions & { readonly outcome?: boolean }): Promise<Runner> {
   const files = gameFiles(dir)
-  const models = modelsIn(files.folder, files.assets)
+  const models = modelsIn(files.folder, files.assets, true)
   const driver = options.driver === undefined ? undefined : driverFile(options.driver)
   const seconds = timeLimit(options.timeout)
   const { code, map } = await bundle(files, driver, seconds)

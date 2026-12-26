@@ -302,7 +302,7 @@ test('another page on this machine, or a file, can neither end a run nor run scr
     await until('the attacking page to post /quit', () => reports.includes('posted'))
     assert.equal(quits, 0, 'a page on another port ended the session')
     await until('the attacking page to frame the SVG', () => reports.includes('framed'))
-    await tab.goto(pathToFileURL(file).href)
+    await openPage(tab, pathToFileURL(file).href)
     await until('the file to post /quit', () => reports.includes('file-posted'))
     assert.equal(quits, 0, 'a file ended the session')
     const session = await tab.createCDPSession()

@@ -320,7 +320,9 @@ async function playPage(page: PageModules & { assets: unknown; config: unknown; 
     },
     changed: () => fit(),
   })
+  let ratio = devicePixelRatio
   const fit = () => {
+    ratio = devicePixelRatio
     const room = touch.room(innerWidth, innerHeight)
     const scale = Math.min((innerWidth - room.left - room.right) / 800, (innerHeight - room.top - room.bottom) / 600)
     canvas.style.inset = `${room.top}px ${room.right}px ${room.bottom}px ${room.left}px`
@@ -470,6 +472,8 @@ async function playPage(page: PageModules & { assets: unknown; config: unknown; 
       const eye = current().eye()
       for (; heard < sounds.length; heard++) speaker?.play(sounds[heard], eye)
       touch.show(current().keysRead)
+      // Moving the window to another display can change the pixel ratio without resizing it.
+      if (devicePixelRatio !== ratio) fit()
       draw()
     } catch (error) {
       fail(error)

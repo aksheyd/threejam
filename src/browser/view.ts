@@ -1,7 +1,7 @@
 import * as THREE from 'three'
 import { FONT_ADVANCE, FONT_ROWS, glyph } from '../font.ts'
 import type { Drawable, Entities, EntitiesOf, Eye, Fog, Game, Light, ReadonlyDeep, Shape, World } from '../types.ts'
-import { cloneModel, type LoadedModel } from './models.ts'
+import { cloneModel, isModelObject, type LoadedModel } from './models.ts'
 
 // Flat shapes and text show their color as it is, with a MeshBasicMaterial, and lights shade solids, with a MeshStandardMaterial.
 export type EntityMesh = THREE.Mesh<THREE.BufferGeometry, THREE.MeshBasicMaterial | THREE.MeshStandardMaterial>
@@ -74,6 +74,7 @@ interface Label {
   readonly text: string
   readonly texture: THREE.CanvasTexture
   readonly columns: number
+  readonly geometry: THREE.BufferGeometry | undefined
 }
 
 interface ModelInstance {
@@ -96,6 +97,7 @@ export class View {
   readonly #orthographic = new THREE.OrthographicCamera(-2, 2, 1.5, -1.5, -1000, 1000)
   readonly #perspective = new THREE.PerspectiveCamera(60, 4 / 3, 0.05, 1000)
   readonly #materials = new WeakMap<EntityMesh, Materials>()
+  readonly #modelOpacity = new WeakMap<THREE.Material, { readonly opacity: number; readonly transparent: boolean }>()
   #lights: THREE.Light[] = []
   #kinds = ''
   readonly #objects = new Map<string, EntityMesh>()
@@ -158,9 +160,12 @@ export class View {
     this.#renderer.render(this.#scene, camera)
     if (this.#hud.children.length === 0) return
     this.#renderer.autoClear = false
-    this.#renderer.clearDepth()
-    this.#renderer.render(this.#hud, this.#hudCamera)
-    this.#renderer.autoClear = true
+    try {
+      this.#renderer.clearDepth()
+      this.#renderer.render(this.#hud, this.#hudCamera)
+    } finally {
+      this.#renderer.autoClear = true
+    }
   }
 
   #aim(eye: Eye): ViewCamera {
@@ -260,7 +265,7 @@ export class View {
         const width = (label.columns * height) / FONT_ROWS
         // From x to the middle of the letters, which align sets.
         const shift = drawable.align === 'left' ? width / 2 : drawable.align === 'right' ? -width / 2 : 0
-        mesh.geometry = GEOMETRY.square.geometry
+        mesh.geometry = label.geometry ?? GEOMETRY.square.geometry
         mesh.scale.set(width, height, 1)
         material.depthTest = solids
         const view = drawable.hud ? { x: 0, y: 0, zoom: 1 } : eye
@@ -291,14 +296,29 @@ export class View {
       return
     }
     if (inst === undefined || inst.modelName !== drawable.model) {
-      if (inst !== undefined) inst.root.parent?.remove(inst.root)
+      if (inst !== undefined) {
+        inst.root.parent?.remove(inst.root)
+        // Geometry and textures belong to the loaded model and are shared by its instances.
+        inst.mixer.stopAllAction()
+        inst.mixer.uncacheRoot(inst.root)
+        const materials = new Set<THREE.Material>()
+        const skeletons = new Set<THREE.Skeleton>()
+        inst.root.traverse((obj) => {
+          if (isModelObject(obj)) {
+            for (const material of Array.isArray(obj.material) ? obj.material : [obj.material]) if (material) materials.add(material)
+          }
+          if (obj instanceof THREE.SkinnedMesh) skeletons.add(obj.skeleton)
+        })
+        for (const material of materials) material.dispose()
+        for (const skeleton of skeletons) skeleton.dispose()
+      }
       const loaded = this.#models.get(drawable.model)
       if (loaded === undefined) throw new Error(`the page has no model ${drawable.model}; save a file of that name next to game.ts`)
       const root = cloneModel(loaded)
       root.name = drawable.name
       // Clone materials per instance so tint and opacity changes stay isolated.
       root.traverse((obj) => {
-        if (obj instanceof THREE.Mesh) {
+        if (isModelObject(obj)) {
           if (Array.isArray(obj.material)) obj.material = obj.material.map((m) => m.clone())
           else if (obj.material) obj.material = obj.material.clone()
         }
@@ -321,8 +341,8 @@ export class View {
     inst.opacity = drawable.opacity
     const tintColor = tintChanged ? new THREE.Color(drawable.color) : undefined
     inst.root.traverse((obj) => {
-      if (!(obj instanceof THREE.Mesh)) return
-      obj.castShadow = !drawable.hud && drawable.castShadow && drawable.opacity === 1
+      if (!isModelObject(obj)) return
+      obj.castShadow = obj instanceof THREE.Mesh && !drawable.hud && drawable.castShadow && drawable.opacity === 1
       obj.receiveShadow = !drawable.hud && drawable.receiveShadow
       obj.renderOrder = renderOrder
       if (!tintChanged && !opacityChanged) return
@@ -330,8 +350,13 @@ export class View {
       for (const mat of mats) {
         if (!mat) continue
         if (opacityChanged) {
-          mat.transparent = drawable.opacity < 1
-          mat.opacity = drawable.opacity
+          let base = this.#modelOpacity.get(mat)
+          if (base === undefined) {
+            base = { opacity: mat.opacity, transparent: mat.transparent }
+            this.#modelOpacity.set(mat, base)
+          }
+          mat.transparent = base.transparent || drawable.opacity < 1
+          mat.opacity = base.opacity * drawable.opacity
           mat.needsUpdate = true
         }
         if (tintColor !== undefined && 'color' in mat && mat.color instanceof THREE.Color) {
@@ -402,15 +427,21 @@ export class View {
     const cached = this.#labels.get(name)
     if (cached?.text === text) return cached
     const columns = text.length * FONT_ADVANCE - 1
+    const limit = this.#renderer.capabilities.maxTextureSize
+    // A label wider than a texture can be goes into rows of one texture, which its own geometry puts side by side; rows of at most 1024 pixels keep the font's pixels in place.
+    const tile = columns <= limit ? columns : Math.max(1, Math.floor(Math.min(limit, 1024) / FONT_ADVANCE)) * FONT_ADVANCE
+    const rows = Math.ceil(columns / tile)
     const canvas = document.createElement('canvas')
-    canvas.width = columns
-    canvas.height = FONT_ROWS
+    canvas.width = tile
+    canvas.height = rows * FONT_ROWS
     const context = canvas.getContext('2d')
     if (!context) throw new Error('this browser has no 2D canvas for text')
     context.fillStyle = '#ffffff'
     for (const [index, char] of [...text].entries()) {
+      const part = Math.floor((index * FONT_ADVANCE) / tile)
+      const left = index * FONT_ADVANCE - part * tile
       for (const [row, pixels] of (glyph(char) ?? []).entries()) {
-        for (const [column, pixel] of [...pixels].entries()) if (pixel === '#') context.fillRect(index * FONT_ADVANCE + column, row, 1, 1)
+        for (const [column, pixel] of [...pixels].entries()) if (pixel === '#') context.fillRect(left + column, part * FONT_ROWS + row, 1, 1)
       }
     }
     const texture = new THREE.CanvasTexture(canvas)
@@ -419,10 +450,40 @@ export class View {
     texture.generateMipmaps = false
     texture.colorSpace = THREE.SRGBColorSpace
     cached?.texture.dispose()
-    const label = { text, texture, columns }
+    cached?.geometry?.dispose()
+    const geometry = rows === 1 ? undefined : tiledLabel(columns, tile, rows)
+    const label = { text, texture, columns, geometry }
     this.#labels.set(name, label)
     return label
   }
+}
+
+function tiledLabel(columns: number, tile: number, rows: number): THREE.BufferGeometry {
+  const positions: number[] = []
+  const uvs: number[] = []
+  const indices: number[] = []
+  // Small quads keep the font's pixels in place; one quad thousands of units wide shifts them.
+  const piece = Math.min(tile, 1024)
+  for (let start = 0; start < columns; ) {
+    const part = Math.floor(start / tile)
+    const end = Math.min(columns, start + piece, (part + 1) * tile)
+    const left = start / columns - 0.5
+    const right = end / columns - 0.5
+    const u0 = (start - part * tile) / tile
+    const u1 = (end - part * tile) / tile
+    const top = 1 - part / rows
+    const bottom = 1 - (part + 1) / rows
+    positions.push(left, 0.5, 0, left, -0.5, 0, right, -0.5, 0, right, 0.5, 0)
+    uvs.push(u0, top, u0, bottom, u1, bottom, u1, top)
+    const at = positions.length / 3 - 4
+    indices.push(at, at + 1, at + 2, at, at + 2, at + 3)
+    start = end
+  }
+  const geometry = new THREE.BufferGeometry()
+  geometry.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3))
+  geometry.setAttribute('uv', new THREE.Float32BufferAttribute(uvs, 2))
+  geometry.setIndex(indices)
+  return geometry
 }
 
 function makeFog(fog: Fog, background: string): THREE.Fog | THREE.FogExp2 {

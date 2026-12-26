@@ -1,9 +1,9 @@
 import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import type { Browser } from 'puppeteer-core'
-import { findChrome, removeProfile } from '../src/serve.ts'
-import { launchChrome } from '../src/shot.ts'
+import type { Browser, Page } from 'puppeteer-core'
+import { findChrome, removeProfile, buildPage, serve } from '../src/serve.ts'
+import { launchChrome, openPage } from '../src/shot.ts'
 
 export const CHROME = findChrome()
 
@@ -41,5 +41,30 @@ function remove(temp: string, profile: string): void {
   } catch (error) {
     // On Windows, Chrome's helpers can hold a file a moment after Chrome exits, and the OS removes it later.
     if (process.platform !== 'win32') throw error
+  }
+}
+
+// Opens a game's page in Chrome for one test, and closes Chrome, the server, and the page however the test ends.
+export async function withGamePage<T>(dir: string, use: (tab: Page) => Promise<T>): Promise<T> {
+  const page = await buildPage({ dir, config: { mode: 'shot' } })
+  let server: Awaited<ReturnType<typeof serve>> | undefined
+  let chrome: TestChrome | undefined
+  try {
+    server = await serve({ page })
+    chrome = await testChrome()
+    const tab = await chrome.browser.newPage()
+    await openPage(tab, server.url)
+    await tab.waitForFunction('window.engine !== undefined', { timeout: 10_000 })
+    return await use(tab)
+  } finally {
+    try {
+      await chrome?.close()
+    } finally {
+      try {
+        await server?.close()
+      } finally {
+        await page.dispose()
+      }
+    }
   }
 }

@@ -11,26 +11,9 @@ export interface LoadedModel {
   clipsFor(root: THREE.Object3D): readonly THREE.AnimationClip[]
 }
 
-type GlbDoc = Omit<ParsedGlb['json'], 'materials' | 'meshes' | 'nodes' | 'skins' | 'animations'> & {
+type GlbDoc = Omit<GlbDocument, 'materials' | 'meshes'> & {
   readonly materials?: readonly GlbMaterial[]
   readonly meshes?: readonly { readonly name?: string; readonly primitives?: readonly GlbPrimitive[]; readonly weights?: readonly number[] }[]
-  readonly nodes?: readonly {
-    readonly name?: string
-    readonly mesh?: number
-    readonly skin?: number
-    readonly children?: readonly number[]
-    readonly matrix?: readonly number[]
-    readonly translation?: readonly number[]
-    readonly rotation?: readonly number[]
-    readonly scale?: readonly number[]
-    readonly weights?: readonly number[]
-  }[]
-  readonly skins?: readonly { readonly joints?: readonly number[]; readonly inverseBindMatrices?: number; readonly skeleton?: number }[]
-  readonly animations?: readonly {
-    readonly name?: string
-    readonly samplers?: readonly { readonly input?: number; readonly output?: number; readonly interpolation?: string }[]
-    readonly channels?: readonly { readonly sampler?: number; readonly target?: { readonly node?: number; readonly path?: string } }[]
-  }[]
 }
 
 interface GlbTextureRef {
@@ -186,6 +169,7 @@ async function buildThreeModel(parsed: ParsedGlb): Promise<LoadedModel> {
     return material
   })
   const defaultMaterial = new THREE.MeshStandardMaterial({ color: '#ffffff', roughness: 0.75 })
+  const vertexColored = new Map<THREE.Material, THREE.Material>()
 
   // Build nodes as Three Object3D / Bone / Group.
   const rawNodes = doc.nodes ?? []
@@ -235,6 +219,9 @@ async function buildThreeModel(parsed: ParsedGlb): Promise<LoadedModel> {
   }
 
   // Attach meshes to nodes; skinned meshes go to the scene root, since glTF ignores their node's transform.
+  const geometries = new Map<GlbPrimitive, THREE.BufferGeometry>()
+  const lineMaterials = new Map<THREE.Material, THREE.LineBasicMaterial>()
+  const pointMaterials = new Map<THREE.Material, THREE.PointsMaterial>()
   for (const [i, n] of rawNodes.entries()) {
     if (n.mesh === undefined) continue
     if (n.skin !== undefined && nodeObjects[i].parent === null) continue
@@ -243,8 +230,21 @@ async function buildThreeModel(parsed: ParsedGlb): Promise<LoadedModel> {
     const skeleton = n.skin !== undefined ? skeletons[n.skin] : undefined
     const weights = n.weights ?? meshDef.weights
     for (const [k, prim] of meshDef.primitives.entries()) {
-      const geometry = buildGeometry(doc, view, prim)
-      const material = prim.material !== undefined ? (materials[prim.material] ?? defaultMaterial) : defaultMaterial
+      let geometry = geometries.get(prim)
+      if (geometry === undefined) {
+        geometry = buildGeometry(doc, view, prim)
+        geometries.set(prim, geometry)
+      }
+      let material = prim.material !== undefined ? (materials[prim.material] ?? defaultMaterial) : defaultMaterial
+      if (geometry.hasAttribute('color')) {
+        let colored = vertexColored.get(material)
+        if (colored === undefined) {
+          colored = material.clone()
+          colored.vertexColors = true
+          vertexColored.set(material, colored)
+        }
+        material = colored
+      }
       let mesh: THREE.Mesh
       if (skeleton && prim.attributes?.JOINTS_0 !== undefined && prim.attributes?.WEIGHTS_0 !== undefined) {
         const skinned = new THREE.SkinnedMesh(geometry, material)
@@ -252,16 +252,40 @@ async function buildThreeModel(parsed: ParsedGlb): Promise<LoadedModel> {
         skinned.bind(skeleton, new THREE.Matrix4())
         scene.add(skinned)
         mesh = skinned
+      } else if (prim.mode !== undefined && prim.mode <= 3) {
+        const source = material as THREE.MeshBasicMaterial | THREE.MeshStandardMaterial
+        const options = {
+          color: source.color,
+          map: source.map,
+          opacity: source.opacity,
+          transparent: source.transparent,
+          alphaTest: source.alphaTest,
+          vertexColors: source.vertexColors,
+        }
+        let object: THREE.Line | THREE.Points
+        if (prim.mode === 0) {
+          let points = pointMaterials.get(material)
+          if (points === undefined) {
+            points = new THREE.PointsMaterial({ ...options, size: 1, sizeAttenuation: false })
+            pointMaterials.set(material, points)
+          }
+          object = new THREE.Points(geometry, points)
+        } else {
+          let line = lineMaterials.get(material)
+          if (line === undefined) {
+            line = new THREE.LineBasicMaterial(options)
+            lineMaterials.set(material, line)
+          }
+          object = prim.mode === 1 ? new THREE.LineSegments(geometry, line) : prim.mode === 2 ? new THREE.LineLoop(geometry, line) : new THREE.Line(geometry, line)
+        }
+        nodeObjects[i].add(object)
+        setPrimitive(object, i, k, weights)
+        continue
       } else {
         mesh = new THREE.Mesh(geometry, material)
         nodeObjects[i].add(mesh)
       }
-      mesh.userData[NODE] = i
-      mesh.userData[PRIM] = k
-      const influences = mesh.morphTargetInfluences
-      if (influences !== undefined && Array.isArray(weights)) {
-        for (let w = 0; w < influences.length; w++) influences[w] = typeof weights[w] === 'number' ? weights[w] : 0
-      }
+      setPrimitive(mesh, i, k, weights)
     }
   }
   scene.updateMatrixWorld(true)
@@ -312,6 +336,19 @@ async function buildThreeModel(parsed: ParsedGlb): Promise<LoadedModel> {
   })
 
   return { scene, animations, info: parsed.info, clipsFor: (root) => clipsFor(animations, root) }
+}
+
+function setPrimitive(object: THREE.Mesh | THREE.Line | THREE.Points, node: number, prim: number, weights: readonly number[] | undefined): void {
+  object.userData[NODE] = node
+  object.userData[PRIM] = prim
+  const influences = object.morphTargetInfluences
+  if (influences !== undefined && Array.isArray(weights)) {
+    for (let w = 0; w < influences.length; w++) influences[w] = typeof weights[w] === 'number' ? weights[w] : 0
+  }
+}
+
+export function isModelObject(obj: THREE.Object3D): obj is THREE.Mesh | THREE.Line | THREE.Points {
+  return obj instanceof THREE.Mesh || obj instanceof THREE.Line || obj instanceof THREE.Points
 }
 
 const NODE = 'threejamNode'
@@ -475,6 +512,19 @@ function buildGeometry(doc: GlbDoc, view: DataView, prim: GlbPrimitive): THREE.B
     const idx = readIndexAccessor(doc, view, prim.indices, geometry.getAttribute('position')?.count ?? 0)
     if (idx) geometry.setIndex(new THREE.BufferAttribute(idx, 1))
   }
+  if (prim.mode === 5 || prim.mode === 6) {
+    const index = geometry.getIndex()
+    const count = index?.count ?? geometry.getAttribute('position')?.count ?? 0
+    const at = (i: number): number => (index === null ? i : index.getX(i))
+    const triangles = new Uint32Array(Math.max(0, count - 2) * 3)
+    for (let i = 0; i + 2 < count; i++) {
+      const odd = prim.mode === 5 && i % 2 === 1
+      triangles[i * 3] = prim.mode === 6 ? at(0) : at(odd ? i + 1 : i)
+      triangles[i * 3 + 1] = at(odd ? i : i + 1)
+      triangles[i * 3 + 2] = at(i + 2)
+    }
+    geometry.setIndex(new THREE.BufferAttribute(triangles, 1))
+  }
   if (!geometry.getAttribute('normal')) geometry.computeVertexNormals()
   const targets = prim.targets ?? []
   if (targets.length > 0) {
@@ -517,6 +567,11 @@ export function cloneModel(model: LoadedModel): THREE.Group {
   for (let i = 0; i < copy.length; i++) {
     const obj = copy[i]
     const src = original[i]
+    // Three.js copies morph targets only for meshes.
+    if ((obj instanceof THREE.Line || obj instanceof THREE.Points) && (src instanceof THREE.Line || src instanceof THREE.Points) && src.morphTargetInfluences !== undefined) {
+      obj.morphTargetInfluences = src.morphTargetInfluences.slice()
+      obj.morphTargetDictionary = { ...src.morphTargetDictionary }
+    }
     if (obj instanceof THREE.SkinnedMesh && src instanceof THREE.SkinnedMesh && src.skeleton) {
       const bones = src.skeleton.bones.map((b) => {
         const m = mapped.get(b)

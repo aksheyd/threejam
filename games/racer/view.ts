@@ -5,7 +5,6 @@ import type game from './game.ts'
 import { KINDS, LANES, LENGTHS, RACER, ROAD_EDGE, TRAFFIC_WIDTH } from './road.ts'
 
 type Three = ViewSetup['THREE']
-type Racer = ViewFrame<typeof game>['world']
 type Kind = (typeof KINDS)[number]
 type Triple = readonly [number, number, number]
 

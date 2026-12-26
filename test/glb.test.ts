@@ -213,10 +213,10 @@ test('sparse accessors decode, quantized bounds scale, skinned bounds follow joi
   assert.deepEqual(parseGlb('q.glb', quant).info.bounds.max, { x: 1, y: 1, z: 0 })
 
   // A skinned mesh whose node is moved far away but whose joint stays put.
-  const sbin = new Uint8Array(36 + 12 + 12)
+  const sbin = new Uint8Array(36 + 12 + 48)
   sbin.set(f32([0, 0, 0, 1, 0, 0, 0, 1, 0]), 0)
   sbin.set(new Uint8Array(12), 36)
-  sbin.set(f32([1, 1, 1]), 48)
+  sbin.set(f32([1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0]), 48)
   const skinned = meshGlb(
     {
       scene: 0,
@@ -225,12 +225,12 @@ test('sparse accessors decode, quantized bounds scale, skinned bounds follow joi
       bufferViews: [
         { buffer: 0, byteOffset: 0, byteLength: 36 },
         { buffer: 0, byteOffset: 36, byteLength: 12 },
-        { buffer: 0, byteOffset: 48, byteLength: 12 },
+        { buffer: 0, byteOffset: 48, byteLength: 48 },
       ],
       accessors: [
         { bufferView: 0, componentType: 5126, count: 3, type: 'VEC3', min: [0, 0, 0], max: [1, 1, 0] },
         { bufferView: 1, componentType: 5121, count: 3, type: 'VEC4' },
-        { bufferView: 2, componentType: 5126, count: 3, type: 'SCALAR' },
+        { bufferView: 2, componentType: 5126, count: 3, type: 'VEC4' },
       ],
       meshes: [{ primitives: [{ attributes: { POSITION: 0, JOINTS_0: 1, WEIGHTS_0: 2 } }] }],
       nodes: [{ mesh: 0, skin: 0, translation: [10, 10, 10] }, { translation: [0, 2, 0] }],
@@ -269,13 +269,15 @@ test('a game spread into a variant keeps the folder of the file that defined it'
   assert.deepEqual(nodeSimulate(variant, { ticks: 60 }).snapshots[0].entities, (await runGame(dir, { ticks: 60 })).snapshots[0].entities)
 })
 
-test('a broken GLB in the folder fails Node simulate as it fails sim', () => {
+test('a broken GLB in the folder fails Node simulate as it fails sim', async () => {
   const hero = readFileSync(join(ROOT, 'games', 'skyhop', 'hero.glb'))
   const dir = tempDir({ 'hero.glb': hero.subarray(0, hero.byteLength - 20) })
   const game = defineGame({ entities: { hero: { model: 'hero.glb', rigidbody: 'dynamic' as const, collider: 'box' as const } }, update() {} })
   assert.throws(() => checkAssets(dir), /truncated/)
   assert.throws(() => nodeSimulate(game, { ticks: 1, folder: dir }), /truncated/)
   assert.throws(() => new NodeSession(game, { folder: dir }), /truncated/)
+  writeFileSync(join(dir, 'game.ts'), "import { defineGame } from 'threejam'\nexport default defineGame({ entities: {}, update() {} })\n")
+  await assert.rejects(runGame(dir, { ticks: 1 }), /truncated/)
 })
 
 test('accessors without a bufferView are capped, and accessors need known componentType, count, and type', () => {
@@ -339,4 +341,117 @@ test('skins, nodes, and indices that name what the file lacks are refused', () =
   assert.throws(() => parseGlb('m.glb', model({ samplers: [3] })), /invalid sampler 0/)
   assert.throws(() => parseGlb('m.glb', model({ animations: [{ samplers: [null], channels: [] }] })), /animation 0 has an invalid sampler 0/)
   assert.throws(() => parseGlb('m.glb', model({ animations: [{ samplers: [{}], channels: [null] }] })), /animation 0 has an invalid channel 0/)
+})
+
+test('GLB models refuse malformed node transforms and mesh attributes', () => {
+  const bin = f32([0, 0, 0, 1, 0, 0, 0, 1, 0])
+  const model = (node: Record<string, unknown> = {}, primitive: Record<string, unknown> = {}) =>
+    meshGlb(
+      {
+        buffers: [{ byteLength: bin.byteLength }],
+        bufferViews: [{ buffer: 0, byteLength: bin.byteLength }],
+        accessors: [
+          { bufferView: 0, componentType: 5126, count: 3, type: 'VEC3' },
+          { bufferView: 0, componentType: 5126, count: 2, type: 'VEC3' },
+          { bufferView: 0, componentType: 5126, count: 3, type: 'VEC2' },
+        ],
+        meshes: [{ primitives: [{ attributes: { POSITION: 0 }, ...primitive }] }],
+        nodes: [{ mesh: 0, ...node }],
+      },
+      bin,
+    )
+  assert.deepEqual(parseGlb('ok.glb', model({ translation: [2, 0, 0] })).info.bounds.min, { x: 2, y: 0, z: 0 })
+  for (const [field, value] of [['matrix', [1, 0]], ['translation', [1, '2', 3]], ['rotation', null], ['scale', 2]] as const) {
+    assert.throws(() => parseGlb('bad.glb', model({ [field]: value })), new RegExp(`node 0 has an invalid ${field}`))
+  }
+  assert.throws(() => parseGlb('bad.glb', model({}, { attributes: { POSITION: 0, NORMAL: 2 } })), /NORMAL of type VEC2/)
+  assert.throws(() => parseGlb('bad.glb', model({}, { attributes: { POSITION: 0, NORMAL: 1 } })), /2 values for NORMAL and 3 positions/)
+  assert.throws(() => parseGlb('bad.glb', model({}, { mode: 7 })), /invalid primitive mode/)
+  assert.doesNotThrow(() => parseGlb('ok.glb', model({}, { mode: 5, attributes: { POSITION: 0, TEXCOORD_0: 2 } })))
+})
+
+test('a reconstructed game whose callbacks come from different folders needs an explicit folder for its models', async () => {
+  const dirs = ['first', 'second'].map((name) => tempDir({ 'hero.glb': readFileSync(join(ROOT, 'games', 'skyhop', 'hero.glb')), ...(name === 'second' ? { 'extra.svg': '<svg/>' } : {}) }))
+  const shared = () => {}
+  const entities = { hero: { model: 'hero.glb', rigidbody: 'static' as const, collider: 'box' as const } }
+  // Each module defines its game with the callback this test hands over.
+  const holder = Symbol.for('threejam.test.shared-update')
+  Reflect.set(globalThis, holder, shared)
+  try {
+    const games: Array<Parameters<typeof nodeSimulate>[0]> = []
+    for (const dir of dirs) {
+      writeFileSync(
+        join(dir, 'game.ts'),
+        `import { defineGame } from ${JSON.stringify(pathToFileURL(join(ROOT, 'src', 'node.ts')).href)}\nexport default defineGame({ entities: ${JSON.stringify(entities)}, update: Reflect.get(globalThis, Symbol.for('threejam.test.shared-update')) })\n`,
+      )
+      const game = Reflect.get(await import(pathToFileURL(join(dir, 'game.ts')).href), 'default') as Parameters<typeof nodeSimulate>[0]
+      games.push(game)
+      if (games.length === 1) assert.doesNotThrow(() => nodeSimulate({ entities, update: shared }, { ticks: 1 }))
+    }
+    assert.throws(() => nodeSimulate({ entities, update: shared }, { ticks: 1 }), /different folders/)
+    for (const game of games) assert.doesNotThrow(() => nodeSimulate(game, { ticks: 1 }))
+    assert.doesNotThrow(() => nodeSimulate({ entities, update: shared }, { ticks: 1, folder: dirs[1] }))
+    const image = { pic: { w: 1, h: 1, image: 'missing.svg' } }
+    assert.throws(() => nodeSimulate({ entities: image, update: shared }, { ticks: 1 }), /different folders/)
+    assert.throws(() => nodeSimulate({ entities: image, update: shared }, { ticks: 1, models: {} }), /different folders/)
+    assert.throws(() => nodeSimulate({ entities: image, update: shared }, { ticks: 1, folder: dirs[0] }), /missing\.svg/)
+    assert.doesNotThrow(() => nodeSimulate({ entities: { a: { x: 0 } }, update: shared }, { ticks: 1, models: {}, assets: [] }))
+    const plain = nodeSimulate({
+      entities: { a: { x: 0, w: 1, h: 1, image: 'dot' } },
+      sprites: { dot: { rows: ['#'] } },
+      start(_world, ctx) {
+        ctx.play('coin')
+      },
+      update: shared,
+    }, { ticks: 1 })
+    assert.equal(plain.sounds.length, 1)
+    assert.throws(() => nodeSimulate({ entities: { a: { x: 0 } }, start(_world, ctx) { ctx.play('hit.wav') }, update: shared }, { ticks: 1 }), /different folders/)
+    assert.throws(() => nodeSimulate({ entities: { a: { x: 0 } }, start(_world, ctx) { ctx.modelInfo('hero.glb') }, update: shared }, { ticks: 1 }), /different folders/)
+    assert.doesNotThrow(() => nodeSimulate({ entities, update: shared }, { ticks: 1, models: { 'hero.glb': modelInfoOf('hero.glb', readFileSync(join(dirs[0], 'hero.glb'))) } }))
+    rmSync(join(dirs[1], 'extra.svg'))
+    assert.doesNotThrow(() => nodeSimulate({ entities, update: shared }, { ticks: 1 }))
+    for (const dir of dirs) rmSync(join(dir, 'hero.glb'))
+    assert.doesNotThrow(() => nodeSimulate({ entities: { a: { x: 0 } }, update: shared }, { ticks: 1 }))
+    assert.throws(() => nodeSimulate({ entities: image, update: shared }, { ticks: 1 }), /no image "missing\.svg"/)
+  } finally {
+    Reflect.deleteProperty(globalThis, holder)
+  }
+})
+
+test('morphed bounds are exact for nodes with different weights on a large mesh', () => {
+  const count = 300
+  const positions: number[] = []
+  const deltas: number[] = []
+  for (let i = 0; i < count; i++) {
+    positions.push(i % 10, 0, 0)
+    deltas.push(i === count - 1 ? 20 : i % 3, i === 150 ? -4 : 0, 0)
+  }
+  const bin = f32([...positions, ...deltas])
+  const weights = [1, -2, 0.5, 3]
+  const nodes = weights.map((weight) => ({ mesh: 0, weights: [weight] }))
+  const model = meshGlb(
+    {
+      buffers: [{ byteLength: bin.byteLength }],
+      bufferViews: [{ buffer: 0, byteLength: bin.byteLength }],
+      accessors: [
+        { bufferView: 0, componentType: 5126, count, type: 'VEC3' },
+        { bufferView: 0, byteOffset: count * 12, componentType: 5126, count, type: 'VEC3' },
+      ],
+      meshes: [{ primitives: [{ attributes: { POSITION: 0 }, targets: [{ POSITION: 1 }] }] }],
+      nodes,
+      scenes: [{ nodes: nodes.map((_, i) => i) }],
+    },
+    bin,
+  )
+  const xs: number[] = []
+  const ys: number[] = []
+  for (const weight of weights) {
+    for (let i = 0; i < count; i++) {
+      xs.push(positions[i * 3] + weight * deltas[i * 3])
+      ys.push(positions[i * 3 + 1] + weight * deltas[i * 3 + 1])
+    }
+  }
+  const { bounds } = modelInfoOf('morph.glb', model)
+  assert.deepEqual(bounds.min, { x: Math.min(...xs), y: Math.min(...ys), z: 0 })
+  assert.deepEqual(bounds.max, { x: Math.max(...xs), y: Math.max(...ys), z: 0 })
 })

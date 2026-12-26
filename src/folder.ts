@@ -11,11 +11,26 @@ export function assetsIn(folder: string): string[] {
   return files.map((entry) => entry.name).sort()
 }
 
-// Parses GLB metadata for every model file in the game's folder; invalid files are skipped here so checkAssets reports them clearly.
-export function modelsIn(folder: string, assets: readonly string[]): Models {
+// Parses GLB metadata for every model file in the game's folder; with strict, a broken model fails as check reports it.
+export function modelsIn(folder: string, assets: readonly string[], strict = false): Models {
   const out: Record<string, ModelInfo> = {}
+  const problems: string[] = []
   for (const name of assets) {
     if (!isModelFile(name)) continue
+    if (strict) {
+      let bytes: Buffer
+      try {
+        bytes = readFileSync(join(folder, name))
+      } catch (error) {
+        throw new IoError(`couldn't read model ${show(name)} in the game's folder: ${error instanceof Error ? error.message : String(error)}`)
+      }
+      try {
+        out[name] = modelInfoOf(name, bytes)
+      } catch (error) {
+        problems.push(error instanceof Error ? error.message : String(error))
+      }
+      continue
+    }
     try {
       const bytes = readFileSync(join(folder, name))
       out[name] = modelInfoOf(name, bytes)
@@ -23,6 +38,7 @@ export function modelsIn(folder: string, assets: readonly string[]): Models {
       // Invalid or unreadable GLB files are reported by checkAssets.
     }
   }
+  if (problems.length > 0) throw new GameError(problems.join('; '))
   return Object.freeze(out)
 }
 
