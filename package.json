@@ -1,6 +1,6 @@
 {
   "name": "threejam",
-  "version": "0.0.7",
+  "version": "0.0.8",
   "private": true,
   "description": "A Three.js engine for 2D and 3D games where coding agents prove what their games do: exact, repeatable runs, state from sim, frames from shot, as a CLI and MCP tools",
   "license": "MIT",
