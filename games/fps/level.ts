@@ -1,7 +1,7 @@
 export const HALF_X = 16
 export const HALF_Z = 18
 
-export type Block = {
+type Block = {
   x: number
   z: number
   w: number

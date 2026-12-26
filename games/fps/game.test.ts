@@ -2,8 +2,8 @@ import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { Session, type Controls, type EntitiesOf, type Key, type Point3, type World } from 'threejam'
 import autopilot from './autopilot.ts'
-import game, { TOTAL_ENEMIES, WAVES, WEAPONS, type WeaponId } from './game.ts'
-import { BLOCKS, HALF_X, blocked } from './level.ts'
+import game, { TOTAL_ENEMIES, WAVES, WEAPON_IDS, WEAPONS, type WeaponId } from './game.ts'
+import { BLOCKS, HALF_X, blocked, wrap } from './level.ts'
 import { CONNECTIONS, LIMBS, type EnemyKind } from './ragdoll.ts'
 
 type FPS = World<EntitiesOf<typeof game>>
@@ -67,9 +67,7 @@ function aim(h: Harness, target: Point3): void {
   const dx = target.x - c.x, dy = target.y - c.y, dz = target.z - c.z
   const yaw = Math.atan2(-dx, -dz)
   const pitch = Math.atan2(dy, Math.sqrt(dx * dx + dz * dz))
-  let delta = yaw - c.yaw
-  while (delta > Math.PI) delta -= 2 * Math.PI
-  while (delta < -Math.PI) delta += 2 * Math.PI
+  const delta = wrap(yaw - c.yaw)
   h.s.step({ keys: [], pointerDelta: { x: -delta / h.w.player.sensitivity, y: (pitch - c.pitch) / h.w.player.sensitivity } })
 }
 
@@ -127,7 +125,7 @@ test('mouse-look turns the camera, clamps pitch, and changes forward movement', 
 
 const keys: Record<WeaponId, Key> = { pistol: '1', rifle: '2', shotgun: '3' }
 
-for (const id of ['pistol', 'rifle', 'shotgun'] as const) {
+for (const id of WEAPON_IDS) {
   test(`${id} fires with its own damage, ammunition, effects, and sound`, () => {
     const h = harness()
     h.edit((w) => placeEnemy(w, 0, 0, 10))
@@ -137,7 +135,7 @@ for (const id of ['pistol', 'rifle', 'shotgun'] as const) {
     }
     assert.equal(h.w.arsenal.current, id)
     assert.equal(h.w[id].visible, true)
-    for (const other of ['pistol', 'rifle', 'shotgun'] as const) {
+    for (const other of WEAPON_IDS) {
       if (other !== id) assert.equal(h.w[other].visible, false)
     }
     aim(h, { x: 0, y: 1.3, z: 10 })
@@ -362,10 +360,9 @@ function assertFresh(h: Harness): void {
 
 test('the autopilot clears every wave, and victory restarts the whole game', () => {
   const h = harness(false)
-  const drive = autopilot
   const waves = new Set<number>()
   while (h.s.tick < 7200 && h.w.match.state === 'play') {
-    h.s.step(h.s.drive(drive))
+    h.s.step(h.s.drive(autopilot))
     waves.add(h.w.match.wave)
   }
   assert.equal(h.w.match.state, 'won')

@@ -2,7 +2,7 @@ import { defineGame, forward, group, look, oneOf, spawn, worldToScreen, type Con
 import { BLOCKS, HALF_X, HALF_Z, PICKUPS, SPAWNS, START, blocked, clearPath, clamp, distance, flowField, waypoint, wrap, type Flat } from './level.ts'
 import { CONNECTIONS, CORPSE, ENEMIES, ENEMY, JOINTS, LEVEL, LIMBS, PLAYER, RAGDOLLS, jointName, tone, type EnemyKind } from './ragdoll.ts'
 
-export const SENSITIVITY = 1.1
+const SENSITIVITY = 1.1
 export const WEAPON_IDS = ['pistol', 'rifle', 'shotgun'] as const
 export type WeaponId = (typeof WEAPON_IDS)[number]
 
@@ -359,8 +359,6 @@ for (const weapon of [entities.pistol, entities.rifle, entities.shotgun]) {
     part.h = (part.h ?? 1) * k
     part.d = (part.d ?? 1) * k
   }
-}
-for (const weapon of [entities.pistol, entities.rifle, entities.shotgun]) {
   weapon.parts.flash.w *= 0.7
   weapon.parts.flash.h *= 0.7
   weapon.parts.flash.d *= 0.6
@@ -392,28 +390,13 @@ function local(origin: Point3 & { yaw: number; pitch: number }, p: Point3): Poin
 
 function ammo(world: FPS, id: WeaponId = world.arsenal.current): { loaded: number; reserve: number } {
   const a = world.arsenal
-  switch (id) {
-    case 'pistol': return { loaded: a.pistolAmmo, reserve: a.pistolReserve }
-    case 'rifle': return { loaded: a.rifleAmmo, reserve: a.rifleReserve }
-    case 'shotgun': return { loaded: a.shotgunAmmo, reserve: a.shotgunReserve }
-    default: {
-      const never: never = id
-      return never
-    }
-  }
+  return { loaded: a[`${id}Ammo`], reserve: a[`${id}Reserve`] }
 }
 
 function setAmmo(world: FPS, id: WeaponId, loaded: number, reserve: number): void {
   const a = world.arsenal
-  switch (id) {
-    case 'pistol': a.pistolAmmo = loaded; a.pistolReserve = reserve; break
-    case 'rifle': a.rifleAmmo = loaded; a.rifleReserve = reserve; break
-    case 'shotgun': a.shotgunAmmo = loaded; a.shotgunReserve = reserve; break
-    default: {
-      const never: never = id
-      return never
-    }
-  }
+  a[`${id}Ammo`] = loaded
+  a[`${id}Reserve`] = reserve
 }
 
 function notify(world: FPS, text: string, ticks = 120): void {
@@ -835,8 +818,9 @@ function updateWeapons(world: FPS, ctx: Context): void {
   const spec = WEAPONS[a.current]
   const trigger = !m.triggerLock && (spec.auto ? mouse : input.pressed('Mouse'))
   if (trigger && a.cooldown === 0 && a.reload === 0 && a.switching === 0) {
-    if (ammo(world).loaded > 0) fire(world, ctx)
-    else if (ammo(world).reserve > 0) reload(world, ctx)
+    const current = ammo(world)
+    if (current.loaded > 0) fire(world, ctx)
+    else if (current.reserve > 0) reload(world, ctx)
     else {
       a.cooldown = 20
       ctx.play('blip', { volume: 0.2, pitch: 0.4 })
@@ -1108,12 +1092,9 @@ function spawnEnemy(world: FPS, ctx: Context, kind: EnemyKind): boolean {
   e.cooldown = 75; e.windup = 0; e.flash = 0; e.age = 0; e.sees = false
   e.burst = kind === 'heavy' ? 2 : 0
   e.yaw = Math.atan2(-(world.player.x - e.x), -(world.player.z - e.z))
-  e.parts.chest.color = spec.color
-  e.parts.chest.emissive = '#000000'
-  e.parts.armL.color = spec.color
-  e.parts.armR.color = spec.color
-  e.parts.shoulderL.color = spec.color
-  e.parts.shoulderR.color = spec.color
+  const parts = e.parts
+  for (const part of [parts.chest, parts.armL, parts.armR, parts.shoulderL, parts.shoulderR]) part.color = spec.color
+  parts.chest.emissive = '#000000'
   e.parts.shoulderL.w = kind === 'heavy' ? 0.36 : 0.23
   e.parts.shoulderR.w = kind === 'heavy' ? 0.36 : 0.23
   e.parts.gun.visible = kind !== 'rusher'
@@ -1154,19 +1135,18 @@ function updateWaves(world: FPS, ctx: Context): void {
     return
   }
   if (active > 0) return
+  for (const b of world.bolts) b.visible = false
   if (m.wave >= WAVES.length) {
     m.state = 'won'
     m.endTimer = 0
     m.score += Math.ceil(world.player.health) * 5
     world.player.vx = 0; world.player.vz = 0
-    for (const b of world.bolts) b.visible = false
     ctx.play('score', { volume: 0.6 })
   } else {
     m.intermission = 180
     m.score += 250
     world.player.health = Math.min(100, world.player.health + 20)
     supply(world, 1)
-    for (const b of world.bolts) b.visible = false
     notify(world, 'WAVE CLEARED - SUPPLIES RECEIVED', 180)
     ctx.play('score', { volume: 0.4 })
   }

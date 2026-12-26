@@ -37,32 +37,21 @@ const autopilot: Driver<EntitiesOf<typeof game>> = ({ world, keys, tick }) => {
   }
 
   let destination: { x: number; z: number } | undefined
-  let seeking = false
-  if (p.health < 60) {
-    let nearest = 14
+  const findPickup = (kind: 'health' | 'ammo', limit: number) => {
+    let nearest = limit
     for (const pickup of world.pickups) {
-      if (!pickup.visible || pickup.kind !== 'health') continue
+      if (!pickup.visible || pickup.kind !== kind) continue
       const d = distance(p, pickup)
       if (d < nearest) {
         nearest = d
         destination = pickup
-        seeking = true
       }
     }
   }
+  if (p.health < 60) findPickup('health', 14)
   const total = a.pistolAmmo + a.pistolReserve + a.rifleAmmo + a.rifleReserve + a.shotgunAmmo + a.shotgunReserve
-  if (!seeking && total < 15) {
-    let nearest = Infinity
-    for (const pickup of world.pickups) {
-      if (!pickup.visible || pickup.kind !== 'ammo') continue
-      const d = distance(p, pickup)
-      if (d < nearest) {
-        nearest = d
-        destination = pickup
-        seeking = true
-      }
-    }
-  }
+  if (destination === undefined && total < 15) findPickup('ammo', Infinity)
+  const seeking = destination !== undefined
 
   const out: Key[] = []
   let yaw = p.yaw

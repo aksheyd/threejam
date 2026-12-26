@@ -58,10 +58,10 @@ export function jointName(slot: number, link: number): string {
   return `corpse${slot}_${link}`
 }
 
-const joints: Record<string, Joints[string]> = {}
+export const JOINTS: Record<string, Joints[string]> = {}
 for (let slot = 0; slot < RAGDOLLS; slot++) {
   for (const [i, c] of CONNECTIONS.entries()) {
-    joints[jointName(slot, i)] = {
+    JOINTS[jointName(slot, i)] = {
       kind: 'ball',
       a: `corpses[${slot * LIMBS.length + c.a}]`,
       b: `corpses[${slot * LIMBS.length + c.b}]`,
@@ -73,15 +73,14 @@ for (let slot = 0; slot < RAGDOLLS; slot++) {
     }
   }
 }
-export const JOINTS: Joints = joints
 
 export type EnemyKind = 'gunner' | 'rusher' | 'heavy'
 
 export const ENEMIES = {
-  gunner: { name: 'GUNNER', health: 90, speed: 2.5, color: '#e58b3c', score: 100 },
-  rusher: { name: 'RUSHER', health: 65, speed: 4.1, color: '#d94f5c', score: 100 },
-  heavy: { name: 'HEAVY', health: 180, speed: 1.8, color: '#9b72d6', score: 250 },
-} satisfies Record<EnemyKind, { name: string; health: number; speed: number; color: string; score: number }>
+  gunner: { health: 90, speed: 2.5, color: '#e58b3c', score: 100 },
+  rusher: { health: 65, speed: 4.1, color: '#d94f5c', score: 100 },
+  heavy: { health: 180, speed: 1.8, color: '#9b72d6', score: 250 },
+} satisfies Record<EnemyKind, { health: number; speed: number; color: string; score: number }>
 
 export function tone(kind: EnemyKind, t: Limb['tone']): string {
   switch (t) {
