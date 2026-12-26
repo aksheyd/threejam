@@ -1,12 +1,13 @@
-import { accessSync, constants, lstatSync, mkdirSync, mkdtempSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { accessSync, constants, lstatSync, mkdirSync, mkdtempSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { basename, dirname, join, resolve } from 'node:path'
+import { dirname, join, resolve } from 'node:path'
 import { IoError, UsageError, quote } from './errors.ts'
 import { STOPS } from './typecheck.ts'
 import { endBy, timeLimit } from './bundling.ts'
 import { isSystemError, reasonOf } from './fs-errors.ts'
 import { runGame, runSeeds } from './load.ts'
 import { metrics, roundMetric, startMetrics, type MetricsReport } from './metrics.ts'
+import { destination, skipMetrics } from './metrics-output.ts'
 import { replaceFile } from './output.ts'
 import { shoot } from './shot.ts'
 
@@ -239,7 +240,11 @@ function outputPath(out: string): string {
   if (!/\.json$/i.test(out)) throw new UsageError(`--out ${quote(out)} should be a .json file, like benchmark.json`)
   const path = resolve(out)
   const shared = process.env.THREEJAM_METRICS
-  if (shared !== undefined && shared !== '' && destination(shared) === destination(path)) throw new UsageError('--out and THREEJAM_METRICS must name different files')
+  if (shared !== undefined && shared !== '' && destination(shared) === destination(path)) {
+    const message = '--out and THREEJAM_METRICS must name different files'
+    skipMetrics(message)
+    throw new UsageError(message)
+  }
   try {
     if (!statSync(dirname(path), { throwIfNoEntry: false })?.isDirectory()) throw new IoError(`couldn't write ${out.replaceAll('\\', '/')}: its folder doesn't exist`)
     if (lstatSync(path, { throwIfNoEntry: false })?.isDirectory()) throw new IoError(`couldn't write ${out.replaceAll('\\', '/')}: it is a folder`)
@@ -249,18 +254,6 @@ function outputPath(out: string): string {
     throw new IoError(`couldn't write ${out.replaceAll('\\', '/')}: ${isSystemError(error) ? reasonOf(error) : String(error)}`)
   }
   return path
-}
-
-function destination(path: string): string {
-  const absolute = resolve(path)
-  let folder = dirname(absolute)
-  try {
-    folder = realpathSync.native(folder)
-  } catch (error) {
-    if (!isSystemError(error)) throw error
-  }
-  const full = join(folder, basename(absolute))
-  return process.platform === 'darwin' || process.platform === 'win32' ? full.toLowerCase() : full
 }
 
 function required(stages: Stages, source: Stages[number]['source'], stage: Stages[number]['stage']): Stages[number] {

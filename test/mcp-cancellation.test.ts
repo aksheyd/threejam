@@ -26,9 +26,11 @@ test('an MCP client that cancels a call stops its simulations and leaves other c
     server.stdin.write(line({ id: 1, method: 'initialize', params: { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'test', version: '0' } } }))
     await until(waiting('the server to start'), () => replies.has(1), 15_000)
     server.stdin.write(line({ method: 'notifications/initialized' }))
+    // Leave one place in the pool for the other call when there is more than one place.
+    const seeds = Math.max(1, Math.min(4, SEEDS_AT_ONCE - 1))
     // Both calls arrive in one write, and a later message is split across writes.
     server.stdin.write(
-      line({ id: 2, method: 'tools/call', params: { name: 'sim', arguments: { dir, ticks: 1, seeds: '0-3', timeout: 60 } } }) +
+      line({ id: 2, method: 'tools/call', params: { name: 'sim', arguments: { dir, ticks: 1, seeds: `0-${seeds - 1}`, timeout: 60 } } }) +
       line({ id: 3, method: 'tools/call', params: { name: 'sim', arguments: { dir, ticks: 1, timeout: 60 } } }),
     )
     if (SEEDS_AT_ONCE > 1) {

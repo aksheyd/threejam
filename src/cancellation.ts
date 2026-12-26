@@ -1,5 +1,6 @@
 // MCP clients cancel a call with notifications/cancelled. incur doesn't pass that to the command, so each line of the server's input is delivered in a context of its own request.
 import { AsyncLocalStorage } from 'node:async_hooks'
+import { rememberMetricsConflicts } from './metrics-output.ts'
 
 const context = new AsyncLocalStorage<AbortSignal>()
 
@@ -53,7 +54,10 @@ export function watchCancellation(): void {
     if (message?.method === 'tools/call' && (typeof message.id === 'string' || typeof message.id === 'number')) {
       const controller = new AbortController()
       calls.set(message.id, controller)
-      if (record(message.params) && record(message.params.arguments)) argumentsOf.set(controller.signal, Object.keys(message.params.arguments))
+      if (record(message.params) && record(message.params.arguments)) {
+        argumentsOf.set(controller.signal, Object.keys(message.params.arguments))
+        if (typeof message.params.name === 'string') rememberMetricsConflicts(message.params.name, message.params.arguments)
+      }
       return context.run(controller.signal, () => emit.call(input, 'data', piece))
     }
     return emit.call(input, 'data', piece)

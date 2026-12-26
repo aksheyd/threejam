@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
-import { existsSync, readFileSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
 import { pathToFileURL } from 'node:url'
@@ -44,5 +45,32 @@ process.exit(0)
     assert.deepEqual(JSON.parse(result.stdout.trim().split('\n').at(-1) ?? ''), ['the call was stopped before it wrote its file', 'written'], kind)
     assert.equal(readFileSync(cancelled, 'utf8'), 'previous export')
     assert.equal(existsSync(kept), true)
+  }
+})
+
+test('a cancelled MCP call stops its type check and removes its temporary folder', () => {
+  const dir = join(ROOT, folder({ 'game.ts': game({ update: '' }) }))
+  const temp = mkdtempSync(join(tmpdir(), 'threejam-typecheck-'))
+  const script = `
+import { watchCancellation } from ${JSON.stringify(pathToFileURL(join(ROOT, 'src', 'cancellation.ts')).href)}
+import { typecheck } from ${JSON.stringify(pathToFileURL(join(ROOT, 'src', 'typecheck.ts')).href)}
+watchCancellation()
+let work
+process.stdin.on('data', (chunk) => {
+  const message = JSON.parse(String(chunk))
+  if (message.method === 'tools/call') work = typecheck({ file: ${JSON.stringify(join(dir, 'game.ts'))}, dom: false }).then(() => 'checked', (error) => error.message)
+})
+process.stdin.emit('data', JSON.stringify({ id: 1, method: 'tools/call' }) + '\\n')
+process.stdin.emit('data', JSON.stringify({ method: 'notifications/cancelled', params: { requestId: 1 } }) + '\\n')
+console.log(await work)
+process.exit(0)
+`
+  try {
+    const result = spawnSync(process.execPath, ['--input-type=module', '-e', script], { cwd: ROOT, encoding: 'utf8', timeout: 30_000, env: { ...process.env, TMPDIR: temp, TMP: temp, TEMP: temp } })
+    assert.equal(result.status, 0, result.stderr)
+    assert.equal(result.stdout.trim(), 'the type check was cancelled')
+    assert.deepEqual(readdirSync(temp).filter((name) => name.startsWith('threejam-check-')), [])
+  } finally {
+    rmSync(temp, { recursive: true, force: true })
   }
 })

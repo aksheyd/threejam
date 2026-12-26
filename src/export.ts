@@ -1,7 +1,7 @@
 import { readFileSync } from 'node:fs'
 import { basename, dirname, join, resolve } from 'node:path'
 import * as esbuild from 'esbuild'
-import { mediaType } from './assets.ts'
+import { isModelFile, mediaType } from './assets.ts'
 import { refuseStoppedWrite } from './cancellation.ts'
 import { real } from './confine.ts'
 import { reasonOf } from './fs-errors.ts'
@@ -45,15 +45,28 @@ export async function exportGame({ dir, out, seed, scripts = [], timeout }: { di
     }
   }
   const collector = metrics.collector
+  let withoutModels = !files.assets.some(isModelFile)
+  let sawModel = false
   const bundle = async () => {
-    const page = pageBuild({ files, address })
-    const result = await bundlePageWith({
-      ...page,
-      minify: true,
-      write: false,
-      define: { THREEJAM_INCLUDE_METRICS: 'false' },
-      plugins: [...page.plugins, withoutMetrics],
-    }, timeout)
+    const build = () => {
+      const page = pageBuild({ files, address: (name) => {
+        if (isModelFile(name)) sawModel = true
+        return address(name)
+      } })
+      return bundlePageWith({
+        ...page,
+        minify: true,
+        write: false,
+        define: { THREEJAM_INCLUDE_METRICS: 'false', THREEJAM_EXPORT: 'true' },
+        plugins: [...page.plugins, withoutDevelopment(withoutModels)],
+      }, timeout)
+    }
+    let result = await build()
+    // A model saved while the page was being bundled still needs the model renderer.
+    if (withoutModels && sawModel && !(result instanceof Error)) {
+      withoutModels = false
+      result = await build()
+    }
     if (unread !== undefined) throw unread
     if (result instanceof Error) throw new BuildError(result.errors.map(formatMessage).join('; '))
     return result
@@ -67,19 +80,28 @@ export async function exportGame({ dir, out, seed, scripts = [], timeout }: { di
 }
 
 // The import rule still resolves every import first, so a game can't import the metrics module.
-const withoutMetrics: esbuild.Plugin = {
-  name: 'threejam-without-metrics',
+const withoutDevelopment = (withoutModels: boolean): esbuild.Plugin => ({
+  name: 'threejam-export',
   setup(build) {
-    const target = real(engineFile('metrics'))
-    build.onLoad({ filter: /metrics\.(?:ts|js)$/, namespace: 'file' }, (args) => {
-      if (real(args.path) !== target) return undefined
-      return {
-        contents: "export const metrics = { collector: undefined }\nexport function startMetrics() { throw new Error('exported games have no performance metrics') }\n",
-        loader: 'js',
-      }
+    const stubs = new Map<string, string>([
+      [real(engineFile('metrics')), "export const metrics = { collector: undefined }\nexport function startMetrics() { throw new Error('exported games have no performance metrics') }\n"],
+      [real(engineFile(join('browser', 'playtest'))), 'export class Recorder {}\n'],
+    ])
+    if (withoutModels) {
+      stubs.set(real(engineFile(join('browser', 'models'))), `import * as THREE from 'three'
+export async function loadModels() { return new Map() }
+export function cloneModel() { throw new Error('the page has no models') }
+export function isModelObject(obj) { return obj instanceof THREE.Mesh || obj instanceof THREE.Line || obj instanceof THREE.Points }
+export function disposePrimitiveSkin() {}
+export function updatePrimitiveSkins() {}
+`)
+    }
+    build.onLoad({ filter: /(?:metrics|playtest|models)\.(?:ts|js)$/, namespace: 'file' }, (args) => {
+      const contents = stubs.get(real(args.path))
+      return contents === undefined ? undefined : { contents, loader: 'js', resolveDir: dirname(args.path) }
     })
   },
-}
+})
 
 function dataUrl(path: string): string {
   const type = mediaType(path)

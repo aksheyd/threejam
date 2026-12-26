@@ -71,6 +71,11 @@ export interface PageModules {
   readonly driver: (() => unknown) | undefined
 }
 
+declare global {
+  // esbuild sets this to true for exported games, which have no server to reload them or save their playtests.
+  const THREEJAM_EXPORT: boolean | undefined
+}
+
 const FIX_GAME = 'Fix the game and save; the page reloads.'
 
 // The page's metrics, which only shot reads, and only when it asked for them.
@@ -112,11 +117,11 @@ export async function play(page: PageModules & { assets: unknown; config: unknow
 async function playPage(page: PageModules & { assets: unknown; config: unknown; realm: readonly string[] }): Promise<void> {
   const bare = barePage(page.realm)
   const config = parseConfig(page.config)
-  const reloads = config.mode === 'run'
-  const recorder = config.mode === 'run' && config.record ? new Recorder({ token: config.token, build: config.build }) : undefined
+  const reloads = (typeof THREEJAM_EXPORT === 'undefined' || !THREEJAM_EXPORT) && config.mode === 'run'
+  const recorder = (typeof THREEJAM_EXPORT === 'undefined' || !THREEJAM_EXPORT) && config.mode === 'run' && config.record ? new Recorder({ token: config.token, build: config.build }) : undefined
   let stopped = false
   // First, so the page of a game that fails below still reloads when a fix is saved, and still quits with Esc.
-  if (config.mode === 'run') {
+  if ((typeof THREEJAM_EXPORT === 'undefined' || !THREEJAM_EXPORT) && config.mode === 'run') {
     new EventSource(`/events?token=${encodeURIComponent(config.token)}&build=${config.build}`).onmessage = () => location.reload()
     let ending = false
     const end = () => {
@@ -157,7 +162,7 @@ async function playPage(page: PageModules & { assets: unknown; config: unknown; 
     }
   }
   // After a save that doesn't build, the page comes with the last script that did, so it says why instead of playing that game.
-  if (config.mode === 'run' && config.failure !== undefined) throw reported(new Error(config.failure), FIX_GAME)
+  if ((typeof THREEJAM_EXPORT === 'undefined' || !THREEJAM_EXPORT) && config.mode === 'run' && config.failure !== undefined) throw reported(new Error(config.failure), FIX_GAME)
   const { game, drive, assets } = settingUp(() => partsOf(page, bare), FIX_GAME)
   const sprites = settingUp(() => parseSprites(game.sprites), FIX_GAME)
   const canvas = document.querySelector('canvas')
@@ -658,6 +663,7 @@ function parseConfig(value: unknown): Config {
   const seed = 'seed' in value && typeof value.seed === 'number' ? value.seed : undefined
   switch (value.mode) {
     case 'run': {
+      if (typeof THREEJAM_EXPORT !== 'undefined' && THREEJAM_EXPORT) throw new Error(`unknown page mode ${String(value.mode)}`)
       const token = 'token' in value && typeof value.token === 'string' ? value.token : undefined
       const build = 'build' in value && typeof value.build === 'number' ? value.build : undefined
       if (seed === undefined || token === undefined || build === undefined) throw new Error('the run page has no seed, token, or build')

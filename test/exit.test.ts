@@ -6,10 +6,12 @@ import { join } from 'node:path'
 import { test } from 'node:test'
 import { pathToFileURL } from 'node:url'
 import { sandboxEnv } from '../src/sandbox-process.ts'
+import { SEEDS_AT_ONCE } from '../src/load.ts'
 import { ROOT, VERSION } from '../src/package.ts'
 import { findChrome } from '../src/chrome.ts'
 import { CLI, mcp, reached, spawnCli, type Reply } from './children.ts'
 import { TMP, folder, game, made, slowCheck } from './games.ts'
+import { trackSandboxes } from './mcp-sandboxes.ts'
 import { RUN_START_MS, until } from './until.ts'
 
 // The processes in a process group, as ps lists them on macOS and Linux.
@@ -116,7 +118,9 @@ test("an MCP server whose client closes stdin gives the calls still running 2 s 
   // The system's temporary folder, since one deep in a checkout can be too long for Chrome on Linux to start in.
   const tmp = mkdtempSync(join(tmpdir(), 'threejam-temp-'))
   made.push(tmp)
-  const server = mcp(t.signal, ROOT, { ...process.env, TMPDIR: tmp, TMP: tmp, TEMP: tmp })
+  // The simulation and the screenshot need to run at the same time.
+  const env = SEEDS_AT_ONCE < 2 ? trackSandboxes(t, 2).env : process.env
+  const server = mcp(t.signal, ROOT, { ...env, TMPDIR: tmp, TMP: tmp, TEMP: tmp })
   await server.ready
   const answered: string[] = []
   const call = (name: string, args: object) => void server.request('tools/call', { name, arguments: args }).then(() => answered.push(name))

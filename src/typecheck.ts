@@ -3,6 +3,7 @@ import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'no
 import { tmpdir } from 'node:os'
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { callSignal } from './cancellation.ts'
 import { real, within } from './confine.ts'
 import { BuildError } from './errors.ts'
 import { ENGINE, NAME, ROOT, TYPES, manifestsAbove } from './package.ts'
@@ -159,15 +160,25 @@ async function runTsc({ compilerOptions, file, timeout }: { compilerOptions: obj
     const project = join(config, 'tsconfig.json')
     writeFileSync(project, JSON.stringify({ compilerOptions, files: [file] }), { mode: 0o600, flag: 'wx' })
     return await new Promise((done, fail) => {
+      const cancel = callSignal()
+      if (cancel?.aborted) {
+        fail(new Error('the type check was cancelled'))
+        return
+      }
       const tsc = spawnTied(process.execPath, [typescriptEntry(), '-p', project, '--pretty', 'false', '--listFiles'], { cwd: ROOT, remove: config })
       const out: Buffer[] = []
       const errors: Buffer[] = []
       let bytes = 0
-      let stopped: LimitError | undefined
-      const stop = (error: LimitError) => {
+      let stopped: Error | undefined
+      const stop = (error: Error) => {
         stopped ??= error
         tsc.kill('SIGKILL')
       }
+      const cancelled = () => stop(new Error('the type check was cancelled'))
+      cancel?.addEventListener('abort', cancelled, { once: true })
+      tsc.once('exit', () => cancel?.removeEventListener('abort', cancelled))
+      tsc.once('close', () => cancel?.removeEventListener('abort', cancelled))
+      tsc.once('error', () => cancel?.removeEventListener('abort', cancelled))
       const late = new LimitError('TIMEOUT', `the type check ran past the ${timeout} s time limit; a type in the game may not terminate, or allow more time with --timeout`)
       const timer = setTimeout(() => stop(late), Math.min(Math.ceil(timeout * 1000), 2 ** 31 - 1))
       const collect = (into: Buffer[]) => (chunk: Buffer) => {

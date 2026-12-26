@@ -12,7 +12,7 @@ export interface Sandbox {
 }
 
 // Records the sandboxes an MCP server starts, and the request each belongs to, without starting PowerShell for every check on Windows.
-export function trackSandboxes(t: TestContext): { env: NodeJS.ProcessEnv; read(): Sandbox[]; running(request?: number): Sandbox[]; received(): number[] } {
+export function trackSandboxes(t: TestContext, threads?: number): { env: NodeJS.ProcessEnv; read(): Sandbox[]; running(request?: number): Sandbox[]; received(): number[] } {
   const dir = mkdtempSync(join(tmpdir(), 'threejam-mcp-sandboxes-'))
   const log = join(dir, 'sandboxes.jsonl')
   const inputLog = join(dir, 'input.jsonl')
@@ -25,6 +25,10 @@ import { subscribe } from 'node:diagnostics_channel'
 import { callSignal } from ${JSON.stringify(cancellation)}
 
 if (process.argv.includes('--mcp')) {
+  ${threads === undefined ? '' : `const os = await import('node:os')
+  const { syncBuiltinESMExports } = await import('node:module')
+  os.default.availableParallelism = () => ${threads}
+  syncBuiltinESMExports()`}
   const requests = new WeakMap()
   const write = (event) => appendFileSync(${JSON.stringify(log)}, JSON.stringify(event) + '\\n')
   let pending = ''

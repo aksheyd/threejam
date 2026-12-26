@@ -111,7 +111,7 @@ export interface Run {
 export async function runGame(dir: string, options: RunOptions): Promise<Run> {
   const cancel = callSignal()
   const run = await loadGame(dir, options)
-  return run(options.seed, cancel)
+  return inPool(() => run(options.seed, cancel))
 }
 
 type Runner = (seed: number | undefined, cancel?: AbortSignal) => Promise<Run>
@@ -196,6 +196,19 @@ export class Slots {
 // One pool for every sim --seeds call in this process, so calls that run at once share the machine's threads and memory instead of each taking all of them.
 export const SEEDS_AT_ONCE = poolSize({ threads: availableParallelism(), memory: usableMemory(totalmem(), process.constrainedMemory()), heap: HEAP_MB * 2 ** 20 })
 const seedSlots = new Slots(SEEDS_AT_ONCE)
+
+// An MCP call's single simulation or screenshot takes a place in the same pool as seeds, so many calls at once don't each start a process.
+export async function inPool<T>(work: () => Promise<T>): Promise<T> {
+  const cancel = callSignal()
+  if (cancel === undefined) return work()
+  if (!(await seedSlots.take(cancel))) throw new Error('the run was cancelled')
+  try {
+    if (cancel.aborted) throw new Error('the run was cancelled')
+    return await work()
+  } finally {
+    seedSlots.give()
+  }
+}
 
 // Runs a game once for each seed from one bundle, so each seed's run is the run sim --seed gives it, with its own time limit. A game that fails on a seed is that seed's outcome.
 export async function runSeeds<T>(dir: string, options: Omit<RunOptions, 'seed'>, seeds: readonly number[], keep: (run: SeedRun) => T): Promise<T[]> {

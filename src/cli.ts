@@ -14,7 +14,7 @@ import { checkAssets, gameFiles, runGame, runSeeds, type SeedRun } from './load.
 import { describe } from './load-errors.ts'
 import { isSystemError } from './fs-errors.ts'
 import { typecheck } from './typecheck.ts'
-import { collectMetricsFromEnv } from './metrics-output.ts'
+import { collectMetricsFromEnv, driverFilesForMetrics, gameFilesForMetrics, protectFromMetrics } from './metrics-output.ts'
 import { createGame } from './new.ts'
 import { VERSION, mcpCommand } from './package.ts'
 import { checkRecordingPlace, playtestFile } from './playtest.ts'
@@ -361,6 +361,7 @@ const cli = Cli.create('threejam', {
     mcp: { annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false } },
     run(c) {
       try {
+        protectFromMetrics(gameFilesForMetrics(c.args.dir, 'new'))
         const { files, standalone } = createGame(c.args.dir)
         // A project of its own runs its commands from inside, once npm install has added ThreeJam there.
         const at = standalone ? '.' : shellWord(c.args.dir)
@@ -390,6 +391,7 @@ const cli = Cli.create('threejam', {
     mcp: { annotations: runsGame },
     async run(c) {
       try {
+        protectFromMetrics(gameFilesForMetrics(c.args.dir, 'check'))
         const files = gameFiles(c.args.dir)
         const errors = [...(await typecheck({ file: files.game, dom: false, timeout: c.options.timeout })), ...(files.view ? await typecheck({ file: files.view, dom: true, timeout: c.options.timeout }) : [])]
         // A syntax error or an import that doesn't resolve fails the bundle as it does in sim, shot, and export, so it's a BUILD_ERROR here too.
@@ -468,6 +470,7 @@ const cli = Cli.create('threejam', {
     async run(c) {
       try {
         const { ticks, press, hold, pointer, look, driver, set, seed, seeds, every, only, fields, exact = false, until, timeout } = c.options
+        protectFromMetrics([...gameFilesForMetrics(c.args.dir, 'sim'), ...driverFilesForMetrics(driver)])
         if (seeds !== undefined) {
           refuseWithSeeds({ seed, only, fields, every, exact })
           const { reply, again } = await acrossSeeds(seeds, { dir: c.args.dir, ticks, inputs: { press, hold, pointer, look, driver, set }, until, timeout })
@@ -508,7 +511,7 @@ const cli = Cli.create('threejam', {
       try {
         const at = parseTicks(c.options.at ?? '1')
         const { press, hold, pointer, look, driver, set, seed, timeout, out } = c.options
-        framePaths(out, at)
+        protectFromMetrics([...gameFilesForMetrics(c.args.dir, 'shot'), ...driverFilesForMetrics(driver), ...framePaths(out, at)])
         await runGame(c.args.dir, { ticks: Math.max(...at), press, hold, pointer, look, driver, set, seed, clip: true, timeout })
         return { files: await shoot({ dir: c.args.dir, at, out, press, hold, pointer, look, driver, set, seed, timeout }) }
       } catch (error) {
@@ -543,6 +546,7 @@ const cli = Cli.create('threejam', {
       try {
         const record = c.options.record === undefined ? undefined : playtestFile(c.options.record)
         if (record !== undefined) checkRecordingPlace(record, c.args.dir)
+        protectFromMetrics([...gameFilesForMetrics(c.args.dir, 'run'), record])
         // A game that can't start would otherwise give its player a page with nothing on it.
         await runGame(c.args.dir, { ticks: 1, seed })
         yield* play({ dir: c.args.dir, seed, window: !c.options.serveOnly, record, host: c.options.host, port: c.options.port })
@@ -573,6 +577,7 @@ const cli = Cli.create('threejam', {
     async run(c) {
       try {
         const out = exportPath(c.options.out ?? `${basename(gameFiles(c.args.dir).folder)}.html`)
+        protectFromMetrics([...gameFilesForMetrics(c.args.dir, 'export'), out])
         const scripts = (c.options.script ?? []).map(scriptAddress)
         await runGame(c.args.dir, { ticks: 1, seed: c.options.seed, timeout: c.options.timeout })
         return await exportGame({ dir: c.args.dir, out, seed: c.options.seed, scripts, timeout: c.options.timeout })

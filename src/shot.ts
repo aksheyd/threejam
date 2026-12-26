@@ -12,8 +12,9 @@ import { LimitError, gameFailure } from './sandbox-process.ts'
 import { STOPS } from './typecheck.ts'
 import { endBy, timeLimit } from './bundling.ts'
 import { isSystemError } from './fs-errors.ts'
+import { inPool } from './load.ts'
 import { metrics } from './metrics.ts'
-import { onStopping, refuseStoppedWrite } from './cancellation.ts'
+import { callSignal, onStopping, refuseStoppedWrite } from './cancellation.ts'
 import { makeFolder, saveFile } from './output.ts'
 import { buildPage, serve, type Server } from './serve.ts'
 import { NO_DEVTOOLS_PORT, chromeEnv, endGroup, findChrome, howEnded, killGroup, removeProfile, removeSocketFolders, socketFolder, socketFolders, tmpdirHint } from './chrome.ts'
@@ -145,8 +146,25 @@ function profileTemp(profile: string | undefined): string | undefined {
   return process.platform === 'win32' && profile !== undefined ? join(profile, 'temp') : undefined
 }
 
-export function shoot(options: ShotOptions): Promise<string[]> {
-  return interruptible((killer) => drawFrames(options, killer))
+export async function shoot(options: ShotOptions): Promise<string[]> {
+  const cancel = callSignal()
+  if (cancel === undefined) return interruptible((killer) => drawFrames(options, killer))
+  return inPool(() => shootCancellable(options, cancel))
+}
+
+async function shootCancellable(options: ShotOptions, cancel: AbortSignal): Promise<string[]> {
+  let detach = () => {}
+  try {
+    return await interruptible((killer) => {
+      const stop = () => killer.abort()
+      if (cancel.aborted) stop()
+      else cancel.addEventListener('abort', stop, { once: true })
+      detach = () => cancel.removeEventListener('abort', stop)
+      return drawFrames(options, killer)
+    })
+  } finally {
+    detach()
+  }
 }
 
 async function drawFrames({ dir, at, out, seed, press, hold, pointer, look, driver, set, timeout: given }: ShotOptions, killer: AbortController): Promise<string[]> {
@@ -155,6 +173,7 @@ async function drawFrames({ dir, at, out, seed, press, hold, pointer, look, driv
   const paths = framePaths(out, at)
   const chrome = findChrome()
   if (!chrome) throw new BrowserError('shot needs Chrome or Chromium, or Edge on Windows; set CHROME_PATH to its executable')
+  if (killer.signal.aborted) throw new BrowserError('the screenshot was cancelled')
   const page = await buildPage({ dir, config: collector === undefined ? { mode: 'shot' } : { mode: 'shot', metrics: true }, driver, timeout })
   let server: Server | undefined
   let browser: Browser | undefined
@@ -182,6 +201,12 @@ async function drawFrames({ dir, at, out, seed, press, hold, pointer, look, driv
     }
     const opened = tab
     const crashed = pageFailure(opened)
+    const cancelled = new Promise<never>((_, reject) => {
+      const fail = () => reject(new BrowserError('the screenshot was cancelled'))
+      if (killer.signal.aborted) fail()
+      else killer.signal.addEventListener('abort', fail, { once: true })
+    })
+    cancelled.catch(() => {})
     // The game and its view.ts run as the page loads and in reset and advanceTo, which share one time limit; screenshots and saving them don't count.
     let spent = 0
     const limited = async <T>(when: string, work: Promise<T>): Promise<T> => {
@@ -195,7 +220,7 @@ async function drawFrames({ dir, at, out, seed, press, hold, pointer, look, driv
         }, Math.max(0, timeout * 1000 - spent))
       })
       try {
-        return await Promise.race([work, crashed, late])
+        return await Promise.race([work, crashed, late, cancelled])
       } finally {
         clearTimeout(timer)
         spent += Date.now() - started
@@ -228,7 +253,9 @@ async function drawFrames({ dir, at, out, seed, press, hold, pointer, look, driv
     await inPage('drawing tick 0', opened.evaluate((options) => window.engine.reset(options), reset))
     for (const path of paths) makeFolder(dirname(path))
     const capture = async (i: number): Promise<void> => {
-      saveScreenshot(paths[i], await opened.screenshot({ type: 'png', clip: { x: 0, y: 0, width: 800, height: 600 } }))
+      const data = await Promise.race([opened.screenshot({ type: 'png', clip: { x: 0, y: 0, width: 800, height: 600 } }), cancelled])
+      if (killer.signal.aborted) throw new BrowserError('the screenshot was cancelled')
+      saveScreenshot(paths[i], data)
     }
     for (const [i, tick] of at.entries()) {
       await inPage(`drawing tick ${tick}`, opened.evaluate((t) => window.engine.advanceTo(t), tick))

@@ -29,6 +29,8 @@ Every release of [`threejam`](https://www.npmjs.com/package/threejam), newest fi
 
 - `run` and exported pages keep the latest 10,000 sounds once `window.engine.sounds()` would hold more than 11,000, so a page that plays for a long time doesn't keep growing. `sim` and `shot` still keep every sound.
 
+- Exported games leave out live reload and playtest recording, and leave out the model renderer when the game has no GLB models.
+
 ### Fixed
 
 - Trimming the sounds a page keeps no longer calls array methods that a game replaced.
@@ -53,8 +55,6 @@ Every release of [`threejam`](https://www.npmjs.com/package/threejam), newest fi
 - `Math.hypot` gives the same result in every browser during `start`, `update`, and drivers.
 - On macOS, `run` opens its window without accessing the user's keychain, so the window loads when the home folder has no keychain.
 
-- An unreadable game folder fails with `IO_ERROR` and `permission denied`, and an unreadable exported asset gives the same reason as `check`.
-- `new` recognizes a project whose `package.json` starts with a UTF-8 byte order mark, as Windows editors can write.
 - Custom fields and nested data keep names such as `toString` and `__proto__`, and typed lists refuse holes.
 - A perspective camera needs a positive `near` whatever order its fields are set in, and a refused change of model leaves the previous model in place.
 - Entities and their nested data refuse changes to their prototype and attempts to make them non-extensible.
@@ -111,6 +111,11 @@ Every release of [`threejam`](https://www.npmjs.com/package/threejam), newest fi
 - On Windows, stopping a screenshot no longer prints a `taskkill` error when a browser process has already ended.
 - Models on the HUD show their own colors and textures without lighting, as solid shapes on the HUD do.
 - Skinned GLB points and lines are drawn and follow their bones; a custom view finds them as `THREE.Points` and `THREE.Line` objects.
+- Cancelling an MCP call closes that call's screenshot browser and stops its type check, while other calls continue.
+- Individual MCP simulations and screenshots share the concurrency limit of simulations with several seeds, and wait their turn when it is full.
+- `THREEJAM_METRICS` refuses to replace a game's files or another output of the same command, including when `benchmark` refuses a shared output file.
+- `new` recognizes a project whose `package.json` starts with a UTF-8 byte order mark, as Windows editors can write.
+- An unreadable game folder fails with `IO_ERROR` and `permission denied`, and an unreadable exported asset gives the same reason as `check`.
 
 ## [0.0.8](https://github.com/aksheyd/threejam/compare/v0.0.7...v0.0.8) - 2026-12-26
 
