@@ -1,8 +1,16 @@
 import assert from 'node:assert/strict'
+import { ChildProcess } from 'node:child_process'
+import { subscribe, unsubscribe } from 'node:diagnostics_channel'
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { join, relative } from 'node:path'
 import { afterEach, test } from 'node:test'
 import pong from '../games/pong/game.ts'
 import ragdoll from '../games/ragdoll/game.ts'
 import { RunError } from '../src/errors.ts'
+import { exportGame } from '../src/export.ts'
+import { runGame, runSeeds } from '../src/load.ts'
+import { ROOT } from '../src/package.ts'
+import { buildPage, bundlePage, type PageOptions } from '../src/serve.ts'
 import { Session, defineGame, simulate } from '../src/index.ts'
 import { metrics, parseMetrics, roundMetric, startMetrics, type MetricsReport } from '../src/metrics.ts'
 
@@ -173,6 +181,51 @@ test('engine metrics measure startup, simulation, and physics and keep the same 
   }
 })
 
+test('sandboxed runs, seeds, and page bundles report metrics without changing results or exposing the clock', async () => {
+  const tmp = join(ROOT, 'test', '.tmp')
+  mkdirSync(tmp, { recursive: true })
+  const dir = mkdtempSync(join(tmp, 'metrics-'))
+  try {
+    const pongDir = join(ROOT, 'games', 'pong')
+    const plain = await runGame(pongDir, { ticks: 12, seed: 2 })
+    const collector = startMetrics()
+    const measured = await runGame(pongDir, { ticks: 12, seed: 2 })
+    assert.deepEqual(measured, plain)
+    await runSeeds(pongDir, { ticks: 3 }, [1, 2], (run) => run)
+    await bundlePage(pongDir)
+    await exportGame({ dir: pongDir, out: join(dir, 'pong.html'), seed: 1 })
+
+    writeFileSync(join(dir, 'game.ts'), [
+      "import { defineGame } from 'threejam'",
+      'export default defineGame({',
+      '  entities: { score: { value: 0 } },',
+      '  update(world) {',
+      "    if (Reflect.has(globalThis, 'threejamMetrics')) world.score.value = 99",
+      "    throw new Error('stopped')",
+      '  },',
+      '})',
+    ].join('\n'))
+    await assert.rejects(runGame(dir, { ticks: 1 }), /stopped/)
+
+    const report = collector.stop()
+    const find = (source: string, stage: string) => report.stages.find((entry) => entry.source === source && entry.stage === stage)
+    assert.equal(find('node', 'bundling')?.count, 5)
+    assert.equal(find('sandbox', 'simulation')?.count, 12 + 3 + 3 + 1)
+    assert.equal(find('sandbox', 'simulation')?.failures, 1)
+    assert.equal(find('sandbox', 'physics')?.count, 18)
+    assert.ok((find('sandbox', 'startup')?.count ?? 0) >= 4)
+    assert.ok((find('sandbox', 'simulation')?.heap?.peakBytes ?? 0) > 0)
+    assert.ok((find('sandbox', 'simulation')?.rss?.peakBytes ?? 0) > 0)
+
+    const internal = relative(dir, join(ROOT, 'src', 'metrics.ts')).replaceAll('\\', '/')
+    writeFileSync(join(dir, 'game.ts'), `import { startMetrics } from '${internal}'\nimport { defineGame } from 'threejam'\nexport default defineGame({ entities: {}, update() { startMetrics() } })\n`)
+    await assert.rejects(runGame(dir, { ticks: 1 }), /only ThreeJam's engine imports its internal performance metrics/)
+    await assert.rejects(bundlePage(dir), /only ThreeJam's engine imports its internal performance metrics/)
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
 test('metrics time every call and sample memory at the first and every 64 calls after it, for each stage', async () => {
   let time = 0
   let heapReads = 0
@@ -250,6 +303,50 @@ function sum(from: number, to: number): number {
   for (let i = from; i <= to; i++) total += i
   return total
 }
+
+test('exported games leave out metrics while shot and run pages keep them', async () => {
+  const tmp = join(ROOT, 'test', '.tmp')
+  mkdirSync(tmp, { recursive: true })
+  const dir = mkdtempSync(join(tmp, 'metrics-export-'))
+  try {
+    const pongDir = join(ROOT, 'games', 'pong')
+    const out = join(dir, 'pong.html')
+    const check = () => {
+      const html = readFileSync(out, 'utf8')
+      for (const marker of ['peakBytes', 'deltaBytes', 'lastBytes', 'getHeapStatistics', 'THREEJAM_PAGE_METRICS', 'THREEJAM_INCLUDE_METRICS', 'performance metrics']) {
+        assert.equal(html.includes(marker), false, marker)
+      }
+    }
+    await exportGame({ dir: pongDir, out, seed: 1 })
+    check()
+    const collector = startMetrics()
+    await exportGame({ dir: pongDir, out, seed: 1 })
+    check()
+    assert.deepEqual(collector.stop().stages.map((stage) => `${stage.source}:${stage.stage}`), ['node:bundling'])
+
+    for (const config of [{ mode: 'shot' }, { mode: 'run', seed: 0, token: 'token' }] satisfies PageOptions['config'][]) {
+      const page = await buildPage({ dir: pongDir, config })
+      try {
+        const bundle = new TextDecoder().decode(page.bundle)
+        assert.ok(bundle.includes('getHeapStatistics'))
+      } finally {
+        await page.dispose()
+      }
+    }
+
+    // A game's own file with the same name is still bundled.
+    writeFileSync(join(dir, 'metrics.ts'), "export const own = 'game-owned-metrics-module'\n")
+    writeFileSync(join(dir, 'game.ts'), "import { defineGame } from 'threejam'\nimport { own } from './metrics.ts'\nexport default defineGame({ entities: { state: { value: own } }, update() {} })\n")
+    await exportGame({ dir, out, seed: 1 })
+    assert.ok(readFileSync(out, 'utf8').includes('game-owned-metrics-module'))
+
+    const internal = relative(dir, join(ROOT, 'src', 'metrics.ts')).replaceAll('\\', '/')
+    writeFileSync(join(dir, 'game.ts'), `import { metrics } from '${internal}'\nimport { defineGame } from 'threejam'\nexport default defineGame({ entities: {}, update() { void metrics } })\n`)
+    await assert.rejects(exportGame({ dir, out, seed: 1 }), /only ThreeJam's engine imports its internal performance metrics/)
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
 
 test('metrics ignore built-ins a game replaces and keep its results when recording fails', async () => {
   const collector = startMetrics({ source: 'node' })
@@ -336,4 +433,102 @@ test('metrics ignore built-ins a game replaces and keep its results when recordi
   assert.equal(await broken.measureAsync('physics', async () => ++ran), 2)
   assert.throws(() => broken.measure('physics', () => { throw original }), (error) => error === original)
   assert.deepEqual(broken.stop().stages, [])
+})
+
+test('sandbox metrics retrieval is bounded and keeps only sandbox metrics', async () => {
+  const tmp = join(ROOT, 'test', '.tmp')
+  mkdirSync(tmp, { recursive: true })
+  const dir = mkdtempSync(join(tmp, 'metrics-sandbox-'))
+  const write = (body: string) => writeFileSync(join(dir, 'game.ts'), [
+    "import { defineGame } from 'threejam'",
+    'export default defineGame({',
+    '  entities: { score: { value: 0 } },',
+    '  update(world) {',
+    '    world.score.value++',
+    body,
+    '  },',
+    '})',
+  ].join('\n'))
+  try {
+    write('')
+    let collector = startMetrics()
+    const plain = await runGame(dir, { ticks: 2, timeout: 2 })
+    assert.equal(collector.stop().stages.find((stage) => stage.source === 'sandbox' && stage.stage === 'startup')?.count, 3)
+
+    // Loading the bundle was the first startup call, so the realm's calls continue that count.
+    const reads: number[] = []
+    let call = 0
+    collector = startMetrics({
+      source: 'sandbox',
+      probes: { now: () => 0, heap: () => { reads.push(call); return 10 }, rss: () => 20 },
+      startupRecorded: true,
+    })
+    for (call = 2; call <= 129; call++) collector.begin('startup').end()
+    collector.stop()
+    assert.deepEqual(reads, [65, 65, 129, 129])
+
+    write([
+      "    Object.defineProperty(Object.prototype, 'toJSON', { configurable: true, value: function (this: object) {",
+      "      if (Object.prototype.hasOwnProperty.call(this, 'version') && Object.prototype.hasOwnProperty.call(this, 'stages')) while (true) {}",
+      '      return this',
+      '    } })',
+    ].join('\n'))
+    collector = startMetrics()
+    assert.deepEqual(await runGame(dir, { ticks: 2, timeout: 2 }), plain)
+    assert.equal(collector.stop().stages.find((stage) => stage.source === 'sandbox' && stage.stage === 'simulation')?.count, 2)
+
+    write("    Object.defineProperty(globalThis, 'globalThis', { configurable: true, get() { while (true) {} } })")
+    const one = await runGame(dir, { ticks: 1, timeout: 2 })
+    collector = startMetrics()
+    const started = performance.now()
+    assert.deepEqual(await runGame(dir, { ticks: 1, timeout: 2 }), one)
+    assert.ok(performance.now() - started < 10000)
+    assert.deepEqual(collector.stop().stages.filter((stage) => stage.source === 'sandbox'), [])
+
+    write('')
+    collector = startMetrics()
+    const inject = (message: unknown) => {
+      if (typeof message !== 'object' || message === null || !('process' in message) || !(message.process instanceof ChildProcess)) return
+      const child = message.process
+      child.once('spawn', () => {
+        if (!child.spawnargs.includes(process.execPath)) return
+        const stdout = child.stdout
+        if (stdout === null) return
+        const emit = stdout.emit
+        let injected = false
+        stdout.emit = function (this: typeof stdout, event: string | symbol, ...args: unknown[]): boolean {
+          if (event === 'data' && Buffer.isBuffer(args[0])) {
+            const chunk = args[0]
+            const newline = chunk.indexOf(10)
+            if (!injected && newline !== -1) {
+              injected = true
+              // Split the reply across events, and add the extra data only after the separator.
+              const middle = Math.floor(newline / 2)
+              Reflect.apply(emit, this, [event, chunk.subarray(0, middle)])
+              Reflect.apply(emit, this, [event, chunk.subarray(middle, newline + 1)])
+              Reflect.apply(emit, this, [event, Buffer.alloc(128 * 1024, 32)])
+              return Reflect.apply(emit, this, [event, chunk.subarray(newline + 1)])
+            }
+          }
+          return Reflect.apply(emit, this, [event, ...args])
+        }
+      })
+    }
+    subscribe('child_process', inject)
+    try {
+      assert.deepEqual(await runGame(dir, { ticks: 2, timeout: 2 }), plain)
+    } finally {
+      unsubscribe('child_process', inject)
+    }
+    assert.deepEqual(collector.stop().stages.filter((stage) => stage.source === 'sandbox'), [])
+
+    const entry = { source: 'sandbox', stage: 'simulation', count: 1, failures: 0, totalMs: 1, minMs: 1, maxMs: 1, heap: null, rss: null }
+    collector = startMetrics()
+    assert.equal(collector.merge({ version: 1, stages: [entry, { ...entry, source: 'node' }] }, 'sandbox'), false)
+    assert.deepEqual(collector.snapshot().stages, [])
+    assert.equal(collector.merge({ version: 1, stages: [entry] }, 'sandbox'), true)
+    assert.equal(collector.stop().stages[0]?.source, 'sandbox')
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
 })

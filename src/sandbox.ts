@@ -3,10 +3,13 @@ import { parseGame, simulate, untilCondition } from './engine.ts'
 import { RunError, UsageError, type Phase } from './errors.ts'
 import type { Models } from './glb.ts'
 import { loading, withStandIns } from './guard.ts'
+import { startMetrics, stringifyMetrics, type MetricProbes, type MetricsCollector } from './metrics.ts'
 import { defineDriver, driverFor, isDrive, type Drive, type Game, type LogEntry, type Snapshot, type SoundEntry } from './types.ts'
 
 // The property of the realm's global object the child process finds the sandbox at.
 export const SANDBOX = 'threejam'
+// A temporary property the child process sets only when collecting metrics; sandbox() takes it away before any game module loads, and the child sets it again only after the run to read the report.
+export const SANDBOX_METRICS = 'threejamMetrics'
 
 export interface Request {
   readonly ticks: number
@@ -64,11 +67,25 @@ export interface Modules {
 
 let stage: Stage = 'load'
 let updates = 0
+let collected: MetricsCollector | undefined
 
 // The bundle calls this before any of the game's modules load, which happens on the first run.
 export function sandbox(modules: Modules): void {
   prepareRealm()
+  const bridge: unknown = Reflect.get(globalThis, SANDBOX_METRICS)
+  if (bridge !== undefined) {
+    Reflect.deleteProperty(globalThis, SANDBOX_METRICS)
+    if (isBridge(bridge)) {
+      const collector = startMetrics({ source: 'sandbox', probes: bridge, startupRecorded: true })
+      collected = collector
+      bridge.attach(() => stringifyMetrics(collector.snapshot()))
+    }
+  }
   Reflect.set(globalThis, SANDBOX, Object.freeze({ run: (request: string) => reply(modules, request), where }))
+}
+
+function isBridge(value: unknown): value is MetricProbes & { attach(read: () => string): void } {
+  return typeof value === 'object' && value !== null && 'now' in value && typeof value.now === 'function' && 'heap' in value && typeof value.heap === 'function' && 'rss' in value && typeof value.rss === 'function' && 'attach' in value && typeof value.attach === 'function'
 }
 
 // The realm has the language's built-ins and nothing else; this is where its globals get fixed before a game can capture them.
@@ -96,8 +113,17 @@ function reply(modules: Modules, request: string): string {
 }
 
 function simulated(modules: Modules, request: Request): Omit<Extract<Reply, { ok: true }>, 'ok'> {
-  const game = tracked(parseGame(defaultExport(loading(modules.game))))
-  const drive = modules.driver === undefined ? undefined : trackedDriver(driverIn(loading(modules.driver), request.driver))
+  const startup = collected?.begin('startup')
+  let game: Game
+  let drive: Drive | undefined
+  try {
+    game = tracked(parseGame(defaultExport(loading(modules.game))))
+    drive = modules.driver === undefined ? undefined : trackedDriver(driverIn(loading(modules.driver), request.driver))
+  } catch (error) {
+    startup?.end(true)
+    throw error
+  }
+  startup?.end()
   const until = request.until === undefined ? undefined : untilCondition(request.until)
   const { ticks, press, hold, pointer, look, set, seed, every, clip, assets, models, only } = request
   const run = simulate(game, { ticks, press, hold, pointer, look, set, seed, every, clip, assets, models, drive, until, only })

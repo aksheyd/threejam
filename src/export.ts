@@ -2,8 +2,11 @@ import { readFileSync } from 'node:fs'
 import { basename, dirname, join, resolve } from 'node:path'
 import * as esbuild from 'esbuild'
 import { mediaType } from './assets.ts'
+import { real } from './confine.ts'
+import { engineFile } from './package.ts'
 import { BuildError, UsageError, quote } from './errors.ts'
 import { bundleWithin, gameFiles, timeLimit } from './load.ts'
+import { metrics } from './metrics.ts'
 import { makeFolder, saveFile } from './output.ts'
 import { formatMessage, html, pageBuild } from './serve.ts'
 
@@ -31,13 +34,40 @@ export async function exportGame({ dir, out, seed, scripts = [], timeout }: { di
   const sources = scripts.map(scriptAddress)
   const files = gameFiles(dir)
   const address = (name: string) => dataUrl(join(files.folder, name))
-  const build = esbuild.build({ ...pageBuild({ files, address }), minify: true, write: false }).catch((failure: esbuild.BuildFailure) => failure)
-  const built = await bundleWithin(build, timeLimit(timeout))
-  if (built instanceof Error) throw new BuildError(built.errors.map(formatMessage).join('; '))
+  const collector = metrics.collector
+  const bundle = async () => {
+    const page = pageBuild({ files, address })
+    const build = esbuild.build({
+      ...page,
+      minify: true,
+      write: false,
+      define: { THREEJAM_INCLUDE_METRICS: 'false' },
+      plugins: [...page.plugins, withoutMetrics],
+    }).catch((failure: esbuild.BuildFailure) => failure)
+    const result = await bundleWithin(build, timeLimit(timeout))
+    if (result instanceof Error) throw new BuildError(result.errors.map(formatMessage).join('; '))
+    return result
+  }
+  const built = collector === undefined ? await bundle() : await collector.measureAsync('bundling', bundle)
   const page = html({ title: basename(files.folder), config: { mode: 'export', seed }, script: { kind: 'inline', code: built.outputFiles[0].text }, scripts: sources })
   makeFolder(dirname(resolve(out)))
   saveFile(out, page)
   return { file: out, bytes: Buffer.byteLength(page) }
+}
+
+// The import rule still resolves every import first, so a game can't import the metrics module.
+const withoutMetrics: esbuild.Plugin = {
+  name: 'threejam-without-metrics',
+  setup(build) {
+    const target = real(engineFile('metrics'))
+    build.onLoad({ filter: /metrics\.(?:ts|js)$/, namespace: 'file' }, (args) => {
+      if (real(args.path) !== target) return undefined
+      return {
+        contents: "export const metrics = { collector: undefined }\nexport function startMetrics() { throw new Error('exported games have no performance metrics') }\n",
+        loader: 'js',
+      }
+    })
+  },
 }
 
 function dataUrl(path: string): string {

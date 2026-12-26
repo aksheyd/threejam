@@ -12,6 +12,7 @@ import { confinePlugin, confineRoots } from './confine.ts'
 import { BuildError, UsageError } from './errors.ts'
 import { STAND_INS } from './guard.ts'
 import { assetsIn, bundleWithin, gameFiles, spawnTied, stopEsbuild, timeLimit, type GameFiles } from './load.ts'
+import { metrics, type MetricSpan } from './metrics.ts'
 import { NAME, engineFile } from './package.ts'
 import { Recording, savePlaytest, type Taken } from './playtest.ts'
 import type { Config } from './browser/client.ts'
@@ -37,7 +38,12 @@ export interface PageOptions {
   readonly timeout?: number
 }
 
-export async function buildPage({ dir, config, driver, onRebuild, timeout }: PageOptions): Promise<Page> {
+export function buildPage(options: PageOptions): Promise<Page> {
+  const collector = metrics.collector
+  return collector === undefined ? buildFirstPage(options) : collector.measureAsync('bundling', () => buildFirstPage(options))
+}
+
+async function buildFirstPage({ dir, config, driver, onRebuild, timeout }: PageOptions): Promise<Page> {
   const files = gameFiles(dir)
   const page = pageBuild({ files, driver, address: (name) => `assets/${encodeURIComponent(name)}` })
   let bundle: Uint8Array = new Uint8Array()
@@ -45,6 +51,9 @@ export async function buildPage({ dir, config, driver, onRebuild, timeout }: Pag
   let builds = 0
   let firstEnded: ((errors: esbuild.Message[]) => void) | undefined
   const first = new Promise<esbuild.Message[]>((ended) => (firstEnded = ended))
+  const collector = onRebuild === undefined ? undefined : metrics.collector
+  let rebuilding: MetricSpan | undefined
+  let rebuilds = 0
   const started = esbuild.context({
     ...page,
     // Built in memory, since esbuild deletes a file it wrote when a later build fails, and a folder for one would outlive a run that's killed.
@@ -52,10 +61,23 @@ export async function buildPage({ dir, config, driver, onRebuild, timeout }: Pag
     sourcemap: config.mode === 'run' ? 'inline' : false,
     plugins: [
       ...page.plugins,
+      ...(collector === undefined
+        ? []
+        : [{
+            name: 'threejam-rebuild-metrics',
+            setup: (build: esbuild.PluginBuild) => {
+              build.onStart(() => {
+                // The first build is measured by buildPage as a whole.
+                if (rebuilds++ > 0) rebuilding = collector.begin('bundling')
+              })
+            },
+          }]),
       {
         name: 'threejam-rebuild',
         setup: (build) =>
           void build.onEnd((result) => {
+            rebuilding?.end(result.errors.length > 0)
+            rebuilding = undefined
             const errors = result.errors.map(formatMessage)
             const why = errors.length === 0 ? undefined : errors.join('\n')
             // esbuild rebuilds over and over while a file it reads can't be, failing the same way each time, and a repeat leaves the page as it was.
@@ -160,7 +182,12 @@ function realmGlobals(): string[] {
 }
 
 // The page that run, shot, and export build, bundled in memory only, so check refuses what they would.
-export async function bundlePage(dir: string, timeout?: number): Promise<void> {
+export function bundlePage(dir: string, timeout?: number): Promise<void> {
+  const collector = metrics.collector
+  return collector === undefined ? bundleCheckedPage(dir, timeout) : collector.measureAsync('bundling', () => bundleCheckedPage(dir, timeout))
+}
+
+async function bundleCheckedPage(dir: string, timeout?: number): Promise<void> {
   const build = esbuild.build({ ...pageBuild({ files: gameFiles(dir), address: (name) => name }), write: false }).catch((failure: esbuild.BuildFailure) => failure)
   const built = await bundleWithin(build, timeLimit(timeout))
   if (built instanceof Error) throw new BuildError(built.errors.map(formatMessage).join('; '))

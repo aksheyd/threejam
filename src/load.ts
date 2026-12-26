@@ -14,7 +14,8 @@ import { assetsIn, modelsIn } from './folder.ts'
 import { BrowserError, BuildError, GameError, IoError, RunError, UsageError, show, type Phase } from './errors.ts'
 import { glbProblem } from './glb.ts'
 import { ENGINE, NAME, ROOT, TYPES, engineFile, manifestsAbove } from './package.ts'
-import { SANDBOX, type Failure, type Place, type Reply, type Request, type Stage, type Thrown } from './sandbox.ts'
+import { metrics } from './metrics.ts'
+import { SANDBOX, SANDBOX_METRICS, type Failure, type Place, type Reply, type Request, type Stage, type Thrown } from './sandbox.ts'
 import type { LogEntry, Snapshot, SoundEntry } from './types.ts'
 
 // The heap a game's code may grow to, in MB, the same on every machine, where V8's own default follows the machine's memory. The example games need less than 8 MB to play for 10 minutes, and 192 MB for the most snapshots one run can print.
@@ -32,6 +33,7 @@ export function timeLimit(seconds = DEFAULT_TIMEOUT): number {
 // The child stops a run at its time limit and reports where it was; this much later, the parent kills a child that didn't.
 const GRACE_MS = 10_000
 const MAX_REPLY_BYTES = 64 * 1024 * 1024
+const MAX_METRICS_BYTES = 64 * 1024
 const BUNDLE = 'threejam-sandbox.js'
 const ENTRY = 'threejam:entry'
 
@@ -281,7 +283,12 @@ function driverFile(path: string): string {
 }
 
 // One script with the engine, the game, and the driver, whose modules load only when the sandbox runs them, after it has fixed the realm's globals.
-async function bundle(files: GameFiles, driver: string | undefined, seconds: number): Promise<{ code: string; map: SourceMap }> {
+function bundle(files: GameFiles, driver: string | undefined, seconds: number): Promise<{ code: string; map: SourceMap }> {
+  const collector = metrics.collector
+  return collector === undefined ? bundleGame(files, driver, seconds) : collector.measureAsync('bundling', () => bundleGame(files, driver, seconds))
+}
+
+async function bundleGame(files: GameFiles, driver: string | undefined, seconds: number): Promise<{ code: string; map: SourceMap }> {
   const roots = confineRoots({ game: files.folder, driver: driver === undefined ? undefined : dirname(driver) })
   const seeds = [files.game, ...(driver === undefined ? [] : [driver])]
   const load = (file: string) => `() => require(${JSON.stringify(file)})`
@@ -328,7 +335,7 @@ function entryPlugin(entry: string): esbuild.Plugin {
 }
 
 // The child process that runs the bundle. It starts as Node's -e script, so it uses nothing outside its own body: it makes a realm with the language and nothing else, runs the bundle in it, then the run with a time limit, and writes the reply.
-function child(settings: { key: string; bundle: string }): void {
+function child(settings: { key: string; bundle: string; metrics: string }): void {
   'use strict'
   const vm = require('node:vm')
   const { types } = require('node:util')
@@ -336,14 +343,50 @@ function child(settings: { key: string; bundle: string }): void {
   const chunks: Buffer[] = []
   process.stdin.on('data', (chunk: Buffer) => chunks.push(chunk))
   process.stdin.on('end', () => {
-    const { code, request, timeout } = JSON.parse(Buffer.concat(chunks).toString('utf8'))
+    const { code, request, timeout, metrics: collect } = JSON.parse(Buffer.concat(chunks).toString('utf8'))
     const realm = vm.createContext(vm.constants.DONT_CONTEXTIFY, { codeGeneration: { strings: false, wasm: false }, microtaskMode: 'afterEvaluate' })
     // import() would hand game code an error made in this realm, whose constructors reach the process; the realm's own Error reaches nothing.
     const RealmError = realm.Error
     const importModuleDynamically = () => {
       throw new RealmError('import() is not available to game code')
     }
-    new vm.Script(code, { filename: settings.bundle, importModuleDynamically }).runInContext(realm)
+    let readMetrics: (() => string) | undefined
+    let evaluation: unknown
+    if (collect === true) {
+      const { performance } = require('node:perf_hooks')
+      const v8 = require('node:v8')
+      const heap = () => v8.getHeapStatistics().used_heap_size
+      const rss = () => process.memoryUsage.rss()
+      realm[settings.metrics] = {
+        now: () => performance.now(),
+        heap,
+        rss,
+        attach: (read: () => string) => {
+          readMetrics = read
+        },
+      }
+      // Loading the bundle is the first startup call, so its memory is sampled.
+      const heapBefore = heap()
+      const rssBefore = rss()
+      const started = performance.now()
+      new vm.Script(code, { filename: settings.bundle, importModuleDynamically }).runInContext(realm)
+      const duration = performance.now() - started
+      const heapAfter = heap()
+      const rssAfter = rss()
+      evaluation = {
+        source: 'sandbox',
+        stage: 'startup',
+        count: 1,
+        failures: 0,
+        totalMs: duration,
+        minMs: duration,
+        maxMs: duration,
+        heap: { peakBytes: Math.max(heapBefore, heapAfter), deltaBytes: heapAfter - heapBefore, lastBytes: heapAfter },
+        rss: { peakBytes: Math.max(rssBefore, rssAfter), deltaBytes: rssAfter - rssBefore, lastBytes: rssAfter },
+      }
+    } else {
+      new vm.Script(code, { filename: settings.bundle, importModuleDynamically }).runInContext(realm)
+    }
     const { where } = realm[settings.key]
     const call = `globalThis[${JSON.stringify(settings.key)}].run(${JSON.stringify(request)})`
     let reply: unknown
@@ -355,11 +398,34 @@ function child(settings: { key: string; bundle: string }): void {
       reply = timedOut ? `{"ok":false,"failure":{"kind":"timeout","at":${where()}}}` : undefined
     }
     process.stdout.on('error', () => {})
-    process.stdout.write(typeof reply === 'string' ? reply : '{"ok":false,"failure":{"kind":"lost"}}')
+    const output = typeof reply === 'string' ? reply : '{"ok":false,"failure":{"kind":"lost"}}'
+    if (collect === true) {
+      let extra = ''
+      try {
+        let report: unknown = { version: 1, stages: [] }
+        if (readMetrics !== undefined) {
+          // The reader runs in the game's realm, so it gets a time limit of its own, also after the game timed out.
+          try {
+            Object.defineProperty(realm, settings.metrics, { value: readMetrics, configurable: true })
+            const text: unknown = new vm.Script(`globalThis[${JSON.stringify(settings.metrics)}]()`, { filename: 'threejam-metrics', importModuleDynamically }).runInContext(realm, { timeout: 1000 })
+            if (typeof text !== 'string') throw new Error('metrics are not text')
+            if (Buffer.byteLength(text) > 64 * 1024) throw new Error('metrics are too large')
+            report = JSON.parse(text)
+          } finally {
+            Reflect.deleteProperty(realm, settings.metrics)
+          }
+        }
+        extra = `\n${JSON.stringify([report, { version: 1, stages: evaluation === undefined ? [] : [evaluation] }])}`
+        if (Buffer.byteLength(extra) > 64 * 1024) extra = ''
+      } catch {
+        // A game that broke the built-in objects metrics use loses its metrics, not its result.
+      }
+      process.stdout.write(output + extra)
+    } else process.stdout.write(output)
   })
 }
 
-const CHILD = `(${child.toString()})(${JSON.stringify({ key: SANDBOX, bundle: BUNDLE })})`
+const CHILD = `(${child.toString()})(${JSON.stringify({ key: SANDBOX, bundle: BUNDLE, metrics: SANDBOX_METRICS })})`
 
 const SHELL = '/bin/sh'
 // The shell forks a watcher into the child's new process group, then becomes the child. Only this process holds the other end of the watcher's pipe, so it closes when this process ends, however it ends, and the watcher then removes the folder it was given, if any, and kills its group, which lasts as long as the watcher does, so the kill can't reach another process.
@@ -407,10 +473,16 @@ function runnable(file: string): boolean {
 function inChild({ code, request, timeout, cancel, every }: { code: string; request: string; timeout: number; cancel?: AbortSignal; every?: number }): Promise<string> {
   return new Promise((done, fail) => {
     if (cancel?.aborted) return fail(new Error('the run was cancelled'))
+    const collector = metrics.collector
     const runner = spawnTied(process.execPath, [...SANDBOX_FLAGS, '-e', CHILD], { env: sandboxEnv() })
     const out: Buffer[] = []
+    const trailer: Buffer[] = []
     const errors: Buffer[] = []
     let bytes = 0
+    let replyBytes = 0
+    let trailerBytes = 0
+    let separated = false
+    let dropped = false
     let stopped: Error | undefined
     const stop = (error: Error) => {
       stopped ??= error
@@ -421,6 +493,32 @@ function inChild({ code, request, timeout, cancel, every }: { code: string; requ
     const timer = setTimeout(() => stop(new LimitError('TIMEOUT', `the game ran past the ${timeout / 1000} s time limit and had to be stopped; ${MORE_TIME}`)), timeout + GRACE_MS)
     runner.stdout.on('data', (chunk: Buffer) => {
       bytes += chunk.length
+      if (collector !== undefined) {
+        let rest: Buffer | undefined
+        if (separated) rest = chunk
+        else {
+          const newline = chunk.indexOf(10)
+          const reply = newline === -1 ? chunk : chunk.subarray(0, newline)
+          replyBytes += reply.length
+          if (replyBytes > MAX_REPLY_BYTES) {
+            stop(new LimitError('OUTPUT_TOO_LARGE', `the run's output passed ${MAX_REPLY_BYTES / 1024 / 1024} MB; print less with --only, a larger --every, or --until`))
+            return
+          }
+          out.push(reply)
+          if (newline !== -1) {
+            separated = true
+            rest = chunk.subarray(newline + 1)
+          }
+        }
+        if (rest !== undefined && !dropped) {
+          trailerBytes += rest.length + (trailer.length === 0 ? 1 : 0)
+          if (trailerBytes > MAX_METRICS_BYTES) {
+            dropped = true
+            trailer.length = 0
+          } else trailer.push(rest)
+        }
+        return
+      }
       if (bytes <= MAX_REPLY_BYTES) out.push(chunk)
       else stop(new LimitError('OUTPUT_TOO_LARGE', `the run's output passed ${MAX_REPLY_BYTES / 1024 / 1024} MB; print less with --only, a larger --every, or --until`))
     })
@@ -435,10 +533,21 @@ function inChild({ code, request, timeout, cancel, every }: { code: string; requ
       clearTimeout(timer)
       cancel?.removeEventListener('abort', cancelled)
       if (stopped !== undefined) fail(stopped)
-      else if (status === 0 && bytes > 0) done(Buffer.concat(out).toString('utf8'))
+      else if (status === 0 && bytes > 0) {
+        const text = Buffer.concat(out).toString('utf8')
+        if (collector !== undefined && separated && !dropped) {
+          try {
+            const reports: unknown = JSON.parse(Buffer.concat(trailer).toString('utf8'))
+            if (Array.isArray(reports)) for (const report of reports) collector.merge(report, 'sandbox')
+          } catch {
+            // Metrics that can't be read leave the game's result as it is.
+          }
+        }
+        done(text)
+      }
       else fail(crashed(Buffer.concat(errors).toString('utf8'), signal ?? `exit code ${status}`, every))
     })
-    runner.stdin.end(JSON.stringify({ code, request, timeout }))
+    runner.stdin.end(JSON.stringify(collector === undefined ? { code, request, timeout } : { code, request, timeout, metrics: true }))
   })
 }
 

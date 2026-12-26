@@ -85,12 +85,12 @@ const UNRECORDED: MetricSpan = { sampled: false, end() {} }
 
 export const metrics: { collector: MetricsCollector | undefined } = { collector: undefined }
 
-export function startMetrics(options: { readonly source?: MetricSource; readonly probes?: MetricProbes } = {}): MetricsCollector {
+export function startMetrics(options: { readonly source?: MetricSource; readonly probes?: MetricProbes; readonly startupRecorded?: boolean } = {}): MetricsCollector {
   if (metrics.collector !== undefined) throw new Error('performance metrics are already being collected')
   const probes = options.probes ?? platform
   if (probes === undefined) throw new Error('this runtime has no clock for performance metrics')
   const source = options.source ?? (typeof document === 'undefined' ? 'node' : 'browser')
-  const collector = new MetricsCollector(source, probes)
+  const collector = new MetricsCollector(source, probes, options.startupRecorded === true)
   metrics.collector = collector
   return collector
 }
@@ -101,9 +101,11 @@ export class MetricsCollector {
   readonly #tracks = dictionary<MetricSource, Partial<Record<MetricStage, Track>>>()
   #stopped = false
 
-  constructor(source: MetricSource, probes: MetricProbes) {
+  constructor(source: MetricSource, probes: MetricProbes, startupRecorded = false) {
     this.source = source
     this.#probes = probes
+    // The sandbox child records the loading of the bundle as the first startup call.
+    if (startupRecorded) this.#track(source, 'startup').started = 1
   }
 
   begin(stage: MetricStage, probes: MetricProbes = this.#probes): MetricSpan {
@@ -189,10 +191,13 @@ export class MetricsCollector {
   }
 
   // Adds what a sandbox or a page collected, which the parent checks since the game ran in that realm.
-  merge(value: unknown): boolean {
+  merge(value: unknown, expected?: MetricSource): boolean {
     if (this.#stopped) return false
     const report = parseMetrics(value)
     if (report === undefined) return false
+    if (expected !== undefined) {
+      for (let i = 0; i < report.stages.length; i++) if (report.stages[i].source !== expected) return false
+    }
     for (let i = 0; i < report.stages.length; i++) {
       const stage = report.stages[i]
       const track = this.#track(stage.source, stage.stage)
@@ -354,6 +359,25 @@ function addMemory(into: MutableMemory | null, next: MemoryMetrics | null): Muta
   into.deltaBytes += next.deltaBytes
   into.lastBytes = next.lastBytes
   return into
+}
+
+// Writes the report without JSON.stringify, which would call a toJSON that game code added to Object.prototype.
+export function stringifyMetrics(report: MetricsReport): string {
+  let text = '{"version":1,"stages":['
+  for (let i = 0; i < report.stages.length; i++) {
+    const stage = report.stages[i]
+    if (i > 0) text += ','
+    text += `{"source":"${stage.source}","stage":"${stage.stage}","count":${numberText(stage.count)},"failures":${numberText(stage.failures)},"totalMs":${numberText(stage.totalMs)},"minMs":${numberText(stage.minMs)},"maxMs":${numberText(stage.maxMs)},"heap":${memoryText(stage.heap)},"rss":${memoryText(stage.rss)}}`
+  }
+  return text + ']}'
+}
+
+function memoryText(memory: MemoryMetrics | null): string {
+  return memory === null ? 'null' : `{"peakBytes":${numberText(memory.peakBytes)},"deltaBytes":${numberText(memory.deltaBytes)},"lastBytes":${numberText(memory.lastBytes)}}`
+}
+
+function numberText(value: number): string {
+  return isFiniteNumber(value) ? `${value}` : 'null'
 }
 
 export function parseMetrics(value: unknown): MetricsReport | undefined {
