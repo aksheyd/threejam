@@ -1,6 +1,7 @@
 import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { after } from 'node:test'
 import type { Browser, Page } from 'puppeteer-core'
 import { buildPage, serve } from '../src/serve.ts'
 import { findChrome, removeProfile } from '../src/chrome.ts'
@@ -45,21 +46,31 @@ function remove(temp: string, profile: string): void {
   }
 }
 
-// Opens a game's page in Chrome for one test, and closes Chrome, the server, and the page however the test ends.
+// One Chrome for the game pages of a test file, started by the first such test and closed after the file's tests.
+let shared: Promise<TestChrome> | undefined
+after(async () => {
+  await (await shared?.catch(() => undefined))?.close()
+})
+
+export function sharedChrome(): Promise<TestChrome> {
+  shared ??= testChrome()
+  return shared
+}
+
+// Opens a game's page in a tab of its own, and closes the tab, the server, and the page however the test ends.
 export async function withGamePage<T>(dir: string, use: (tab: Page) => Promise<T>): Promise<T> {
   const page = await buildPage({ dir, config: { mode: 'shot' } })
   let server: Awaited<ReturnType<typeof serve>> | undefined
-  let chrome: TestChrome | undefined
+  let tab: Page | undefined
   try {
     server = await serve({ page })
-    chrome = await testChrome()
-    const tab = await chrome.browser.newPage()
+    tab = await (await sharedChrome()).browser.newPage()
     await openPage(tab, server.url)
     await tab.waitForFunction('window.engine !== undefined', { timeout: 10_000 })
     return await use(tab)
   } finally {
     try {
-      await chrome?.close()
+      if (tab !== undefined && !tab.isClosed()) await tab.close()
     } finally {
       try {
         await server?.close()

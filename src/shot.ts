@@ -2,8 +2,9 @@ import type { InputOptions } from './input.ts'
 import { ChildProcess, spawn } from 'node:child_process'
 import { subscribe, unsubscribe } from 'node:diagnostics_channel'
 import { once } from 'node:events'
-import { accessSync, constants, mkdtempSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { accessSync, constants, lstatSync, mkdtempSync, rmSync, statSync } from 'node:fs'
 import { tmpdir } from 'node:os'
+import { Socket } from 'node:net'
 import { dirname, join, resolve, sep } from 'node:path'
 import { finished } from 'node:stream/promises'
 import type { Browser, CDPSession, Page } from 'puppeteer-core'
@@ -191,9 +192,12 @@ async function drawFrames({ dir, at, out, seed, press, hold, pointer, look, driv
       server = await serve({ page })
       const watched = process.platform === 'win32' || process.argv.slice(2).includes('--mcp')
       profile = mkdtempSync(join(tmpdir(), watched ? `threejam-chrome-${process.pid}_` : 'threejam-chrome-'))
-      if (watched && process.argv.slice(2).includes('--mcp')) startExitCleanup()
+      if (watched && process.argv.slice(2).includes('--mcp')) {
+        exitCleanup ??= cleanProfilesAfterExit()
+        sendCleanup(exitCleanup, { profile: resolve(profile) })
+      }
       temp = shotTemp()
-      if (watched && temp !== undefined) writeFileSync(join(profile, 'threejam-temp'), resolve(temp))
+      if (exitCleanup !== undefined && temp !== undefined) sendCleanup(exitCleanup, { profile: resolve(profile), temp: resolve(temp) })
       browser = await launchChrome(chrome, { profile, ...(temp === undefined ? {} : { temp }), protocolTimeout: callLimit(timeout), signal: killer.signal, ...(collector === undefined ? {} : { switches: ['--enable-precise-memory-info'] }) })
       socket = socketFolder(profile)
       tab = await unlessKilled(killer.signal, browser.newPage())
@@ -305,12 +309,23 @@ async function drawFrames({ dir, at, out, seed, press, hold, pointer, look, driv
     try {
       await page.dispose()
     } finally {
-      if (profile !== undefined) removeProfile(profile, socket)
       if (temp !== undefined) {
         try {
           rmSync(temp, { recursive: true, force: true, maxRetries: 5 })
         } catch {
           // Chrome's helpers may still hold a file; the shot itself has ended.
+        }
+      }
+      if (profile !== undefined) {
+        removeProfile(profile, socket)
+        if (exitCleanup !== undefined) {
+          try {
+            if (lstatSync(profile, { throwIfNoEntry: false }) === undefined && (temp === undefined || lstatSync(temp, { throwIfNoEntry: false }) === undefined)) {
+              sendCleanup(exitCleanup, { done: resolve(profile) })
+            }
+          } catch {
+            // The cleanup process checks the folders again when this process ends.
+          }
         }
       }
     }
@@ -426,62 +441,109 @@ export function unlessStopped<T>(call: () => Promise<T>): Promise<T> {
 }
 
 // An MCP client can kill its server at any time; a separate process removes the profiles this server leaves.
-let exitCleanupStarted = false
+let exitCleanup: ChildProcess | undefined
 
-function startExitCleanup(): void {
-  if (exitCleanupStarted) return
-  exitCleanupStarted = true
-  cleanProfilesAfterExit()
+export type CleanupMessage =
+  | { readonly profile: string; readonly temp?: string }
+  | { readonly done: string }
+
+export function sendCleanup(helper: ChildProcess, message: CleanupMessage): void {
+  const pipe = helper.stdin
+  if (pipe === null || pipe.destroyed || !pipe.writable) return
+  const absolute = 'done' in message ? { done: resolve(message.done) } : { profile: resolve(message.profile), ...(message.temp === undefined ? {} : { temp: resolve(message.temp) }) }
+  const line = `${JSON.stringify(absolute)}\n`
+  try {
+    pipe.write(line)
+  } catch {
+    // Without the cleanup process, this process still removes its own folders when the shot ends.
+  }
+  if (pipe instanceof Socket) pipe.unref()
 }
 
-export function cleanProfilesAfterExit(pid = process.pid, dir = tmpdir()): ChildProcess {
+export function cleanProfilesAfterExit(): ChildProcess {
   const script = `
 const fs = require('node:fs');
 const path = require('node:path');
-const pid = Number(process.argv[1]);
-const dir = process.argv[2];
+const folders = new Map();
+let pending = '';
 function linked(read) {
   try { return read(); } catch { return undefined; }
+}
+// Only a folder of this user's that other users can't change is safe to read links from or to remove.
+function privateFolder(folder) {
+  const stat = fs.lstatSync(folder, { throwIfNoEntry: false });
+  if (stat === undefined) return false;
+  if (!stat.isDirectory()) return false;
+  if (process.geteuid !== undefined && (stat.uid !== process.geteuid() || (stat.mode & 0o022) !== 0)) return false;
+  return true;
 }
 function clean(attempt) {
   let failed = false;
   let found = false;
-  try {
-    for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
-      if (!entry.isDirectory() || !entry.name.startsWith('threejam-chrome-' + pid + '_')) continue;
-      found = true;
-      const profile = path.join(dir, entry.name);
-      try {
+  for (const entry of folders.values()) {
+    const { profile, temp } = entry;
+    try {
+      if (privateFolder(profile)) {
+        found = true;
         const link = linked(() => fs.readlinkSync(path.join(profile, 'SingletonSocket')));
         if (link !== undefined) {
           const socket = path.dirname(path.resolve(profile, link));
-          if (/^(com\\.google\\.Chrome|org\\.chromium\\.Chromium)\\.\\w{6}$/.test(path.basename(socket))) {
+          if (/^(com\\.google\\.Chrome|org\\.chromium\\.Chromium)\\.\\w{6}$/.test(path.basename(socket)) && privateFolder(socket)) {
             for (const name of ['SingletonSocket', 'SingletonCookie']) fs.rmSync(path.join(socket, name), { force: true });
             try { fs.rmdirSync(socket); } catch {}
           }
         }
-        const temp = linked(() => fs.readFileSync(path.join(profile, 'threejam-temp'), 'utf8'));
-        if (temp !== undefined && path.isAbsolute(temp)) fs.rmSync(temp, { recursive: true, force: true, maxRetries: 3 });
-        fs.rmSync(profile, { recursive: true, force: true, maxRetries: 3 });
-      } catch { failed = true; }
-    }
-  } catch {}
+      }
+    } catch { failed = true; }
+    try {
+      if (temp !== undefined && privateFolder(temp)) {
+        found = true;
+        fs.rmSync(temp, { recursive: true, force: true, maxRetries: 3 });
+      }
+    } catch { failed = true; }
+    try {
+      if (privateFolder(profile)) fs.rmSync(profile, { recursive: true, force: true, maxRetries: 3 });
+    } catch { failed = true; }
+  }
   if (failed && attempt < 20) setTimeout(() => clean(attempt + 1), 250);
   else if (found && attempt === 0) setTimeout(() => clean(1), 500);
 }
-function check() {
-  try { process.kill(pid, 0); }
-  catch (error) {
-    if (error.code === 'ESRCH') return clean(0);
+// The server alone writes to this pipe, which closes however the server ends.
+process.stdin.setEncoding('utf8');
+process.stdin.on('data', (chunk) => {
+  pending += chunk;
+  let end;
+  while ((end = pending.indexOf('\\n')) !== -1) {
+    const line = pending.slice(0, end);
+    pending = pending.slice(end + 1);
+    const message = JSON.parse(line);
+    if (typeof message.done === 'string') folders.delete(message.done);
+    else if (typeof message.profile === 'string') {
+      const entry = folders.get(message.profile) || { profile: message.profile };
+      if (typeof message.temp === 'string') entry.temp = message.temp;
+      folders.set(message.profile, entry);
+    }
   }
-  setTimeout(check, 100);
+});
+let started = false;
+function finish() {
+  if (started) return;
+  started = true;
+  clean(0);
 }
-check();
+process.stdin.on('end', finish);
+process.stdin.on('close', finish);
 `
   const env = { ...process.env }
   delete env.NODE_OPTIONS
-  const helper = spawn(process.execPath, ['-e', script, String(pid), dir], { detached: true, stdio: 'ignore', windowsHide: true, cwd: dirname(process.execPath), env })
+  const helper = spawn(process.execPath, ['-e', script], { detached: true, stdio: ['pipe', 'ignore', 'ignore'], windowsHide: true, cwd: dirname(process.execPath), env })
   helper.once('error', () => {})
+  helper.stdin?.on('error', () => {})
+  helper.once('exit', () => {
+    helper.stdin?.destroy()
+    if (exitCleanup === helper) exitCleanup = undefined
+  })
+  if (helper.stdin instanceof Socket) helper.stdin.unref()
   helper.unref()
   return helper
 }

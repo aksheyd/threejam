@@ -4,7 +4,7 @@ import { pathToFileURL } from 'node:url'
 import { resolve } from 'node:path'
 import { exportGame } from '../src/export.ts'
 import { openPage } from '../src/shot.ts'
-import { CHROME, testChrome, withGamePage } from './chrome.ts'
+import { CHROME, sharedChrome, withGamePage } from './chrome.ts'
 import { folder } from './games.ts'
 
 test('text wider than the largest texture keeps the pixels of its beginning and end', { skip: !CHROME && 'needs Chrome' }, async () => {
@@ -67,9 +67,8 @@ test('an exported page redraws at the new device pixel ratio when only that rati
   const dir = folder({ 'game.ts': "import { defineGame } from 'threejam'\nexport default defineGame({ entities: {}, update() {} })\n" })
   const file = resolve(dir, 'ratio.html')
   await exportGame({ dir, out: file })
-  const chrome = await testChrome()
+  const tab = await (await sharedChrome()).browser.newPage()
   try {
-    const tab = await chrome.browser.newPage()
     await tab.setViewport({ width: 400, height: 300, deviceScaleFactor: 1 })
     await openPage(tab, pathToFileURL(file).href)
     await tab.waitForFunction('window.engine !== undefined')
@@ -80,6 +79,6 @@ test('an exported page redraws at the new device pixel ratio when only that rati
     await cdp.send('Emulation.setDeviceMetricsOverride', { width: 400, height: 300, deviceScaleFactor: 1, mobile: false })
     await tab.waitForFunction(() => document.querySelector('canvas')?.width === 400, { timeout: 5000 })
   } finally {
-    await chrome.close()
+    await tab.close()
   }
 })

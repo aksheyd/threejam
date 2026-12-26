@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { Session, type Controls, type EntitiesOf, type Key, type Point3, type World } from 'threejam'
+import { Session, type Controls, type EntityState, type EntitiesOf, type Key, type Point3, type World } from 'threejam'
 import autopilot from './autopilot.ts'
 import game, { TOTAL_ENEMIES, WAVES, WEAPON_IDS, WEAPONS, type WeaponId } from './game.ts'
 import { BLOCKS, HALF_X, blocked, wrap } from './level.ts'
@@ -358,13 +358,30 @@ function assertFresh(h: Harness): void {
   assert.ok(w.pickups.every((p) => p.visible))
 }
 
-test('the autopilot clears every wave, and victory restarts the whole game', () => {
+// Both full-game tests use the same first run; each can also run on its own.
+let recorded: ReturnType<typeof recordFullGame> | undefined
+function recordFullGame() {
   const h = harness(false)
   const waves = new Set<number>()
+  const states = new Map<number, EntityState[]>()
+  let reused = false
+  let collected = false
   while (h.s.tick < 7200 && h.w.match.state === 'play') {
     h.s.step(h.s.drive(autopilot))
     waves.add(h.w.match.wave)
+    if (h.w.match.kills > h.w.graves.length) reused = true
+    if (h.w.pickups.some((p) => !p.visible)) collected = true
+    if (h.s.tick % 300 === 0) states.set(h.s.tick, structuredClone(h.s.state()))
   }
+  return { h, waves, states, reused, collected, ticks: h.s.tick, outcome: h.w.match.state, wave: h.w.match.wave, final: structuredClone(h.s.state()), sounds: structuredClone(h.s.sounds) }
+}
+function fullGame() {
+  recorded ??= recordFullGame()
+  return recorded
+}
+
+test('the autopilot clears every wave, and victory restarts the whole game', () => {
+  const { h, waves } = fullGame()
   assert.equal(h.w.match.state, 'won')
   assert.deepEqual([...waves], WAVES.map((_, i) => i + 1))
   assert.equal(h.w.match.kills, TOTAL_ENEMIES)
@@ -406,24 +423,21 @@ test('defeat shows its screen, and defeat and manual restarts restore the game',
 })
 
 test('the same seed and inputs produce the same full game', () => {
-  const a = harness(false)
+  const a = fullGame()
   const b = harness(false)
-  let reused = false
-  let collected = false
-  while (a.s.tick < 7200 && a.w.match.state === 'play') {
-    a.s.step(a.s.drive(autopilot))
+  while (b.s.tick < 7200 && b.w.match.state === 'play') {
     b.s.step(b.s.drive(autopilot))
-    if (a.w.match.kills > a.w.graves.length) reused = true
-    if (a.w.pickups.some((p) => !p.visible)) collected = true
-    if (a.s.tick % 300 === 0) assert.deepEqual(a.s.state(), b.s.state())
+    if (b.s.tick % 300 === 0) assert.deepEqual(b.s.state(), a.states.get(b.s.tick))
   }
-  assert.equal(a.w.match.state, 'won')
+  assert.equal(b.s.tick, a.ticks)
+  assert.equal(a.outcome, 'won')
+  assert.equal(a.wave, WAVES.length)
   assert.equal(b.w.match.state, 'won')
-  assert.equal(a.w.match.wave, WAVES.length)
-  assert.equal(reused, true)
-  assert.equal(collected, true)
-  assert.deepEqual(a.s.state(), b.s.state())
-  assert.deepEqual(a.s.sounds, b.s.sounds)
+  assert.equal(b.w.match.wave, WAVES.length)
+  assert.equal(a.reused, true)
+  assert.equal(a.collected, true)
+  assert.deepEqual(b.s.state(), a.final)
+  assert.deepEqual(b.s.sounds, a.sounds)
 })
 
 test('a rusher that sees the player over low cover walks around it', () => {

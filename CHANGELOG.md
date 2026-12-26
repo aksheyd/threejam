@@ -33,6 +33,7 @@ Every release of [`threejam`](https://www.npmjs.com/package/threejam), newest fi
 
 ### Fixed
 
+- When an MCP server is killed, cleanup removes only the screenshot folders that server created, including temporary folders left if it was killed during cleanup.
 - Trimming the sounds a page keeps no longer calls array methods that a game replaced.
 - `Math.hypot` rejects BigInt values as the platform does, and `pick()` recognizes parts by their naming in copied state.
 - A missing entry in an array of parts gives an error naming that part, and the portable `Math.hypot` reports the same function length as the platform's.

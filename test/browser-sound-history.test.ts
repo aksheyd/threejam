@@ -4,7 +4,7 @@ import { test } from 'node:test'
 import { pathToFileURL } from 'node:url'
 import { exportGame } from '../src/export.ts'
 import { openPage } from '../src/shot.ts'
-import { CHROME, testChrome } from './chrome.ts'
+import { CHROME, sharedChrome } from './chrome.ts'
 import { folder } from './games.ts'
 
 test('an exported page keeps its latest sounds and starts a new history on reset', { skip: !CHROME && 'needs Chrome' }, async () => {
@@ -21,9 +21,8 @@ export default defineGame({
   })
   const file = resolve(dir, 'sounds.html')
   await exportGame({ dir, out: file })
-  const chrome = await testChrome()
+  const tab = await (await sharedChrome()).browser.newPage()
   try {
-    const tab = await chrome.browser.newPage()
     await openPage(tab, pathToFileURL(file).href)
     await tab.waitForFunction('window.engine !== undefined')
     const result = await tab.evaluate(() => {
@@ -39,6 +38,6 @@ export default defineGame({
     })
     assert.deepEqual(result, { before: 10000, after: 10000, first: 'blip', last: 'coin', coins: 1001, reset: 0 })
   } finally {
-    await chrome.close()
+    await tab.close()
   }
 })
