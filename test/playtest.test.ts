@@ -263,8 +263,24 @@ test('when a signal stops run --record, run waits a moment for the parts of the 
   try {
     await until('run to take both parts', () => late.answered.includes('100 Continue') && stalled.answered.includes('100 Continue'))
     run.kill('SIGTERM')
-    // Well past when run would save the playtest if it didn't wait.
-    await new Promise((done) => setTimeout(done, 200))
+    // The server stops taking new connections once it starts to stop.
+    const deadline = Date.now() + 10_000
+    for (;;) {
+      const refused = await new Promise<boolean>((done) => {
+        const probe = connect(Number(url.port), '127.0.0.1')
+        probe.once('connect', () => {
+          probe.destroy()
+          done(false)
+        })
+        probe.once('error', () => {
+          probe.destroy()
+          done(true)
+        })
+      })
+      if (refused) break
+      assert.ok(Date.now() < deadline, 'run did not stop taking connections')
+      await new Promise((done) => setTimeout(done, 10))
+    }
     late.socket.write(late.rest)
     const code = await Promise.race([exited, new Promise((done) => setTimeout(() => done('still running 10 s after its SIGTERM'), 10_000).unref())])
     const statuses = (answered: string) => answered.split('\r\n').filter((line) => line.startsWith('HTTP/'))

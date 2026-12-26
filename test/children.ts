@@ -115,3 +115,22 @@ export function mcp(signal: AbortSignal, cwd = ROOT, env?: NodeJS.ProcessEnv) {
   })
   return { ready, request, details: () => `replies: ${JSON.stringify(replies)}; stderr: ${errors}; server exit: ${server.exitCode ?? server.signalCode ?? 'running'}`, notify: (method: string, params: object) => send({ method, params }), close: () => stopTree(server), kill: (signal: NodeJS.Signals) => server.kill(signal), end: () => server.stdin.end(), exited, pid: server.pid }
 }
+
+// The processes a process started, on every platform.
+export function childrenOf(parent: number | undefined): { pid: number; command: string }[] {
+  if (parent === undefined) return []
+  if (process.platform === 'win32') {
+    const script = `Get-CimInstance Win32_Process -Filter "ParentProcessId = ${parent}" | ForEach-Object { "$($_.ProcessId) $($_.CommandLine)" }`
+    const result = spawnSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-EncodedCommand', Buffer.from(script, 'utf16le').toString('base64')], { encoding: 'utf8', maxBuffer: 16 * 1024 * 1024 })
+    if (result.status !== 0) throw new Error(`couldn't list processes: ${result.error?.message ?? result.stderr}`)
+    return result.stdout.split(/\r?\n/).filter((line) => line.trim() !== '').map((line) => {
+      const at = line.indexOf(' ')
+      return at < 0 ? { pid: Number(line), command: '' } : { pid: Number(line.slice(0, at)), command: line.slice(at + 1) }
+    })
+  }
+  const { stdout } = spawnSync('ps', ['-A', '-o', 'pid=,ppid=,args='], { encoding: 'utf8' })
+  return stdout.split('\n').flatMap((line) => {
+    const match = /^\s*(\d+)\s+(\d+)\s+(.*)$/.exec(line)
+    return match !== null && Number(match[2]) === parent ? [{ pid: Number(match[1]), command: match[3] }] : []
+  })
+}

@@ -1194,7 +1194,7 @@ test("driven as OpenAI's develop-web-game client drives a game, with its own adv
     const { errors } = watch(tab)
     await tab.evaluateOnNewDocument(clientShim)
     await openPage(tab, server.url, { waitUntil: 'domcontentloaded' })
-    await new Promise((wait) => setTimeout(wait, 500))
+    await tab.waitForFunction(() => window.engine !== undefined, { timeout: 10_000 })
     await tab.evaluate(() => window.dispatchEvent(new Event('resize')))
     const canvas = await (await tab.$('canvas'))?.boundingBox()
     assert.ok(canvas)

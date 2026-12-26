@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict'
 import { spawn, spawnSync } from 'node:child_process'
+import { randomUUID } from 'node:crypto'
 import { closeSync, constants, existsSync, mkdirSync, mkdtempSync, openSync, readdirSync, rmSync, symlinkSync, writeFileSync, writeSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, relative, sep } from 'node:path'
@@ -165,9 +166,8 @@ test("a runtime import of three fails in check, sim, and the page, pointing to t
 test('a game or driver placed inside the engine directory cannot import a file outside the folders', () => {
   const outside = folder({ 'keep.txt': 'x' }).abs
   writeFileSync(join(outside, 'engine-secret.ts'), "export const tag = 'CANARY-ENGINE-TRUST'\n")
-  const probe = join(ROOT, 'src', '.sandbox-engine-probe')
+  const probe = mkdtempSync(join(ROOT, 'src', '.sandbox-engine-probe-'))
   made.push(probe)
-  mkdirSync(probe, { recursive: true })
   const importOutside = `import { tag } from '${join(outside, 'engine-secret.ts').replaceAll('\\', '/')}'`
 
   const normal = folder({ 'game.ts': game('') })
@@ -547,7 +547,9 @@ test("game code in sim's realm finds the stand-ins a page gives it for crypto an
 test("check reads only declaration files from ThreeJam's type packages, not other files there or the code packages those types name", () => {
   const types = join(ROOT, 'node_modules', '@types', 'three')
   const code = join(ROOT, 'node_modules', 'fflate')
-  const planted = [join(types, 'tj-canary.ts'), ...(existsSync(join(code, 'package.json')) ? [join(code, 'tj-canary.ts')] : [])]
+  // Other checkouts can share this node_modules folder and run the same test at once.
+  const name = `tj-canary-${randomUUID()}.ts`
+  const planted = [join(types, name), ...(existsSync(join(code, 'package.json')) ? [join(code, name)] : [])]
   try {
     for (const file of planted) {
       const canary = `CANARY-${relative(ROOT, file).replace(/\W+/g, '-')}`

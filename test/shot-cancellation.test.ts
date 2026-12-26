@@ -1,18 +1,17 @@
 import assert from 'node:assert/strict'
-import { spawnSync } from 'node:child_process'
 import { existsSync, mkdtempSync, readdirSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
 import { SEEDS_AT_ONCE } from '../src/load.ts'
 import { ROOT } from '../src/package.ts'
-import { mcp } from './children.ts'
+import { childrenOf, mcp } from './children.ts'
 import { CHROME } from './chrome.ts'
 import { folder } from './games.ts'
 import { trackSandboxes } from './mcp-sandboxes.ts'
 import { until } from './until.ts'
 
-test('cancelling an MCP screenshot closes its Chrome and leaves another screenshot running', { skip: (!CHROME && 'needs Chrome') || (process.platform === 'win32' && 'ps lists the processes on macOS and Linux') }, async (t) => {
+test('cancelling an MCP screenshot closes its Chrome and leaves another screenshot running', { skip: !CHROME && 'needs Chrome' }, async (t) => {
   const temp = mkdtempSync(join(tmpdir(), 'threejam-cancel-'))
   const dir = folder({
     'game.ts': "import { defineGame } from 'threejam'\nexport default defineGame({ entities: {}, update() {} })\n",
@@ -20,10 +19,9 @@ test('cancelling an MCP screenshot closes its Chrome and leaves another screensh
   })
   // Both screenshots need to run at the same time.
   const env = SEEDS_AT_ONCE < 2 ? trackSandboxes(t, 2).env : process.env
-  const server = mcp(t.signal, ROOT, { ...env, TMPDIR: temp })
+  const server = mcp(t.signal, ROOT, { ...env, TMPDIR: temp, TMP: temp, TEMP: temp })
   const chrome = () => {
-    const { stdout } = spawnSync('ps', ['-A', '-o', 'pid=,ppid=,args='], { encoding: 'utf8' })
-    return stdout.split('\n').map((line) => line.trim().split(/\s+/)).filter(([, ppid, ...args]) => Number(ppid) === server.pid && args.join(' ').includes('--user-data-dir=')).map(([pid]) => Number(pid))
+    return childrenOf(server.pid).filter((child) => child.command.includes('--user-data-dir=')).map((child) => child.pid)
   }
   try {
     await server.ready
@@ -48,6 +46,6 @@ test('cancelling an MCP screenshot closes its Chrome and leaves another screensh
     assert.equal(existsSync(join(temp, 'normal.png')), true)
   } finally {
     server.close()
-    rmSync(temp, { recursive: true, force: true })
+    rmSync(temp, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 })
   }
 })

@@ -55,67 +55,68 @@ Every release of [`threejam`](https://www.npmjs.com/package/threejam), newest fi
 - `Math.hypot` gives the same result in every browser during `start`, `update`, and drivers.
 - On macOS, `run` opens its window without accessing the user's keychain, so the window loads when the home folder has no keychain.
 
+- On Windows, stopping a screenshot no longer prints a `taskkill` error when a browser process has already ended.
+- A mouse button and a finger on the screen hold `Mouse` independently, and `engine.reset()` drops a tap that was released before the reset while keeping keys that are still held.
+- Pressing Esc again after ending a run shows one notice and ends the session once.
+- A watched page reports a deleted `game.ts` once.
+- Skinned GLB points and lines are drawn and follow their bones; a custom view finds them as `THREE.Points` and `THREE.Line` objects.
+- Models on the HUD show their own colors and textures without lighting, as solid shapes on the HUD do.
+- `THREEJAM_METRICS` refuses to replace a game's files or another output of the same command, including when `benchmark` refuses a shared output file.
+- `new` recognizes a project whose `package.json` starts with a UTF-8 byte order mark, as Windows editors can write.
+- An unreadable game folder fails with `IO_ERROR` and `permission denied`, and an unreadable exported asset gives the same reason as `check`.
+
+- A rigid distance joint of length zero keeps its two anchors together in every direction.
+- Text wider than the largest texture the browser takes is drawn whole, and the browser resizes the canvas when only the device pixel ratio changes.
+- `engine.reset()` in the browser refuses scripted input given without `ticks`, keeps the previous session when the new one's `start` fails, and starts each session without the globals an earlier session defined.
+- Resetting a game in the browser stops the sounds that were already playing.
+- Individual MCP simulations and screenshots share the concurrency limit of simulations with several seeds, and wait their turn when it is full.
+- export and shot replace output files in one step, so another process reads either the previous file or the complete new one. Symbolic links still lead to the file that is written.
+- Cancelling an MCP call closes that call's screenshot browser and stops its type check, while other calls continue.
+- check, sim, shot, run, and export refuse asynchronous `start` and `update` callbacks in the sandbox, as the browser does.
+- GLB points, lines, line loops, and line strips without skinning are drawn as points and lines; a custom view finds them as `THREE.Points` and `THREE.Line` objects.
+- run stops a rebuild after a save that runs past its time limit, shows why, and follows the next save.
+- On Linux and macOS, sim stops a game whose sandbox uses more than 2 GB of memory, counting typed arrays and other buffers periodically as the game runs, including short runs and buffers the game never writes to. On Node 22, the sandbox may miss memory added by resizing an `ArrayBuffer` if the game never writes to that memory.
+- The first key or touch plays the sound it starts, each sound file plays as soon as it loads, and reloading a recorded page starts its recording over.
+- run saves a whole playtest when the page quits during resets, and reloads the page when an unreadable image or sound becomes readable again.
+- Breakout's ball bounces off the face of a brick it reaches near a corner, and an animation whose time grows past any finite number stops with an error.
+- An MCP client that cancels a call stops that call's simulations, including its seeds.
+- A cancelled or stopped export or screenshot writes no file, and a screenshot removes Chrome's folders even when closing its page fails.
+- shot drops open-ended `--hold` and `--look` spans that start after the captured tick, as it does other input after that tick.
+- check reports type errors in paths that hold a carriage return or a line separator, and sim keeps large fractional numbers.
+- new removes a file it could only partly write and finds the project behind a linked folder, run saves a playtest to a file with a long name, and skills add prints only structured data when asked for it.
 - Custom fields and nested data keep names such as `toString` and `__proto__`, and typed lists refuse holes.
 - A perspective camera needs a positive `near` whatever order its fields are set in, and a refused change of model leaves the previous model in place.
 - Entities and their nested data refuse changes to their prototype and attempts to make them non-extensible.
 - A failed spawn leaves the entity and its parts as they were, and two entities can't have the same name.
 - Each session keeps its own changes to built-in functions, the engine copies game data independently of those changes, and dates refuse objects that turn into strings that depend on the time zone.
 - Library sessions refuse invalid game settings, as sim does.
-- Plain arrays refuse holes, as typed lists do, and text refuses characters outside the pixel font that uppercase to one of its letters.
-- A reconstructed library game whose callbacks are used in different folders reads the same files as before when those folders hold the same assets, and otherwise fails only when it uses an image, sound file, or model, unless the caller passes a folder or the files.
-- GLB models with malformed node transforms or mesh attributes are refused, and triangle strips and fans are drawn as the triangles they describe.
-- sim gives games the same globals as a page does, and a page discards printed lines, which only sim returns.
-- check, sim, shot, run, and export refuse asynchronous `start` and `update` callbacks in the sandbox, as the browser does.
 - Raycasts take directions of any length but zero, and physics queries refuse angles that are not finite.
 - Physics changes only the entities of its own world, and only during `start` and `update`; a move that would leave an entity at an infinite position fails and leaves it where it was.
 - Long sweeps and slides hit thin obstacles, and a shape that overlaps another can move away from it.
 - An impulse that would make a velocity infinite fails and leaves the body as it was, and deleting an item from a typed list fails instead of leaving a gap.
 - Bodies wake when their support moves and a joint is relinked, joint anchors stay fixed to their entities when collider offsets change, and slow hinge motors keep turning.
 - Rays that start inside a cylinder or capsule hit it at distance 0, as they do other shapes, and physics queries refuse invalid masks, ignored entities, and sliding options; queries still take signed 32-bit masks such as `-1` and skip `null` or `undefined` entries in `ignore`.
-- A rigid distance joint of length zero keeps its two anchors together in every direction.
-- GLB points, lines, line loops, and line strips without skinning are drawn as points and lines; a custom view finds them as `THREE.Points` and `THREE.Line` objects.
 - GLB models draw their vertex colors, and changing a model's opacity keeps the transparency of its materials.
 - GLB models without declared position bounds get bounds from their positions, and sparse animation times give the animation its full length.
 - GLB models whose nodes form a cycle or have more than one parent are refused.
 - Model bounds include initial morph weights, and switching an entity's model frees the materials and animation of the model it had.
-- Text wider than the largest texture the browser takes is drawn whole, and the browser resizes the canvas when only the device pixel ratio changes.
-- run stops a rebuild after a save that runs past its time limit, shows why, and follows the next save.
-- On Linux and macOS, sim stops a game whose sandbox uses more than 2 GB of memory, counting typed arrays and other buffers periodically as the game runs, including short runs and buffers the game never writes to. On Node 22, the sandbox may miss memory added by resizing an `ArrayBuffer` if the game never writes to that memory.
 - Exported pages run games whose code holds `<!--` followed by `<script`.
 - sim, run, shot, and export refuse a broken GLB in the game folder, as `check` does.
 - Errors keep their phase when a game throws a value with no text or an error with a malformed stack, and long error messages are printed without a long pause.
 - Games and drivers import ThreeJam only as `threejam`, as documented, and each entry file must be in its own folder.
 - run shows view.ts when it is added while the game runs and stops using it when it is removed.
 - Errors in games whose folder is under node_modules name the line that failed.
-- The first key or touch plays the sound it starts, each sound file plays as soon as it loads, and reloading a recorded page starts its recording over.
-- run saves a whole playtest when the page quits during resets, and reloads the page when an unreadable image or sound becomes readable again.
-- Breakout's ball bounces off the face of a brick it reaches near a corner, and an animation whose time grows past any finite number stops with an error.
 - The page keeps a key held while any key or touch button for it is held, follows the first finger on the canvas, and clears on-screen buttons when the window loses focus.
 - The page starts without sound when audio can't start, a reset with invalid input keeps the current session, and resetting a recorded game no longer saves the session before the reset.
-- Resetting a game in the browser stops the sounds that were already playing.
-- `engine.reset()` in the browser refuses scripted input given without `ticks`, keeps the previous session when the new one's `start` fails, and starts each session without the globals an earlier session defined.
-- A mouse button and a finger on the screen hold `Mouse` independently, and `engine.reset()` drops a tap that was released before the reset while keeping keys that are still held.
-- Pressing Esc again after ending a run shows one notice and ends the session once.
-- A watched page reports a deleted `game.ts` once.
-- An MCP client that cancels a call stops that call's simulations, including its seeds.
-- A cancelled or stopped export or screenshot writes no file, and a screenshot removes Chrome's folders even when closing its page fails.
-- shot drops open-ended `--hold` and `--look` spans that start after the captured tick, as it does other input after that tick.
-- check reports type errors in paths that hold a carriage return or a line separator, and sim keeps large fractional numbers.
-- new removes a file it could only partly write and finds the project behind a linked folder, run saves a playtest to a file with a long name, and skills add prints only structured data when asked for it.
 - sim prints large whole numbers as they are, and `--fields` refuses a name that no printed entity has.
 - Moving platforms carry riders only along unlocked axes, respawned bodies drop forces queued before they respawned, and physics stops with an error when its result isn't finite.
 - Saving over a file keeps its permissions, run refuses to record into the game's game.ts or view.ts, and export reports an unreadable image as IO_ERROR.
 - new writes only new files and removes the ones it wrote if it fails, and makes a standalone project under an unrelated folder whose package.json is named threejam.
 - shot removes every temporary folder its Chrome made on Linux, even when Chrome is stopped.
-- export and shot replace output files in one step, so another process reads either the previous file or the complete new one. Symbolic links still lead to the file that is written.
-- On Windows, stopping a screenshot no longer prints a `taskkill` error when a browser process has already ended.
-- Models on the HUD show their own colors and textures without lighting, as solid shapes on the HUD do.
-- Skinned GLB points and lines are drawn and follow their bones; a custom view finds them as `THREE.Points` and `THREE.Line` objects.
-- Cancelling an MCP call closes that call's screenshot browser and stops its type check, while other calls continue.
-- Individual MCP simulations and screenshots share the concurrency limit of simulations with several seeds, and wait their turn when it is full.
-- `THREEJAM_METRICS` refuses to replace a game's files or another output of the same command, including when `benchmark` refuses a shared output file.
-- `new` recognizes a project whose `package.json` starts with a UTF-8 byte order mark, as Windows editors can write.
-- An unreadable game folder fails with `IO_ERROR` and `permission denied`, and an unreadable exported asset gives the same reason as `check`.
+- Plain arrays refuse holes, as typed lists do, and text refuses characters outside the pixel font that uppercase to one of its letters.
+- A reconstructed library game whose callbacks are used in different folders reads the same files as before when those folders hold the same assets, and otherwise fails only when it uses an image, sound file, or model, unless the caller passes a folder or the files.
+- GLB models with malformed node transforms or mesh attributes are refused, and triangle strips and fans are drawn as the triangles they describe.
+- sim gives games the same globals as a page does, and a page discards printed lines, which only sim returns.
 
 ## [0.0.8](https://github.com/aksheyd/threejam/compare/v0.0.7...v0.0.8) - 2026-12-26
 

@@ -594,7 +594,7 @@ test('the CLI writes metrics to a separate file only when asked and leaves its o
   }
 })
 
-test('the CLI creates private metrics files and keeps other output permissions', { skip: process.platform === 'win32' && 'Windows does not use POSIX file modes' }, () => {
+test('the CLI creates private metrics files and keeps other output permissions', () => {
   const tmp = join(ROOT, 'test', '.tmp')
   mkdirSync(tmp, { recursive: true })
   const dir = mkdtempSync(join(tmp, 'metrics-permissions-'))
@@ -611,7 +611,7 @@ test('the CLI creates private metrics files and keeps other output permissions',
     const mode = (path: string) => statSync(path).mode & 0o777
 
     run()
-    assert.equal(mode(file), 0o600)
+    if (process.platform !== 'win32') assert.equal(mode(file), 0o600)
 
     writeFileSync(file, 'earlier report')
     chmodSync(file, 0o666)
@@ -622,19 +622,20 @@ test('the CLI creates private metrics files and keeps other output permissions',
     const replaced = join(dir, 'replaced.txt')
     saveFile(output, 'output')
     replaceFile(replaced, 'replaced')
-    assert.deepEqual({
-      metrics: mode(file),
-      previous: mode(previous),
-      previousContent: readFileSync(previous, 'utf8'),
-      output: mode(output),
-      replaced: mode(replaced),
-    }, {
-      metrics: 0o600,
-      previous: 0o666,
-      previousContent: 'earlier report',
-      output: 0o666,
-      replaced: 0o666,
-    })
+    assert.equal(readFileSync(previous, 'utf8'), 'earlier report')
+    if (process.platform !== 'win32') {
+      assert.deepEqual({
+        metrics: mode(file),
+        previous: mode(previous),
+        output: mode(output),
+        replaced: mode(replaced),
+      }, {
+        metrics: 0o600,
+        previous: 0o666,
+        output: 0o666,
+        replaced: 0o666,
+      })
+    }
     assert.ok(parseMetrics(JSON.parse(readFileSync(file, 'utf8')))?.stages.length)
   } finally {
     process.umask(mask)

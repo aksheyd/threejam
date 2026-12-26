@@ -6,6 +6,7 @@ import { join, resolve } from 'node:path'
 import { test } from 'node:test'
 import { pathToFileURL } from 'node:url'
 import { IoError } from '../src/errors.ts'
+import { isSystemError } from '../src/fs-errors.ts'
 import { exportGame } from '../src/export.ts'
 import { replaceFile, saveFile } from '../src/output.ts'
 import { checkRecordingPlace, savePlaytest } from '../src/playtest.ts'
@@ -79,21 +80,40 @@ test('a server that cannot start releases the page and lets the process end', as
   }
 })
 
-test('saving an export or screenshot replaces the whole file and follows symbolic links', { skip: process.platform === 'win32' && 'links need privileges on Windows' }, () => {
+test('saving an export or screenshot replaces the whole file', () => {
   const dir = resolve(folder({ 'out.html': 'old' }))
   const file = join(dir, 'out.html')
-  chmodSync(file, 0o600)
-  const reader = openSync(file, 'r')
-  try {
+  if (process.platform === 'win32') {
     saveFile(file, 'new')
-    assert.equal(readFileSync(reader, 'utf8'), 'old')
     assert.equal(readFileSync(file, 'utf8'), 'new')
-    assert.equal(statSync(file).mode & 0o777, 0o600)
-  } finally {
-    closeSync(reader)
+  } else {
+    chmodSync(file, 0o600)
+    const reader = openSync(file, 'r')
+    try {
+      saveFile(file, 'new')
+      assert.equal(readFileSync(reader, 'utf8'), 'old')
+      assert.equal(readFileSync(file, 'utf8'), 'new')
+      assert.equal(statSync(file).mode & 0o777, 0o600)
+    } finally {
+      closeSync(reader)
+    }
   }
+  assert.deepEqual(readdirSync(dir), ['out.html'])
+})
+
+test('saving an export or screenshot follows symbolic links', (t) => {
+  const dir = resolve(folder({ 'out.html': 'new' }))
+  const file = join(dir, 'out.html')
   const link = join(dir, 'link.html')
-  symlinkSync('out.html', link)
+  try {
+    symlinkSync('out.html', link)
+  } catch (error) {
+    if (process.platform === 'win32' && isSystemError(error) && error.code === 'EPERM') {
+      t.skip('links need privileges on Windows')
+      return
+    }
+    throw error
+  }
   saveFile(link, 'through link')
   assert.equal(lstatSync(link).isSymbolicLink(), true)
   assert.equal(readFileSync(file, 'utf8'), 'through link')
@@ -103,9 +123,14 @@ test('saving an export or screenshot replaces the whole file and follows symboli
   assert.equal(lstatSync(dangling).isSymbolicLink(), true)
   assert.equal(readFileSync(join(dir, 'created.html'), 'utf8'), 'created')
   if (process.getuid?.() !== 0) {
-    chmodSync(file, 0o400)
-    assert.throws(() => saveFile(link, 'refused'), IoError)
-    assert.equal(readFileSync(file, 'utf8'), 'through link')
+    try {
+      chmodSync(file, 0o400)
+      assert.throws(() => saveFile(link, 'refused'), IoError)
+      assert.equal(readFileSync(file, 'utf8'), 'through link')
+    } finally {
+      // Windows refuses to remove a read-only file.
+      chmodSync(file, 0o600)
+    }
   }
   assert.deepEqual(readdirSync(dir).sort(), ['created.html', 'dangling.html', 'link.html', 'out.html'])
 })

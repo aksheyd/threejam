@@ -1,4 +1,4 @@
-import { look, spawn, type Context, type Point3 } from 'threejam'
+import { look, spawn, type Context, type Entity, type Point3 } from 'threejam'
 import { CONNECTIONS, LIMBS, RAGDOLLS, jointName } from './ragdoll.ts'
 import { GRAVITY, type FPS, type WeaponId } from './scene.ts'
 
@@ -41,13 +41,18 @@ export function clearCorpse(world: FPS, ctx: Context, slot: number): void {
   world.graves[slot].age = 0
 }
 
+// Uses a hidden member, or reuses the first one when every member is visible.
+function recycle<T extends Entity>(pool: readonly T[]): T | undefined {
+  const free = spawn(pool)
+  if (free !== undefined) return free
+  if (pool.length === 0) return undefined
+  pool[0].visible = false
+  return spawn(pool)
+}
+
 export function effect(world: FPS, point: Point3, color: string, count: number, ctx: Context): void {
   for (let i = 0; i < count; i++) {
-    let s = spawn(world.sparks)
-    if (s === undefined) {
-      world.sparks[0].visible = false
-      s = spawn(world.sparks)
-    }
+    const s = recycle(world.sparks)
     if (s === undefined) return
     s.x = normalizeZero(point.x); s.y = normalizeZero(point.y); s.z = normalizeZero(point.z)
     s.color = color; s.emissive = color
@@ -59,11 +64,7 @@ export function effect(world: FPS, point: Point3, color: string, count: number, 
 }
 
 export function tracer(world: FPS, from: Point3, to: Point3, color: string): void {
-  let t = spawn(world.tracers)
-  if (t === undefined) {
-    world.tracers[0].visible = false
-    t = spawn(world.tracers)
-  }
+  const t = recycle(world.tracers)
   if (t === undefined) return
   const dx = to.x - from.x, dy = to.y - from.y, dz = to.z - from.z
   const len = Math.sqrt(dx * dx + dy * dy + dz * dz)

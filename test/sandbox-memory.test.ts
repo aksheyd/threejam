@@ -4,7 +4,7 @@ import { totalmem } from 'node:os'
 import { threejam } from './children.ts'
 import { folder, game } from './games.ts'
 
-test('sim stops a game whose typed arrays use more memory than the sandbox allows', { skip: (process.platform !== 'linux' && process.platform !== 'darwin') || totalmem() < 4 * 1024 ** 3 }, () => {
+test('sim stops a game whose typed arrays use more memory than the sandbox allows', { skip: ((process.platform !== 'linux' && process.platform !== 'darwin') && 'the sandbox watches memory on macOS and Linux') || (totalmem() < 4 * 1024 ** 3 && 'needs 4 GB of memory') }, () => {
   const dir = folder({
     'game.ts': game({
       update: 'const kept: Float64Array[] = []; for (let i = 0; i < 48; i++) kept.push(new Float64Array(8 * 1024 * 1024).fill(1)); world.ball.x = kept.length',

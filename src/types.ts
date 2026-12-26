@@ -211,37 +211,9 @@ type Widen<T> = T extends Choice<string> | ListOf<Example> | Maybe<Example>
 // The fields I declares; in an array literal, TypeScript gives each object the others' keys as optional undefined.
 type Given<I> = { [F in keyof I]-?: [Exclude<I[F], undefined>] extends [never] ? never : F }[keyof I]
 
-type ShapeField = 'w' | 'h' | 'd' | 'shape' | 'color' | 'opacity' | 'image' | 'roughness' | 'metalness' | 'emissive' | 'emissiveIntensity' | 'wireframe' | 'castShadow' | 'receiveShadow'
-type ModelField = 'model' | 'w' | 'h' | 'd' | 'color' | 'opacity' | 'animation' | 'animSpeed' | 'animLoop' | 'animTime' | 'castShadow' | 'receiveShadow'
-type PhysicsField =
-  | 'rigidbody'
-  | 'collider'
-  | 'trigger'
-  | 'colliderSize'
-  | 'colliderOffset'
-  | 'layer'
-  | 'mask'
-  | 'vx'
-  | 'vy'
-  | 'vz'
-  | 'vYaw'
-  | 'vPitch'
-  | 'vAngle'
-  | 'mass'
-  | 'bounce'
-  | 'friction'
-  | 'linearDrag'
-  | 'angularDrag'
-  | 'gravityScale'
-  | 'lockPositionX'
-  | 'lockPositionY'
-  | 'lockPositionZ'
-  | 'lockRotation'
-  | 'lockRotationX'
-  | 'lockRotationY'
-  | 'lockRotationZ'
-  | 'grounded'
-  | 'groundedOn'
+type ShapeField = Exclude<keyof Visuals, 'text' | 'size' | 'align'>
+type ModelField = keyof ModelFields
+type PhysicsField = keyof PhysicsFields
 
 type HasPhysics<I> = [Extract<Given<I>, 'rigidbody' | 'collider'>] extends [never] ? false : true
 
@@ -334,42 +306,14 @@ export interface TriggerEvent {
   readonly other: string
 }
 
+type QueryCenter = { readonly x: number; readonly y: number; readonly z: number }
+type QueryTurn = { readonly angle?: number; readonly yaw?: number; readonly pitch?: number }
+
 export type QueryShape =
-  | {
-      readonly shape: 'box'
-      readonly x: number
-      readonly y: number
-      readonly z: number
-      readonly w: number
-      readonly h: number
-      readonly d: number
-      readonly angle?: number
-      readonly yaw?: number
-      readonly pitch?: number
-    }
-  | { readonly shape: 'sphere'; readonly x: number; readonly y: number; readonly z: number; readonly radius: number }
-  | {
-      readonly shape: 'capsule'
-      readonly x: number
-      readonly y: number
-      readonly z: number
-      readonly radius: number
-      readonly height: number
-      readonly angle?: number
-      readonly yaw?: number
-      readonly pitch?: number
-    }
-  | {
-      readonly shape: 'cylinder'
-      readonly x: number
-      readonly y: number
-      readonly z: number
-      readonly radius: number
-      readonly height: number
-      readonly angle?: number
-      readonly yaw?: number
-      readonly pitch?: number
-    }
+  | (QueryCenter & QueryTurn & { readonly shape: 'box'; readonly w: number; readonly h: number; readonly d: number })
+  | (QueryCenter & { readonly shape: 'sphere'; readonly radius: number })
+  | (QueryCenter & QueryTurn & { readonly shape: 'capsule'; readonly radius: number; readonly height: number })
+  | (QueryCenter & QueryTurn & { readonly shape: 'cylinder'; readonly radius: number; readonly height: number })
 
 export type EntityRef = string | { readonly name: string }
 
@@ -405,13 +349,8 @@ export interface RaycastHit {
   readonly trigger: boolean
 }
 
-export interface SweepHit {
-  readonly entity: string
-  readonly point: Point3
-  readonly normal: Point3
-  readonly distance: number
+export interface SweepHit extends RaycastHit {
   readonly fraction: number
-  readonly trigger: boolean
 }
 
 export interface SlideOptions extends QueryOptions {
@@ -617,35 +556,9 @@ type Placed = {
 }
 
 export type Drawable =
-  | (Placed & {
-      readonly kind: 'shape'
-      readonly w: number
-      readonly h: number
-      readonly d: number
-      readonly shape: Shape
-      readonly image: string
-      readonly roughness: number
-      readonly metalness: number
-      readonly emissive: string
-      readonly emissiveIntensity: number
-      readonly wireframe: boolean
-      readonly castShadow: boolean
-      readonly receiveShadow: boolean
-    })
+  | (Placed & { readonly kind: 'shape' } & Readonly<Pick<Visuals, ShapeField>>)
   | (Placed & { readonly kind: 'text'; readonly text: string; readonly size: number; readonly align: Align })
-  | (Placed & {
-      readonly kind: 'model'
-      readonly model: string
-      readonly w: number
-      readonly h: number
-      readonly d: number
-      readonly animation: string
-      readonly animSpeed: number
-      readonly animLoop: boolean
-      readonly animTime: number
-      readonly castShadow: boolean
-      readonly receiveShadow: boolean
-    })
+  | (Placed & { readonly kind: 'model' } & Readonly<Omit<ModelFields, 'color' | 'opacity'>>)
 
 // The camera a frame is drawn through.
 export type Eye = Readonly<Omit<Common, 'visible'> & CameraFields & { name: string }>

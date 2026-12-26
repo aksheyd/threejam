@@ -49,12 +49,12 @@ test('replacing a file with a long name writes the whole file and leaves no temp
   assert.deepEqual(readdirSync(dir), [`${'r'.repeat(240)}.ts`])
 })
 
-test('new sees the project behind a symbolic link to one of its folders', { skip: process.platform === 'win32' && 'links need privileges on Windows' }, () => {
+test('new sees the project behind a symbolic link to one of its folders', () => {
   const base = resolve(folder({}))
   const project = join(base, 'project')
   mkdirSync(join(project, 'games'), { recursive: true })
   writeFileSync(join(project, 'package.json'), JSON.stringify({ type: 'module', devDependencies: { threejam: '*' } }))
-  symlinkSync(join(project, 'games'), join(base, 'link'))
+  symlinkSync(join(project, 'games'), join(base, 'link'), 'junction')
   const created = createGame(join(base, 'link', 'fresh'))
   assert.equal(created.standalone, false)
   assert.deepEqual(readdirSync(join(project, 'games', 'fresh')).sort(), ['game.test.ts', 'game.ts'])

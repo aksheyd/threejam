@@ -2,6 +2,7 @@ import assert from 'node:assert/strict'
 import { mkdirSync, symlinkSync, writeFileSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 import { test } from 'node:test'
+import { isSystemError } from '../src/fs-errors.ts'
 import { engineFile } from '../src/package.ts'
 import { threejam } from './children.ts'
 import { folder } from './games.ts'
@@ -36,13 +37,21 @@ test('games and drivers reach the engine only through the threejam import', () =
   assert.equal(allowed.code, 0, allowed.out)
 })
 
-test('a game entry cannot link into a separate driver folder', { skip: process.platform === 'win32' && 'links need privileges on Windows' }, () => {
+test('a game entry cannot link into a separate driver folder', (t) => {
   const dir = resolve(folder({}))
   mkdirSync(join(dir, 'game'))
   mkdirSync(join(dir, 'driver'))
   writeFileSync(join(dir, 'driver', 'game.ts'), game(''))
   writeFileSync(join(dir, 'driver', 'bot.ts'), 'export default () => []\n')
-  symlinkSync(join(dir, 'driver', 'game.ts'), join(dir, 'game', 'game.ts'))
+  try {
+    symlinkSync(join(dir, 'driver', 'game.ts'), join(dir, 'game', 'game.ts'))
+  } catch (error) {
+    if (process.platform === 'win32' && isSystemError(error) && error.code === 'EPERM') {
+      t.skip('links need privileges on Windows')
+      return
+    }
+    throw error
+  }
   const run = sim(join(dir, 'game'), '--driver', join(dir, 'driver', 'bot.ts'))
   assert.equal(run.code, 1, run.out)
   assert.equal(run.json.code, 'BUILD_ERROR')

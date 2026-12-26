@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
-import { existsSync, mkdtempSync, readFileSync, readdirSync, realpathSync, statSync, writeFileSync } from 'node:fs'
+import { closeSync, constants, existsSync, mkdtempSync, openSync, readFileSync, readdirSync, realpathSync, statSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
@@ -399,11 +399,24 @@ test('run stops even while a rebuild waits on a file that never ends, like a FIF
   run.once('exit', (code, signal) => (ended = signal ?? code ?? undefined))
   await until('run to serve the page', () => out.includes('\n') || ended !== undefined, RUN_START_MS)
   writeFileSync(join(ROOT, dir, 'game.ts'), `import './stall.ts'\n${game({ update: '' })}`)
-  // Time for esbuild's watch to notice the save and start the rebuild that waits on the FIFO.
-  await new Promise((wait) => setTimeout(wait, 3000))
-  run.kill('SIGTERM')
-  await until('run to stop', () => ended !== undefined)
-  assert.deepEqual({ ended, stopped: out.endsWith('Stopped.\n') }, { ended: 0, stopped: true })
+  // A nonblocking writer opens the FIFO only once a reader has it open; keeping the writer open leaves that reader waiting.
+  let writer: number | undefined
+  try {
+    await until('the rebuild to wait on the FIFO', () => {
+      try {
+        writer = openSync(join(ROOT, dir, 'stall.ts'), constants.O_WRONLY | constants.O_NONBLOCK)
+        return true
+      } catch (error) {
+        if (error instanceof Error && 'code' in error && error.code === 'ENXIO') return false
+        throw error
+      }
+    })
+    run.kill('SIGTERM')
+    await until('run to stop', () => ended !== undefined)
+    assert.deepEqual({ ended, stopped: out.endsWith('Stopped.\n') }, { ended: 0, stopped: true })
+  } finally {
+    if (writer !== undefined) closeSync(writer)
+  }
 })
 
 test("a command that exits ends only its own esbuild's service, not another child whose arguments look like a service's", ESBUILD_UNTIED, () => {

@@ -1,8 +1,8 @@
 // Deterministic 3D rigid body physics, collision detection, raycasting, sweep, slide, and screen picking.
 import { effective, mulM3, pointVelocity, worldInertia } from './body.ts'
-import { eyeOf, isOpen, storedOf, cameraOf } from './entities.ts'
-import { MAX_JOINTS, capture, jointProblem, measure, moveBy, newJoint, prepare, solvePosition, solveVelocity, warmStart, type Joint, holdsPoint } from './joints.ts'
+import { cameraOf, eyeOf, isOpen, storedOf } from './entities.ts'
 import type { Stored } from './entity-fields.ts'
+import { MAX_JOINTS, capture, holdsPoint, jointProblem, measure, moveBy, newJoint, prepare, solvePosition, solveVelocity, warmStart, type Joint } from './joints.ts'
 import { manifoldOf, type Manifold as ManifoldShape } from './manifold.ts'
 import { atan2, cos, sin } from './math.ts'
 import { GameError, UsageError, show } from './errors.ts'
