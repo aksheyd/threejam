@@ -4,3 +4,6 @@ export async function until(what: string | (() => string), check: () => boolean,
     if (Date.now() > deadline) throw new Error(`gave up waiting for ${typeof what === 'string' ? what : what()}`)
   }
 }
+
+// run bundles the game for the simulation and again for the page; each bundle may take 30 seconds.
+export const RUN_START_MS = 60_000

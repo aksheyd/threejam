@@ -37,6 +37,21 @@ export function draw({ THREE, models }: ViewFrame): void {
     out[name] = list
   }
   document.body.dataset.primitives = JSON.stringify(out)
+  // Changing one copy's morph weights leaves every other copy as it was.
+  const objects: InstanceType<typeof THREE.Mesh | typeof THREE.Line | typeof THREE.Points>[] = []
+  for (const root of models.values()) root.traverse((obj) => {
+    if (obj instanceof THREE.Mesh || obj instanceof THREE.Line || obj instanceof THREE.Points) objects.push(obj)
+  })
+  const shared: number[] = []
+  for (const [i, obj] of objects.entries()) {
+    const weights = obj.morphTargetInfluences
+    if (weights === undefined) continue
+    const before = objects.map((other) => other.morphTargetInfluences?.[0])
+    weights[0] = 9
+    if (objects.some((other, j) => j !== i && other.morphTargetInfluences?.[0] !== before[j])) shared.push(i)
+    weights[0] = before[i] ?? 0
+  }
+  document.body.dataset.shared = JSON.stringify(shared)
 }
 `,
   })
@@ -62,5 +77,6 @@ export function draw({ THREE, models }: ViewFrame): void {
       }
     }
     assert.equal(new Set(result.a.map((item) => item.geometry)).size, 5)
+    assert.equal(await tab.evaluate(() => document.body.dataset.shared), '[]')
   })
 })

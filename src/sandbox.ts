@@ -2,7 +2,7 @@
 import type { InputOptions } from './input.ts'
 import { parseGame, simulate, untilCondition } from './engine.ts'
 import { RunError, UsageError, type Phase } from './errors.ts'
-import type { Models } from './glb.ts'
+import type { Models } from './glb-data.ts'
 import { loading, withStandIns } from './guard.ts'
 import { startMetrics, stringifyMetrics, type MetricProbes, type MetricsCollector } from './metrics.ts'
 import { defineDriver, driverFor, isDrive, type Drive, type Game, type LogEntry, type Snapshot, type SoundEntry } from './types.ts'

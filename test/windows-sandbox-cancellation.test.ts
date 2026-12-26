@@ -6,7 +6,7 @@ import { pathToFileURL } from 'node:url'
 import { ROOT } from '../src/package.ts'
 
 test('a cancelled Windows sandbox settles when it exits, even if its pipes remain open', () => {
-  const module = pathToFileURL(join(ROOT, 'src', 'load.ts')).href
+  const module = pathToFileURL(join(ROOT, 'src', 'sandbox-process.ts')).href
   const script = `
 import assert from 'node:assert/strict'
 import childProcess from 'node:child_process'

@@ -25,6 +25,7 @@ import { CHROME as chrome, testChrome, type TestChrome } from './chrome.ts'
 import { spawnCli } from './children.ts'
 import { GlbBuilder, png } from './models.ts'
 import { PROBE, checkProbe } from './probe.ts'
+import { RUN_START_MS, until } from './until.ts'
 
 const TMP = join(ROOT, 'test', '.tmp')
 mkdirSync(TMP, { recursive: true })
@@ -1532,12 +1533,6 @@ test('a played page plays every built-in sound and a sound file at the lowest an
   assert.deepEqual({ rates: await tab.evaluate(() => Reflect.get(window, 'audio').rates), errors: seen.errors }, { rates: [PITCH_RANGE.lowest, PITCH_RANGE.highest], errors: [] })
 })
 
-async function until(what: string, check: () => boolean): Promise<void> {
-  for (const deadline = Date.now() + 10_000; !check(); await new Promise((wait) => setTimeout(wait, 20))) {
-    if (Date.now() > deadline) throw new Error(`gave up waiting for ${what}`)
-  }
-}
-
 test("run serves the game at its seed, says on the page why a save doesn't build, in place of the game and even after a refresh, until one that does reloads it at that seed, and stops once Esc on such a page ends the session", { skip: !chrome && 'needs Chrome' }, async (t) => {
   const dir = mkdtempSync(join(TMP, 'run-'))
   made.push(dir)
@@ -1549,7 +1544,7 @@ test("run serves the game at its seed, says on the page why a save doesn't build
   run.stdout.on('data', (chunk) => (out += chunk))
   run.stderr.on('data', (chunk) => (errors += chunk))
   const exited = new Promise((done) => run.once('close', done))
-  await until('run to serve the page', () => out.includes('\n'))
+  await until('run to serve the page', () => out.includes('\n'), RUN_START_MS)
   const url = out.slice(out.lastIndexOf(' ') + 1, -1)
   assert.equal(out, `Playing ${shown} with seed 5 at ${url}\n`)
   const tab = await newTab(t)
@@ -1606,7 +1601,7 @@ test("an Esc that comes before run's page has run its script, as one can while t
   run.stdout.on('data', (chunk) => (out += chunk))
   run.stderr.on('data', (chunk) => (errors += chunk))
   const exited = new Promise((done) => run.once('close', done))
-  await until('run to serve the page', () => out.includes('\n'))
+  await until('run to serve the page', () => out.includes('\n'), RUN_START_MS)
   const url = out.slice(out.lastIndexOf(' ') + 1, -1)
   writeFileSync(join(dir, 'game.ts'), game.replace('update() {}', 'update() {'))
   await until("run to print the save that doesn't build", () => errors.includes('\n'))
@@ -1642,7 +1637,8 @@ test("run's page ends on the newest save even when that save builds while the pa
   let [out, errors] = ['', '']
   run.stdout.on('data', (chunk) => (out += chunk))
   run.stderr.on('data', (chunk) => (errors += chunk))
-  await until('run to serve the page', () => out.includes('\n'))
+  await until(() => `run to serve the page: stdout ${JSON.stringify(out)}, stderr ${JSON.stringify(errors)}`, () => out.includes('\n') || run.exitCode !== null, RUN_START_MS)
+  assert.equal(run.exitCode, null, `run ended before it served the page: ${out}${errors}`)
   const url = out.slice(out.lastIndexOf(' ') + 1, -1)
   const tab = await newTab(t)
   // Each page notes when it starts to hear of reloads.
@@ -1739,7 +1735,7 @@ async function recordRun(t: TestContext, seed: number) {
   const printed = { out: '' }
   run.stdout.on('data', (chunk) => (printed.out += chunk))
   const exited = new Promise((done) => run.once('close', done))
-  await until('run to serve the page', () => printed.out.includes('\n'))
+  await until('run to serve the page', () => printed.out.includes('\n'), RUN_START_MS)
   const url = printed.out.slice(printed.out.lastIndexOf(' ') + 1, -1)
   assert.equal(printed.out, `Playing ${shown} with seed ${seed}, recording to ${record}, at ${url}\n`)
   const tab = await newTab(t)
@@ -2272,7 +2268,7 @@ test('run --record with pointer lock writes pointerDelta changes and replays to 
   let out = ''
   run.stdout.on('data', (chunk) => (out += chunk))
   const exited = new Promise((done) => run.once('close', done))
-  await until('run to serve the page', () => out.includes('\n'))
+  await until('run to serve the page', () => out.includes('\n'), RUN_START_MS)
   const url = out.slice(out.lastIndexOf(' ') + 1, -1)
   const tab = await newTab(t)
   await openPage(tab, url)

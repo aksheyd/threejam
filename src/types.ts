@@ -1,5 +1,5 @@
 import { GameError } from './errors.ts'
-import type { ModelInfo } from './glb.ts'
+import type { ModelInfo } from './glb-data.ts'
 
 export type Value = number | string | boolean | null | Value[] | { [key: string]: Value }
 

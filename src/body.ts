@@ -1,5 +1,5 @@
 // A rigid body's solver state and the impulses that change it.
-import type { Stored } from './entities.ts'
+import type { Stored } from './entity-fields.ts'
 import type { Mat3 } from './space.ts'
 
 export type M3 = number[]

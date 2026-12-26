@@ -4,7 +4,8 @@ import { join } from 'node:path'
 import { isImageFile, isModelFile, isSoundFile } from './assets.ts'
 import { GameError, IoError, show } from './errors.ts'
 import { reasonOf } from './fs-errors.ts'
-import { glbProblem, modelInfoOf, type ModelInfo, type Models } from './glb.ts'
+import { glbProblem, modelInfoOf } from './glb.ts'
+import type { ModelInfo, Models } from './glb-data.ts'
 
 // Sorted, since folders list their files in a different order on each OS.
 export function assetsIn(folder: string): string[] {

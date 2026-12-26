@@ -1,7 +1,7 @@
 import { parseSprites } from '../assets.ts'
 import { Session, parseGame, pick, sessionGuard } from '../engine.ts'
 import { show } from '../errors.ts'
-import type { ModelInfo } from '../glb.ts'
+import type { ModelInfo } from '../glb-data.ts'
 import { loading, throughout } from '../guard.ts'
 import { metrics, startMetrics, stringifyMetrics } from '../metrics.ts'
 import { CENTER, ZERO, keyFromCode, type InputOptions, lookMoves, pointerMoves, schedule } from '../input.ts'
@@ -164,14 +164,9 @@ async function playPage(page: PageModules & { assets: unknown; config: unknown; 
   if (!canvas) throw new Error('the page needs a <canvas>')
   if (game.title) document.title = game.title
   // Every image and model is ready before the first frame, so no frame shows one half loaded.
-  const [files, models] = await Promise.all([
-    loadImages(assets).catch((error: unknown) => {
-      throw reported(error, 'Fix the file and save; the page reloads.')
-    }),
-    loadModels(assets).catch((error: unknown) => {
-      throw reported(error, 'Fix the file and save; the page reloads.')
-    }),
-  ])
+  const [files, models] = await Promise.all([loadImages(assets), loadModels(assets)]).catch((error: unknown) => {
+    throw reported(error, 'Fix the file and save; the page reloads.')
+  })
   const modelInfos: Record<string, ModelInfo> = Object.fromEntries([...models.entries()].map(([name, loaded]) => [name, loaded.info]))
   const custom = settingUp(() => viewOf(page.view), FIX_GAME)
   // A sprite's name has no dot and a file's has one, so neither takes the other's place.

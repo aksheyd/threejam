@@ -3,15 +3,10 @@ import { spawnSync } from 'node:child_process'
 import { rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 import { test } from 'node:test'
-import { BUNDLE_FLOOR, setBundleFloor } from '../src/load.ts'
+import { BUNDLE_FLOOR, setBundleFloor } from '../src/bundling.ts'
 import { buildPage } from '../src/serve.ts'
 import { folder } from './games.ts'
-
-async function until(what: string, check: () => boolean): Promise<void> {
-  for (const deadline = Date.now() + 10_000; !check(); await new Promise((wait) => setTimeout(wait, 30))) {
-    if (Date.now() > deadline) throw new Error(`gave up waiting for ${what}`)
-  }
-}
+import { until } from './until.ts'
 
 test('a watched page adds and removes view.ts as the file is created and deleted', async () => {
   const dir = resolve(folder({ 'game.ts': `import { defineGame } from 'threejam'\nexport default defineGame({ entities: {}, update() {} })\n` }))

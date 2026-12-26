@@ -1,6 +1,7 @@
 import * as THREE from 'three'
 import { isModelFile } from '../assets.ts'
-import { TYPE_COMPONENTS, parseGlb, readAccessor, readIndices, type GlbDocument, type ModelInfo, type ParsedGlb } from '../glb.ts'
+import { TYPE_COMPONENTS, readAccessor, readIndices, type GlbDocument, type GlbPrimitive, type GlbTextureRef, type ModelInfo, type ParsedGlb } from '../glb-data.ts'
+import { parseGlb } from '../glb.ts'
 import type { Assets } from './assets.ts'
 
 export interface LoadedModel {
@@ -9,43 +10,6 @@ export interface LoadedModel {
   readonly info: ModelInfo
   // The model's clips bound to one clone of its scene.
   clipsFor(root: THREE.Object3D): readonly THREE.AnimationClip[]
-}
-
-type GlbDoc = Omit<GlbDocument, 'materials' | 'meshes'> & {
-  readonly materials?: readonly GlbMaterial[]
-  readonly meshes?: readonly { readonly name?: string; readonly primitives?: readonly GlbPrimitive[]; readonly weights?: readonly number[] }[]
-}
-
-interface GlbTextureRef {
-  readonly index?: number
-  readonly texCoord?: number
-}
-
-interface GlbMaterial {
-  readonly name?: string
-  readonly pbrMetallicRoughness?: {
-    readonly baseColorFactor?: readonly number[]
-    readonly baseColorTexture?: GlbTextureRef
-    readonly metallicFactor?: number
-    readonly roughnessFactor?: number
-    readonly metallicRoughnessTexture?: GlbTextureRef
-  }
-  readonly normalTexture?: GlbTextureRef & { readonly scale?: number }
-  readonly occlusionTexture?: GlbTextureRef & { readonly strength?: number }
-  readonly emissiveFactor?: readonly number[]
-  readonly emissiveTexture?: GlbTextureRef
-  readonly alphaMode?: string
-  readonly alphaCutoff?: number
-  readonly doubleSided?: boolean
-  readonly extensions?: { readonly KHR_materials_unlit?: unknown }
-}
-
-interface GlbPrimitive {
-  readonly attributes?: Readonly<Record<string, number>>
-  readonly indices?: number
-  readonly material?: number
-  readonly mode?: number
-  readonly targets?: readonly Readonly<Record<string, number>>[]
 }
 
 export async function loadModels(assets: Assets): Promise<ReadonlyMap<string, LoadedModel>> {
@@ -65,7 +29,7 @@ export async function loadModels(assets: Assets): Promise<ReadonlyMap<string, Lo
 }
 
 async function buildThreeModel(parsed: ParsedGlb): Promise<LoadedModel> {
-  const doc = parsed.json as GlbDoc
+  const doc = parsed.json
   const bin = parsed.bin
   const view = new DataView(bin.buffer, bin.byteOffset, bin.byteLength)
 
@@ -128,7 +92,7 @@ async function buildThreeModel(parsed: ParsedGlb): Promise<LoadedModel> {
   }
 
   // Build materials.
-  const materials: THREE.Material[] = (doc.materials ?? []).map((m) => {
+  const materials: (THREE.MeshBasicMaterial | THREE.MeshStandardMaterial)[] = (doc.materials ?? []).map((m) => {
     const pbr = m.pbrMetallicRoughness
     const base = pbr?.baseColorFactor ?? [1, 1, 1, 1]
     const map = textureOf(pbr?.baseColorTexture, true)
@@ -169,7 +133,7 @@ async function buildThreeModel(parsed: ParsedGlb): Promise<LoadedModel> {
     return material
   })
   const defaultMaterial = new THREE.MeshStandardMaterial({ color: '#ffffff', roughness: 0.75 })
-  const vertexColored = new Map<THREE.Material, THREE.Material>()
+  const vertexColored = new Map<THREE.MeshBasicMaterial | THREE.MeshStandardMaterial, THREE.MeshBasicMaterial | THREE.MeshStandardMaterial>()
 
   // Build nodes as Three Object3D / Bone / Group.
   const rawNodes = doc.nodes ?? []
@@ -201,8 +165,12 @@ async function buildThreeModel(parsed: ParsedGlb): Promise<LoadedModel> {
 
   // Build skins.
   const skeletons: THREE.Skeleton[] = (doc.skins ?? []).map((s) => {
-    const bones = (s.joints ?? []).map((j) => nodeObjects[j] as THREE.Bone)
-    const ibm = s.inverseBindMatrices !== undefined ? readAccessor(doc as GlbDocument, view, s.inverseBindMatrices) : undefined
+    const bones = (s.joints ?? []).map((j) => {
+      const bone = nodeObjects[j]
+      if (!(bone instanceof THREE.Bone)) throw new Error(`the model's skin names joint ${j}, which is not one of its nodes`)
+      return bone
+    })
+    const ibm = s.inverseBindMatrices !== undefined ? readAccessor(doc, view, s.inverseBindMatrices) : undefined
     const inverses: THREE.Matrix4[] = []
     if (ibm) {
       for (let k = 0; k < bones.length; k++) inverses.push(new THREE.Matrix4().fromArray(ibm, k * 16))
@@ -253,7 +221,7 @@ async function buildThreeModel(parsed: ParsedGlb): Promise<LoadedModel> {
         scene.add(skinned)
         mesh = skinned
       } else if (prim.mode !== undefined && prim.mode <= 3) {
-        const source = material as THREE.MeshBasicMaterial | THREE.MeshStandardMaterial
+        const source = material
         const options = {
           color: source.color,
           map: source.map,
@@ -299,8 +267,8 @@ async function buildThreeModel(parsed: ParsedGlb): Promise<LoadedModel> {
       if (!target || target.node === undefined || !target.path || !sampler || sampler.input === undefined || sampler.output === undefined) continue
       const nodeObj = nodeObjects[target.node]
       if (!nodeObj) continue
-      const times = readAccessor(doc as GlbDocument, view, sampler.input)
-      const values = readAccessor(doc as GlbDocument, view, sampler.output)
+      const times = readAccessor(doc, view, sampler.input)
+      const values = readAccessor(doc, view, sampler.output)
       if (!times || !values) continue
       const cubic = sampler.interpolation === 'CUBICSPLINE'
       const interp = sampler.interpolation === 'STEP' ? THREE.InterpolateDiscrete : THREE.InterpolateLinear
@@ -484,10 +452,10 @@ function cubicTrack(Base: typeof THREE.VectorKeyframeTrack | typeof THREE.Quater
   return new CubicVectorTrack(name, times, values)
 }
 
-function buildGeometry(doc: GlbDoc, view: DataView, prim: GlbPrimitive): THREE.BufferGeometry {
+function buildGeometry(doc: GlbDocument, view: DataView, prim: GlbPrimitive): THREE.BufferGeometry {
   const geometry = new THREE.BufferGeometry()
   const attrs = prim.attributes ?? {}
-  const read = (index: number) => readAccessor(doc as GlbDocument, view, index)
+  const read = (index: number) => readAccessor(doc, view, index)
   const put = (attr: string, name: string, size: number) => {
     const index = attrs[attr]
     if (index === undefined) return
@@ -544,10 +512,10 @@ function buildGeometry(doc: GlbDoc, view: DataView, prim: GlbPrimitive): THREE.B
   return geometry
 }
 
-function readIndexAccessor(doc: GlbDoc, view: DataView, accessorIndex: number, vertices: number): Uint16Array | Uint32Array | undefined {
+function readIndexAccessor(doc: GlbDocument, view: DataView, accessorIndex: number, vertices: number): Uint16Array | Uint32Array | undefined {
   const acc = doc.accessors?.[accessorIndex]
   if (!acc || acc.count === undefined || acc.componentType === undefined) return undefined
-  const arr = readIndices(doc as GlbDocument, view, accessorIndex)
+  const arr = readIndices(doc, view, accessorIndex)
   if (!arr) return undefined
   let most = 0
   for (const i of arr) if (i > most) most = i

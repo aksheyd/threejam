@@ -9,7 +9,9 @@ import { mediaType } from './assets.ts'
 import { confinePlugin, confineRoots } from './confine.ts'
 import { BuildError, UsageError } from './errors.ts'
 import { STAND_INS } from './guard.ts'
-import { assetsIn, bundleLimit, bundleWithin, gameFiles, stopEsbuild, stopOverdueEsbuild, timeLimit, type GameFiles } from './load.ts'
+import { assetsIn } from './folder.ts'
+import { gameFiles, type GameFiles } from './load.ts'
+import { bundleLimit, bundleWithin, stopEsbuild, stopOverdueEsbuild, timeLimit } from './bundling.ts'
 import { openWindow } from './chrome.ts'
 
 import { metrics, type MetricSpan } from './metrics.ts'
@@ -274,9 +276,14 @@ export function bundlePage(dir: string, timeout?: number): Promise<void> {
 }
 
 async function bundleCheckedPage(dir: string, timeout?: number): Promise<void> {
-  const build = esbuild.build({ ...pageBuild({ files: gameFiles(dir), address: (name) => name }), write: false }).catch((failure: esbuild.BuildFailure) => failure)
-  const built = await bundleWithin(build, timeLimit(timeout))
+  const built = await bundlePageWith({ ...pageBuild({ files: gameFiles(dir), address: (name) => name }), write: false }, timeout)
   if (built instanceof Error) throw new BuildError(built.errors.map(formatMessage).join('; '))
+}
+
+// A failed build is returned so the caller can report a more specific error first, like an image export couldn't read.
+export function bundlePageWith(options: esbuild.BuildOptions & { write: false }, timeout?: number): Promise<esbuild.BuildResult<{ write: false }> | esbuild.BuildFailure> {
+  const build = esbuild.build(options).catch((failure: esbuild.BuildFailure) => failure)
+  return bundleWithin(build, timeLimit(timeout))
 }
 
 export function formatMessage(message: esbuild.Message): string {

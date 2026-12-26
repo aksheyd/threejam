@@ -2,7 +2,7 @@ import { isSoundFile, parseSprites, soundEntry, type AmbiguousAssets } from './a
 import { isColor } from './colors.ts'
 import { createStore, ownerOf, drawableOf, eyeOf, lightsOf, settle, stateOf, type Store } from './entities.ts'
 import { GameError, RunError, UsageError, quote, show } from './errors.ts'
-import { type ModelInfo, type Models } from './glb.ts'
+import type { ModelInfo, Models } from './glb-data.ts'
 import { guarded, inRun, newRun, throughout, type GuardState } from './guard.ts'
 import { InputState, type InputOptions, controlsOf, lookMoves, pointerMoves, schedule } from './input.ts'
 import { MAX_JOINTS, jointProblem } from './joints.ts'

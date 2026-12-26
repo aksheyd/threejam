@@ -747,3 +747,9 @@ export function convexGap(a: WorldShape, b: WorldShape, normal?: [number, number
   }
   return Math.max(0, lower - marginOf(a) - marginOf(b))
 }
+
+// Half the width of a box along a unit axis.
+export function boxRadius(b: BoxShape, x: number, y: number, z: number): number {
+  const r = b.rot
+  return Math.abs(x * r[0] + y * r[3] + z * r[6]) * b.hx + Math.abs(x * r[1] + y * r[4] + z * r[7]) * b.hy + Math.abs(x * r[2] + y * r[5] + z * r[8]) * b.hz
+}

@@ -1,6 +1,6 @@
 import { isColor } from './colors.ts'
 import { GameError, show } from './errors.ts'
-import type { Models } from './glb.ts'
+import type { Models } from './glb-data.ts'
 import { SOUNDS, type Point3, type SoundEntry } from './types.ts'
 
 // The files a game may use, by extension, with the type a page serves each as.

@@ -7,7 +7,8 @@ import { after, test } from 'node:test'
 import { pathToFileURL } from 'node:url'
 import { real, within } from '../src/confine.ts'
 import { exportGame } from '../src/export.ts'
-import { BUNDLE_FLOOR, sandboxEnv, setBundleFloor } from '../src/load.ts'
+import { BUNDLE_FLOOR, setBundleFloor } from '../src/bundling.ts'
+import { sandboxEnv } from '../src/sandbox-process.ts'
 import { PORTABLE } from '../src/math.ts'
 import { ROOT } from '../src/package.ts'
 import { buildPage, bundlePage } from '../src/serve.ts'
@@ -322,7 +323,7 @@ function fifo(path: string): void {
 }
 
 // Has a command or server give each bundle 1 s at the least, rather than the 30 s users get, so one that waits on a FIFO fails within a second.
-const SHORT_BUNDLES = `--import=data:text/javascript,${encodeURIComponent(`import { setBundleFloor } from ${JSON.stringify(pathToFileURL(join(ROOT, 'src', 'load.ts')).href)}\nsetBundleFloor(1)`)}`
+const SHORT_BUNDLES = `--import=data:text/javascript,${encodeURIComponent(`import { setBundleFloor } from ${JSON.stringify(pathToFileURL(join(ROOT, 'src', 'bundling.ts')).href)}\nsetBundleFloor(1)`)}`
 
 // Runs beside other commands, with SHORT_BUNDLES, and is bounded here, since a bundle that waits for good would hold the test.
 function threejamAside(args: string[]): Promise<{ code: number | null; out: string }> {

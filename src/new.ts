@@ -1,7 +1,9 @@
 import { closeSync, existsSync, openSync, readdirSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { basename, dirname, join, resolve } from 'node:path'
 import { IoError, UsageError } from './errors.ts'
-import { COMPILER_OPTIONS, named, reasonOf } from './load.ts'
+import { COMPILER_OPTIONS } from './typecheck.ts'
+import { named } from './load.ts'
+import { reasonOf } from './fs-errors.ts'
 import { makeFolder } from './output.ts'
 import { NAME, VERSION, manifestsAbove } from './package.ts'
 

@@ -15,8 +15,8 @@ Every release of [`threejam`](https://www.npmjs.com/package/threejam), newest fi
 - A reconstructed library game whose callbacks are used by games in different folders with different files needs `{ folder }`, or `{ models }` and `{ assets }`, when it uses an image, sound file, or model.
 - Physics queries refuse masks outside the 32-bit range, ignored entries that are neither entities, names, `null`, nor `undefined`, and angles that are not finite. A move, impulse, or physics step whose result isn't finite fails.
 - Rays that start inside a cylinder or capsule hit it at distance 0, as they do other shapes. Ignore that entity in the query to hit what is behind it.
-- Long sweeps and slides hit thin obstacles that sampling could miss, so a moving body may stop where it previously passed through.
 - Moving platforms carry riders only along axes the rider doesn't lock.
+- Long sweeps and slides hit thin obstacles that sampling could miss, so a moving body may stop where it previously passed through.
 - Two entities or parts can't have the same name. Rename one of them.
 - Text refuses characters outside the pixel font, such as `ſ`, that uppercase to one of its letters. Use the letters of the font.
 - `SharedArrayBuffer` is `undefined` in sim, as it is in a normal browser page.

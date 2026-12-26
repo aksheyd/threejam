@@ -209,7 +209,7 @@ function place(owner: object, key: string, descriptor: PropertyDescriptor | null
   else Object.defineProperty(owner, key, descriptor)
 }
 
-function alike(now: PropertyDescriptor | undefined, put: PropertyDescriptor | null): boolean {
+export function alike(now: PropertyDescriptor | undefined, put: PropertyDescriptor | null): boolean {
   if (now === undefined || put === null) return now === undefined && put === null
   return now.value === put.value && now.writable === put.writable && now.get === put.get && now.set === put.set
 }

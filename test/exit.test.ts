@@ -5,11 +5,12 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
 import { pathToFileURL } from 'node:url'
-import { sandboxEnv } from '../src/load.ts'
+import { sandboxEnv } from '../src/sandbox-process.ts'
 import { ROOT, VERSION } from '../src/package.ts'
 import { findChrome } from '../src/chrome.ts'
 import { CLI, mcp, reached, spawnCli, type Reply } from './children.ts'
 import { TMP, folder, game, made, slowCheck } from './games.ts'
+import { RUN_START_MS, until } from './until.ts'
 
 // The processes in a process group, as ps lists them on macOS and Linux.
 function inGroup(group: number | undefined): number[] {
@@ -18,12 +19,6 @@ function inGroup(group: number | undefined): number[] {
     const [pid, pgid] = line.trim().split(/\s+/).map(Number)
     return pgid === group ? [pid] : []
   })
-}
-
-async function until(what: string, check: () => boolean, ms = 10_000): Promise<void> {
-  for (const deadline = Date.now() + ms; !check(); await new Promise((wait) => setTimeout(wait, 50))) {
-    if (Date.now() > deadline) throw new Error(`gave up waiting for ${what}`)
-  }
 }
 
 // The process that parent started to run something matching what, once ps lists it on macOS and Linux.
@@ -370,7 +365,7 @@ test("a signal during a type check and a shot removes the type check's folder, w
   const tmp = mkdtempSync(join(TMP, 'tmp-'))
   made.push(tmp)
   const lines = [
-    `import { typecheck } from ${JSON.stringify(pathToFileURL(join(ROOT, 'src', 'load.ts')).href)}`,
+    `import { typecheck } from ${JSON.stringify(pathToFileURL(join(ROOT, 'src', 'typecheck.ts')).href)}`,
     `Object.assign(process.env, { TMPDIR: ${JSON.stringify(tmp)}, TMP: ${JSON.stringify(tmp)}, TEMP: ${JSON.stringify(tmp)} })`,
     `void typecheck({ file: ${JSON.stringify(join(ROOT, slowCheck(), 'game.ts'))}, dom: false, timeout: 60 }).catch(() => {})`,
     "void interruptible((killer) => new Promise((done) => killer.signal.addEventListener('abort', () => setTimeout(() => done(console.log('shot cleaned up')), 200))))",
@@ -398,7 +393,7 @@ test('run stops even while a rebuild waits on a file that never ends, like a FIF
   let ended: number | string | undefined
   run.stdout.on('data', (chunk) => (out += chunk))
   run.once('exit', (code, signal) => (ended = signal ?? code ?? undefined))
-  await until('run to serve the page', () => out.includes('\n') || ended !== undefined)
+  await until('run to serve the page', () => out.includes('\n') || ended !== undefined, RUN_START_MS)
   writeFileSync(join(ROOT, dir, 'game.ts'), `import './stall.ts'\n${game({ update: '' })}`)
   // Time for esbuild's watch to notice the save and start the rebuild that waits on the FIFO.
   await new Promise((wait) => setTimeout(wait, 3000))
@@ -435,7 +430,7 @@ test("a run that crashes takes esbuild's service, which watches the game, with i
   run.stderr.on('data', (chunk) => (errors += chunk))
   run.once('exit', (code, signal) => (ended = signal ?? code ?? undefined))
   run.once('close', () => (closed = true))
-  await until('run to serve the page', () => out.includes('\n') || ended !== undefined)
+  await until('run to serve the page', () => out.includes('\n') || ended !== undefined, RUN_START_MS)
   run.kill('SIGUSR2')
   await until('run to crash', () => ended !== undefined)
   await until(`run's stderr to close once run had exited; it printed ${JSON.stringify(errors)}`, () => closed)

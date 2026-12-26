@@ -3,7 +3,7 @@ import { spawn, type ChildProcess } from 'node:child_process'
 import { existsSync, mkdtempSync, readdirSync, readlinkSync, rmSync, rmdirSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { delimiter, dirname, join, resolve } from 'node:path'
-import { spawnTied } from './load.ts'
+import { spawnTied } from './sandbox-process.ts'
 
 // What Chrome needs from our environment to start, find its files, open a window, and play sound, so it never sees the rest, like tokens.
 const CHROME_ENV = [

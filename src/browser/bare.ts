@@ -1,3 +1,5 @@
+import { alike } from '../guard.ts'
+
 // What a page hid while game code ran, to put back after, and what went in its place.
 interface Hidden {
   readonly key: string
@@ -13,7 +15,7 @@ interface GameGlobals {
   readonly created: Map<string, PropertyDescriptor | null>
 }
 
-export interface BarePage {
+interface BarePage {
   <T>(run: () => T, session?: object): T
   restore(session: object | undefined): void
 }
@@ -96,8 +98,3 @@ function hide(keys: readonly string[], theirs: ReadonlyMap<string, PropertyDescr
 }
 
 const EMPTY: PropertyDescriptor = Object.freeze({ value: undefined, writable: true })
-
-function alike(now: PropertyDescriptor | undefined, placed: PropertyDescriptor | null): boolean {
-  if (now === undefined || placed === null) return now === undefined && placed === null
-  return now.value === placed.value && now.writable === placed.writable && now.get === placed.get && now.set === placed.set
-}

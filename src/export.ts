@@ -7,10 +7,10 @@ import { real } from './confine.ts'
 import { reasonOf } from './fs-errors.ts'
 import { engineFile } from './package.ts'
 import { BuildError, IoError, UsageError, quote, show } from './errors.ts'
-import { bundleWithin, gameFiles, timeLimit } from './load.ts'
+import { gameFiles } from './load.ts'
 import { metrics } from './metrics.ts'
 import { makeFolder, saveFile } from './output.ts'
-import { formatMessage, html, pageBuild } from './serve.ts'
+import { bundlePageWith, formatMessage, html, pageBuild } from './serve.ts'
 
 export interface Exported {
   readonly file: string
@@ -47,14 +47,13 @@ export async function exportGame({ dir, out, seed, scripts = [], timeout }: { di
   const collector = metrics.collector
   const bundle = async () => {
     const page = pageBuild({ files, address })
-    const build = esbuild.build({
+    const result = await bundlePageWith({
       ...page,
       minify: true,
       write: false,
       define: { THREEJAM_INCLUDE_METRICS: 'false' },
       plugins: [...page.plugins, withoutMetrics],
-    }).catch((failure: esbuild.BuildFailure) => failure)
-    const result = await bundleWithin(build, timeLimit(timeout))
+    }, timeout)
     if (unread !== undefined) throw unread
     if (result instanceof Error) throw new BuildError(result.errors.map(formatMessage).join('; '))
     return result

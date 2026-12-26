@@ -16,6 +16,7 @@ import { NO_DEVTOOLS_PORT, openWindow, removeProfile, removeSocketFolders, socke
 import { closeChrome, launchChrome, openPage } from '../src/shot.ts'
 import { CHROME as chrome, testChrome } from './chrome.ts'
 import { CLI, reached, spawnCli } from './children.ts'
+import { RUN_START_MS, until } from './until.ts'
 
 const TMP = join(ROOT, 'test', '.tmp')
 mkdirSync(TMP, { recursive: true })
@@ -32,13 +33,6 @@ function folder(files: Record<string, string | Buffer>): string {
 const GAME = "import { defineGame } from 'threejam'\n\nexport default defineGame({ entities: { dot: { w: 0.1, h: 0.1 } }, update() {} })\n"
 // A 2x2 image: red and green on top, blue and white below.
 const PNG = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAYAAABytg0kAAAAEklEQVR4nGP4z8DwHwyBNBgAAEnICff5q7YNAAAAAElFTkSuQmCC', 'base64')
-
-// Fails after 10 s, naming what it waited for, so a page that never gets there fails the test instead of hanging it.
-async function until(what: string | (() => string), check: () => boolean): Promise<void> {
-  for (const deadline = Date.now() + 10_000; !check(); await new Promise((wait) => setTimeout(wait, 20))) {
-    if (Date.now() > deadline) throw new Error(`gave up waiting for ${typeof what === 'string' ? what : what()}`)
-  }
-}
 
 // The status and headers of one request, with the headers a browser would send, including ones fetch won't let a caller set, like Host.
 function call(url: string, { method = 'GET', headers = {} }: { method?: string; headers?: Record<string, string> } = {}): Promise<{ status: number; headers: IncomingHttpHeaders }> {
@@ -115,7 +109,7 @@ async function served(run: ChildProcessWithoutNullStreams): Promise<{ out: strin
   let [out, errors] = ['', '']
   run.stdout.on('data', (chunk) => (out += chunk))
   run.stderr.on('data', (chunk) => (errors += chunk))
-  await until(() => `run to serve the page: stdout ${JSON.stringify(out)}, stderr ${JSON.stringify(errors)}`, () => out.includes('\n'))
+  await until(() => `run to serve the page: stdout ${JSON.stringify(out)}, stderr ${JSON.stringify(errors)}`, () => out.includes('\n'), RUN_START_MS)
   return { out, errors, url: out.slice(out.lastIndexOf(' ') + 1, -1) }
 }
 
@@ -410,7 +404,7 @@ test("run answers an image it can't read with an error and goes on serving", unr
   const run = spawnCli(['run', dir, '--serve-only'], t.signal)
   let out = ''
   run.stdout.on('data', (chunk) => (out += chunk))
-  await until('run to serve the page', () => out.includes('\n'))
+  await until('run to serve the page', () => out.includes('\n'), RUN_START_MS)
   const url = out.slice(out.lastIndexOf(' ') + 1, -1)
   const status = async (path: string) => (await call(new URL(path, url).href)).status
   assert.deepEqual({ image: await status('/assets/tile.png'), page: await status('/') }, { image: 500, page: 200 })
@@ -475,7 +469,7 @@ test('run keeps its page in memory, so even killed while it serves, it leaves no
   let ended: string | undefined
   run.once('exit', (code, signal) => (ended = signal ?? `exit code ${code}`))
   const saw = () => `stdout ${JSON.stringify(out)}, stderr ${JSON.stringify(errors)}, ${ended === undefined ? 'still running' : `ended by ${ended}`}`
-  await until(() => `run to serve the page: ${saw()}`, () => out.includes('\n') || ended !== undefined)
+  await until(() => `run to serve the page: ${saw()}`, () => out.includes('\n') || ended !== undefined, RUN_START_MS)
   assert.equal(ended, undefined, `run ended before it served the page: ${saw()}`)
   run.kill('SIGKILL')
   await until(() => `run to end once killed: ${saw()}`, () => ended !== undefined)

@@ -3,7 +3,7 @@ import { randomBytes } from 'node:crypto'
 import { accessSync, chmodSync, constants, existsSync, lstatSync, mkdirSync, readlinkSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { dirname, join, resolve, sep } from 'node:path'
 import { IoError } from './errors.ts'
-import { isSystemError, reasonOf } from './load.ts'
+import { isSystemError, reasonOf } from './fs-errors.ts'
 
 // Node's mkdirSync({ recursive: true }) never returns for a folder under /proc, so the missing folders are made one at a time, from the nearest one that exists.
 export function makeFolder(folder: string): void {

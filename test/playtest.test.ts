@@ -6,12 +6,13 @@ import { join } from 'node:path'
 import { after, test, type TestContext } from 'node:test'
 import { Recorder } from '../src/browser/playtest.ts'
 import { CENTER } from '../src/input.ts'
-import { typecheck } from '../src/load.ts'
+import { typecheck } from '../src/typecheck.ts'
 import { ROOT } from '../src/package.ts'
 import { Recording, playtestSource, type Change } from '../src/playtest.ts'
 import { buildPage, serve } from '../src/serve.ts'
 import { KEYS } from '../src/types.ts'
 import { spawnCli } from './children.ts'
+import { RUN_START_MS, until } from './until.ts'
 
 const TMP = join(ROOT, 'test', '.tmp')
 mkdirSync(TMP, { recursive: true })
@@ -29,12 +30,6 @@ const GAME = "import { defineGame } from 'threejam'\n\nexport default defineGame
 const TOKEN = 'session-token'
 // Node ends a process on Windows without the signal its handlers would hear, so run can't save there when a test stops it.
 const SIGNALS = { skip: process.platform === 'win32' && 'Node ends a process on Windows without the signal its handlers would hear' }
-
-async function until(what: string, check: () => boolean): Promise<void> {
-  for (const deadline = Date.now() + 10_000; !check(); await new Promise((wait) => setTimeout(wait, 20))) {
-    if (Date.now() > deadline) throw new Error(`gave up waiting for ${what}`)
-  }
-}
 
 // A run server that records, as run --record starts one.
 async function recording() {
@@ -202,7 +197,7 @@ async function stopped(t: TestContext, file: string, meanwhile: () => void) {
   run.stdout.on('data', (chunk) => (out += chunk))
   run.stderr.on('data', (chunk) => (out += chunk))
   const exited = new Promise((done) => run.once('close', done))
-  await until('run to serve the page', () => out.includes('\n'))
+  await until('run to serve the page', () => out.includes('\n'), RUN_START_MS)
   const url = out.slice(out.lastIndexOf(' ') + 1, -1)
   const config = await (await fetch(url)).text()
   const [token, build] = [/"token":"([\w-]+)"/.exec(config)?.[1] ?? '', /"build":(\d+)/.exec(config)?.[1] ?? '']
@@ -236,7 +231,7 @@ test('run --record takes a playtest it saved before, and leaves it as it was whe
   let out = ''
   run.stdout.on('data', (chunk) => (out += chunk))
   const exited = new Promise((done) => run.once('close', done))
-  await until('run to serve the page', () => out.includes('\n'))
+  await until('run to serve the page', () => out.includes('\n'), RUN_START_MS)
   run.kill('SIGTERM')
   assert.equal(await exited, 0)
   assert.equal(out.slice(out.indexOf('\n') + 1), `Saved no playtest to ${file}, since no tick ran after run started or a file was last saved.\nStopped.\n`)
@@ -251,7 +246,7 @@ test('when a signal stops run --record, run waits a moment for the parts of the 
   run.stdout.on('data', (chunk) => (out += chunk))
   run.stderr.on('data', (chunk) => (out += chunk))
   const exited = new Promise((done) => run.once('close', done))
-  await until('run to serve the page', () => out.includes('\n'))
+  await until('run to serve the page', () => out.includes('\n'), RUN_START_MS)
   const url = new URL(out.slice(out.lastIndexOf(' ') + 1, -1))
   const config = await (await fetch(url)).text()
   const [token, build] = [/"token":"([\w-]+)"/.exec(config)?.[1] ?? '', /"build":(\d+)/.exec(config)?.[1] ?? '']
@@ -317,5 +312,49 @@ test('a newly loaded page drops the recording of the page before it, and a flush
   } finally {
     globalThis.fetch = fetching
     await close()
+  }
+})
+
+test('run refuses recorded changes with missing or extra fields and keeps the session it had', () => {
+  const kept = new Recording()
+  const take = (from: number, changes: unknown) =>
+    kept.take(new URLSearchParams({ build: '1', session: 'a', seed: '0', from: String(from), ticks: '10' }), JSON.stringify(changes), 1)
+  const valid = [1, ['W'], { x: 0.5, y: 0 }, { x: 0.5, y: 0 }]
+  assert.equal(take(0, [valid]), 'taken')
+  for (const invalid of [[], [2], [2, [], null, null, 'extra'], [2, ['W'], { x: 0, y: 0 }, { x: 0, y: 0 }, 3]]) {
+    assert.equal(take(1, [invalid]), 'invalid', JSON.stringify(invalid))
+    assert.equal(take(0, [invalid]), 'invalid', JSON.stringify(invalid))
+  }
+  assert.deepEqual(kept.latest(1), { build: 1, id: 'a', seed: 0, changes: [valid], ticks: 10 })
+})
+
+test("a page's recorder keeps pointer movement that differs from the change in the pointer's position", async () => {
+  const sent: Change[] = []
+  const fetching = globalThis.fetch
+  globalThis.fetch = async (_input, init) => {
+    const changes: Change[] = JSON.parse(String(init?.body))
+    sent.push(...changes)
+    return new Response(null, { status: 204 })
+  }
+  try {
+    const recorder = new Recorder({ token: TOKEN, build: 1 })
+    recorder.start(0)
+    await recorder.flush()
+    const right = { x: CENTER.x + 0.5, y: CENTER.y }
+    const edge = { x: 2, y: CENTER.y }
+    recorder.add(1, [], right, { x: 0.5, y: 0 })
+    recorder.add(2, [], right, { x: 0.25, y: -0.5 })
+    recorder.add(3, [], edge, { x: 3, y: 0 })
+    recorder.add(4, [], CENTER, { x: 0, y: 0 })
+    recorder.add(5, [], CENTER, { x: 0, y: 0 })
+    await recorder.flush()
+    assert.deepEqual(sent, [
+      [1, [], right],
+      [2, [], null, { x: 0.25, y: -0.5 }],
+      [3, [], edge, { x: 3, y: 0 }],
+      [4, [], CENTER, { x: 0, y: 0 }],
+    ])
+  } finally {
+    globalThis.fetch = fetching
   }
 })

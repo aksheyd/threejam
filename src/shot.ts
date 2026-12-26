@@ -8,7 +8,10 @@ import { dirname, join, sep } from 'node:path'
 import { finished } from 'node:stream/promises'
 import type { Browser, CDPSession, Page } from 'puppeteer-core'
 import { BrowserError, GameError, IoError, UsageError, quote } from './errors.ts'
-import { LimitError, STOPS, endBy, gameFailure, isSystemError, timeLimit } from './load.ts'
+import { LimitError, gameFailure } from './sandbox-process.ts'
+import { STOPS } from './typecheck.ts'
+import { endBy, timeLimit } from './bundling.ts'
+import { isSystemError } from './fs-errors.ts'
 import { metrics } from './metrics.ts'
 import { onStopping, refuseStoppedWrite } from './cancellation.ts'
 import { makeFolder, saveFile } from './output.ts'
@@ -224,10 +227,13 @@ async function drawFrames({ dir, at, out, seed, press, hold, pointer, look, driv
     const reset: ResetOptions = { seed: seed ?? 0, ticks: Math.max(...at), press, hold, pointer, look, set, drive: driver !== undefined }
     await inPage('drawing tick 0', opened.evaluate((options) => window.engine.reset(options), reset))
     for (const path of paths) makeFolder(dirname(path))
+    const capture = async (i: number): Promise<void> => {
+      saveScreenshot(paths[i], await opened.screenshot({ type: 'png', clip: { x: 0, y: 0, width: 800, height: 600 } }))
+    }
     for (const [i, tick] of at.entries()) {
       await inPage(`drawing tick ${tick}`, opened.evaluate((t) => window.engine.advanceTo(t), tick))
       if (collector === undefined) {
-        saveScreenshot(paths[i], await opened.screenshot({ type: 'png', clip: { x: 0, y: 0, width: 800, height: 600 } }))
+        await capture(i)
       } else {
         // The screenshot is taken in Chrome, so its memory is the page's heap.
         let heap = collector.samplesNext('screenshots', 'browser') ? await browserHeap(cdp) : null
@@ -235,7 +241,7 @@ async function drawFrames({ dir, at, out, seed, press, hold, pointer, look, driv
         const span = collector.begin('screenshots', { now: () => ended ?? performance.now(), heap: () => heap, rss: () => null }, 'browser')
         let failed = false
         try {
-          saveScreenshot(paths[i], await opened.screenshot({ type: 'png', clip: { x: 0, y: 0, width: 800, height: 600 } }))
+          await capture(i)
         } catch (error) {
           failed = true
           throw error

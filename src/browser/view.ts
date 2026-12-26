@@ -98,6 +98,7 @@ export class View {
   readonly #perspective = new THREE.PerspectiveCamera(60, 4 / 3, 0.05, 1000)
   readonly #materials = new WeakMap<EntityMesh, Materials>()
   readonly #modelOpacity = new WeakMap<THREE.Material, { readonly opacity: number; readonly transparent: boolean }>()
+  readonly #modelColors = new WeakMap<THREE.Material, THREE.Color>()
   #lights: THREE.Light[] = []
   #kinds = ''
   readonly #objects = new Map<string, EntityMesh>()
@@ -360,8 +361,11 @@ export class View {
           mat.needsUpdate = true
         }
         if (tintColor !== undefined && 'color' in mat && mat.color instanceof THREE.Color) {
-          const base = (mat.userData.threejamBaseColor as THREE.Color | undefined) ?? mat.color.clone()
-          mat.userData.threejamBaseColor = base
+          let base = this.#modelColors.get(mat)
+          if (base === undefined) {
+            base = mat.color.clone()
+            this.#modelColors.set(mat, base)
+          }
           mat.color.copy(base).multiply(tintColor)
         }
       }
@@ -381,18 +385,17 @@ export class View {
       if (idx >= 0 && idx < inst.clips.length) clipIndex = idx
     }
     if (clipIndex === -1) return
+    const clip = inst.clips[clipIndex]
+    let action = inst.actions.get(clipIndex)
+    if (action === undefined) {
+      action = inst.mixer.clipAction(clip)
+      inst.actions.set(clipIndex, action)
+    }
     if (inst.activeClip !== clipIndex) {
       inst.mixer.stopAllAction()
-      let action = inst.actions.get(clipIndex)
-      if (action === undefined) {
-        action = inst.mixer.clipAction(inst.clips[clipIndex])
-        inst.actions.set(clipIndex, action)
-      }
       action.play()
       inst.activeClip = clipIndex
     }
-    const clip = inst.clips[clipIndex]
-    const action = inst.actions.get(clipIndex)!
     action.setLoop(drawable.animLoop ? THREE.LoopRepeat : THREE.LoopOnce, drawable.animLoop ? Number.POSITIVE_INFINITY : 1)
     action.clampWhenFinished = !drawable.animLoop
     const duration = clip.duration

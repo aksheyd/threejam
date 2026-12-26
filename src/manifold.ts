@@ -1,5 +1,5 @@
 // Multi-point contact manifolds for the rigid body solver.
-import type { BoxShape, CapsuleShape, CylinderShape, Hit, WorldShape } from './gjk.ts'
+import { boxRadius, type BoxShape, type CapsuleShape, type CylinderShape, type Hit, type WorldShape } from './gjk.ts'
 
 export interface ContactPoint {
   readonly px: number
@@ -142,10 +142,6 @@ function axisOf(r: readonly number[], k: number): Vec {
   return [r[k], r[k + 3], r[k + 6]]
 }
 
-function projRadius(b: BoxShape, x: number, y: number, z: number): number {
-  const r = b.rot
-  return Math.abs(dot(x, y, z, r[0], r[3], r[6])) * b.hx + Math.abs(dot(x, y, z, r[1], r[4], r[7])) * b.hy + Math.abs(dot(x, y, z, r[2], r[5], r[8])) * b.hz
-}
 
 // The box face most opposed to a world direction, as its axis and sign.
 function incidentFace(b: BoxShape, dx: number, dy: number, dz: number): { readonly k: number; readonly sign: number } {
@@ -176,7 +172,7 @@ function boxBoxManifold(a: BoxShape, b: BoxShape, hit: Hit): Manifold {
     for (let k = 0; k < 3; k++) {
       const ax = axisOf(s.rot, k)
       const dist = dot(tx, ty, tz, ax[0], ax[1], ax[2])
-      const pen = projRadius(a, ax[0], ax[1], ax[2]) + projRadius(b, ax[0], ax[1], ax[2]) - Math.abs(dist)
+      const pen = boxRadius(a, ax[0], ax[1], ax[2]) + boxRadius(b, ax[0], ax[1], ax[2]) - Math.abs(dist)
       if (pen < facePen - 1e-9) {
         facePen = pen
         faceKind = owner
@@ -203,7 +199,7 @@ function boxBoxManifold(a: BoxShape, b: BoxShape, hit: Hit): Manifold {
       cy /= len
       cz /= len
       const dist = dot(tx, ty, tz, cx, cy, cz)
-      const pen = projRadius(a, cx, cy, cz) + projRadius(b, cx, cy, cz) - Math.abs(dist)
+      const pen = boxRadius(a, cx, cy, cz) + boxRadius(b, cx, cy, cz) - Math.abs(dist)
       if (pen < edgePen) {
         edgePen = pen
         edgeI = i
