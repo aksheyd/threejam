@@ -38,7 +38,7 @@ export interface BroadPhase {
 }
 
 // For each body, the later bodies whose bounds overlap its own, in the order of the bodies; undefined when a bound isn't finite or most pairs overlap, so every pair is checked.
-export function overlappingPairs(shapes: readonly (WorldShape | undefined)[], bodies: readonly Pick<Body, 'entity' | 'dynamic'>[], scratch: BroadPhase, mode: 'rigid' | 'linear' | 'events' = 'rigid'): number[][] | undefined {
+export function overlappingPairs(shapes: readonly (WorldShape | undefined)[], bodies: readonly Pick<Body, 'entity' | 'dynamic'>[], scratch: BroadPhase, mode: 'rigid' | 'events' = 'rigid'): number[][] | undefined {
   const { order, starts, ends, fixed, pairs: out } = scratch
   order.length = 0
   let minX = Number.POSITIVE_INFINITY
@@ -51,7 +51,7 @@ export function overlappingPairs(shapes: readonly (WorldShape | undefined)[], bo
   for (let i = 0; i < shapes.length; i++) {
     const body = bodies[i]
     const e = body.entity.engine
-    fixed[i] = !e.trigger && (mode === 'events' ? e.rigidbody !== 'kinematic' : !body.dynamic && (mode === 'linear' || e.rigidbody !== 'kinematic'))
+    fixed[i] = !e.trigger && (mode === 'events' ? e.rigidbody !== 'kinematic' : !body.dynamic && e.rigidbody !== 'kinematic')
     const a = shapes[i]?.aabb
     if (a === undefined) continue
     if (!Number.isFinite(a.minX) || !Number.isFinite(a.maxX) || !Number.isFinite(a.minY) || !Number.isFinite(a.maxY) || !Number.isFinite(a.minZ) || !Number.isFinite(a.maxZ)) return undefined

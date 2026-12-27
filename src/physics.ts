@@ -2,6 +2,7 @@
 import { effective, mulM3, pointVelocity, worldInertia } from './body.ts'
 import { cameraOf, eyeOf, isOpen, storedOf } from './entities.ts'
 import type { Stored } from './entity-fields.ts'
+import { LinearPairs } from './linear-pairs.ts'
 import { MAX_JOINTS, capture, holdsPoint, jointProblem, measure, moveBy, newJoint, prepare, solvePosition, solveVelocity, warmStart, type Joint } from './joints.ts'
 import { manifoldOf, type Manifold as ManifoldShape } from './manifold.ts'
 import { atan2, cos, sin } from './math.ts'
@@ -108,7 +109,7 @@ export class PhysicsWorld {
   readonly #hasPhysics: boolean
 
   readonly #bodies = new Map<Stored, BodyState>()
-  #linearBroadSkip = 0
+  readonly #linearPairs = new LinearPairs()
   readonly #broad: BroadPhase = { order: [], starts: [], ends: [], fixed: [], pairs: [] }
   readonly #warm = new Map<string, WarmCache>()
   #slept = new Map<string, ContactEvent>()
@@ -453,68 +454,18 @@ export class PhysicsWorld {
       bodies.push({ entity, shape: shapeOfEntity(entity, this.#models) })
     }
 
-    // Bodies move as the linear solver corrects them. Pairs with a body that moved since the broad phase are checked again.
     const large = bodies.length >= 32
-    // After a step in which many bodies moved, check every pair for a few steps before trying the broad phase again.
-    const skipBroad = this.#linearBroadSkip > 0
-    if (skipBroad) this.#linearBroadSkip--
-    const broadBodies = large ? bodies.map((b) => ({ entity: b.entity, dynamic: b.entity.engine.rigidbody === 'dynamic' })) : []
-    const moved = large ? new Array<boolean>(bodies.length).fill(false) : []
-    const movedList: number[] = []
-    const merged: number[] = []
-    let near: number[][] | undefined
-    let useBroad = large && !skipBroad
-    let stale = true
-    let builds = 0
-    const move = (index: number): void => {
-      if (!useBroad || moved[index]) return
-      moved[index] = true
-      let at = movedList.length
-      while (at > 0 && movedList[at - 1] > index) at--
-      movedList.splice(at, 0, index)
-      stale = true
-    }
+    const index = this.#linearPairs
+    if (large) index.build(bodies)
+    else index.clear()
 
     // Iterative solver for solid pairs.
     for (let iter = 0; iter < SOLVER_ITERATIONS; iter++) {
-      let rebuild = stale
       for (let i = 0; i < bodies.length; i++) {
         const aSnap = bodies[i]
         const ea = aSnap.entity.engine
         if (ea.trigger) continue
-        if (useBroad && stale && (rebuild || movedList.length > 8)) {
-          // A world where many bodies keep moving costs less to check pair by pair.
-          if (builds++ >= SOLVER_ITERATIONS) {
-            near = undefined
-            this.#linearBroadSkip = 15
-          } else {
-            near = overlappingPairs(bodies.map((b) => (b.entity.engine.trigger ? undefined : b.shape)), broadBodies, this.#broad, 'linear')
-          }
-          for (const index of movedList) moved[index] = false
-          movedList.length = 0
-          stale = false
-          if (near === undefined) useBroad = false
-          rebuild = false
-        }
-        let candidates: readonly number[] | undefined
-        if (near !== undefined && !moved[i]) {
-          candidates = near[i]
-          if (movedList.length > 0) {
-            merged.length = 0
-            let p = 0
-            let q = 0
-            while (q < movedList.length && movedList[q] <= i) q++
-            while (p < candidates.length || q < movedList.length) {
-              const x = p < candidates.length ? candidates[p] : Number.POSITIVE_INFINITY
-              const y = q < movedList.length ? movedList[q] : Number.POSITIVE_INFINITY
-              const next = x < y ? x : y
-              merged.push(next)
-              if (x === next) p++
-              if (y === next) q++
-            }
-            candidates = merged
-          }
-        }
+        let candidates: readonly number[] | undefined = index.active ? index.list(i) : undefined
         let k = 0
         for (let j = i + 1; j < bodies.length; j++) {
           if (candidates !== undefined) {
@@ -541,20 +492,24 @@ export class PhysicsWorld {
           const invSum = invA + invB
           if (invSum > 0 && m.depth > PENETRATION_SLOP) {
             const corr = (m.depth - PENETRATION_SLOP) / invSum
+            let changed = false
             if (aDyn) {
               if (!ea.lockPositionX) ea.x += m.nx * corr * invA
               if (!ea.lockPositionY) ea.y += m.ny * corr * invA
               if (!ea.lockPositionZ) ea.z += m.nz * corr * invA
               bodies[i] = { entity: aSnap.entity, shape: shapeOfEntity(aSnap.entity, this.#models) }
-              move(i)
-              candidates = undefined
+              changed = index.move(i)
             }
             if (bDyn) {
               if (!eb.lockPositionX) eb.x -= m.nx * corr * invB
               if (!eb.lockPositionY) eb.y -= m.ny * corr * invB
               if (!eb.lockPositionZ) eb.z -= m.nz * corr * invB
               bodies[j] = { entity: bSnap.entity, shape: shapeOfEntity(bSnap.entity, this.#models) }
-              move(j)
+              changed = index.move(j) || changed
+            }
+            if (changed) {
+              candidates = index.active ? index.list(i) : undefined
+              k = 0
             }
           }
 
@@ -600,7 +555,7 @@ export class PhysicsWorld {
 
     // 4. Detect triggers and non-dynamic contacts (e.g. kinematic vs static).
     if (!bodies.some((b) => b.entity.engine.trigger || b.entity.engine.rigidbody === 'kinematic')) return
-    const events = large ? overlappingPairs(bodies.map((b) => b.shape), broadBodies, this.#broad, 'events') : undefined
+    const events = large ? overlappingPairs(bodies.map((b) => b.shape), bodies.map((b) => ({ entity: b.entity, dynamic: b.entity.engine.rigidbody === 'dynamic' })), this.#broad, 'events') : undefined
     for (let i = 0; i < bodies.length; i++) {
       const aSnap = bodies[i]
       const ea = aSnap.entity.engine

@@ -27,6 +27,8 @@ Every release of [`threejam`](https://www.npmjs.com/package/threejam), newest fi
 
 ### Changed
 
+- Physics for many bodies with locked rotation finds collisions faster by keeping a spatial grid as bodies move.
+
 - `run` and exported pages keep the latest 10,000 sounds once `window.engine.sounds()` would hold more than 11,000, so a page that plays for a long time doesn't keep growing. `sim` and `shot` still keep every sound.
 
 - Exported games leave out live reload and playtest recording, and leave out the model renderer when the game has no GLB models.
