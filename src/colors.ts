@@ -17,6 +17,19 @@ const NAMES = new Set(
   ).split(' '),
 )
 
+const HEX = /^#([0-9a-f]{3}|[0-9a-f]{6})$/i
+const VALID = new Set<string>()
+const testColor = RegExp.prototype.test
+const lowerCase = String.prototype.toLowerCase
+
 export function isColor(value: string): boolean {
-  return /^#([0-9a-f]{3}|[0-9a-f]{6})$/i.test(value) || NAMES.has(value.toLowerCase())
+  // A game can replace these built-ins; its result must not reach another session through the cache.
+  const cacheable = RegExp.prototype.test === testColor && HEX.test === testColor && String.prototype.toLowerCase === lowerCase
+  if (cacheable && VALID.has(value)) return true
+  const valid = HEX.test(value) || NAMES.has(value.toLowerCase())
+  if (valid && cacheable) {
+    if (VALID.size >= 1024) VALID.clear()
+    VALID.add(value)
+  }
+  return valid
 }

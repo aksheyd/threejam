@@ -55,7 +55,7 @@ export const PHYSICS_FIELDS: ReadonlySet<EngineField> = new Set([
   'groundedOn',
 ])
 
-const ENGINE_FIELDS: ReadonlySet<string> = new Set(Object.values(FIELDS_OF).flatMap((fields) => [...fields]))
+const ENGINE_FIELDS: ReadonlySet<EngineField> = new Set(Object.values(FIELDS_OF).flatMap((fields) => [...fields]))
 
 // Words a game may well want for fields of its own, so only specific entity kinds give them a meaning.
 const OWN_FIELDS: ReadonlySet<string> = new Set<EngineField>([
@@ -419,11 +419,32 @@ export function setEngine(entity: Base, field: EngineField, value: unknown): voi
   }
 }
 
+// For each kind, with and without physics: 1 for a field the entity has, 2 for an engine field it lacks.
+const FIELD_LOOKUP = {
+  shape: [fieldTable('shape', false), fieldTable('shape', true)],
+  text: [fieldTable('text', false), fieldTable('text', true)],
+  camera: [fieldTable('camera', false), fieldTable('camera', true)],
+  light: [fieldTable('light', false), fieldTable('light', true)],
+  model: [fieldTable('model', false), fieldTable('model', true)],
+  data: [fieldTable('data', false), fieldTable('data', true)],
+} as const
+
+function fieldTable(kind: Kind, physics: boolean): Readonly<Record<string, number>> {
+  const lookup: Record<string, number> = Object.create(null)
+  for (const field of ENGINE_FIELDS) {
+    if (FIELDS_OF[kind].has(field)) lookup[field] = 1
+    else if (!OWN_FIELDS.has(field)) lookup[field] = 2
+  }
+  if (physics) for (const field of PHYSICS_FIELDS) lookup[field] = 1
+  return lookup
+}
+
+export function fieldLookup(entity: Base): Readonly<Record<string, number>> {
+  return FIELD_LOOKUP[entity.kind][entity.hasPhysics ? 1 : 0]
+}
+
 export function isEngineField(entity: Base, field: string): field is EngineField {
-  if (entity.hasPhysics && PHYSICS_FIELDS.has(field as EngineField)) return true
-  if (!ENGINE_FIELDS.has(field)) return false
-  const fields: ReadonlySet<string> = FIELDS_OF[entity.kind]
-  return fields.has(field) || !OWN_FIELDS.has(field)
+  return fieldLookup(entity)[field] !== undefined
 }
 
 function isShape(value: unknown): value is Shape {

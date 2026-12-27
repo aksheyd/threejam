@@ -3,7 +3,7 @@ import { GameError, show } from './errors.ts'
 import { attach } from './space.ts'
 import { GROUP, isChoice, isGroup, isList, isMaybe, type Common, type Drawable, type Entities, type Entity, type EntityState, type Eye, type Light, type Point3, type ReadonlyDeep, type Value, type World } from './types.ts'
 import { put, copy, isPlain, declaredSchema, chosen, conform, data, kindOfValue, step, container, within, change, describe, isIndex, ANY, type Fields, type Schema, type Container } from './entity-data.ts'
-import { PLACED, FIELDS_OF, DEFAULTS, PHYSICS_FIELDS, DEFAULT_EYE, SHAPE_FIELDS, KIND_NOTE, isEngineField, defaultColliderFor, setEngine, hasEngineField, type Stored, type Gate, type EngineField, type Base, type Kind } from './entity-fields.ts'
+import { PLACED, FIELDS_OF, DEFAULTS, PHYSICS_FIELDS, DEFAULT_EYE, SHAPE_FIELDS, KIND_NOTE, isEngineField, fieldLookup, defaultColliderFor, setEngine, type Stored, type Gate, type EngineField, type Base, type Kind } from './entity-fields.ts'
 
 // Names that inspection, JSON, and promises probe; reading them must not throw.
 const PROBED: ReadonlySet<string> = new Set(['toJSON', 'then', 'constructor', 'valueOf', 'toString', 'inspect', 'nodeType', 'asymmetricMatch'])
@@ -273,7 +273,7 @@ function assign(entity: Base, field: string, value: unknown): void {
 }
 
 function customValue(entity: Base, field: string, value: unknown): Value {
-  const clean = data(`entity "${entity.name}"`, field, value)
+  const clean = typeof value === 'number' && Number.isFinite(value) ? value : data(`entity "${entity.name}"`, field, value)
   const start = Object.hasOwn(entity.initial, field) ? entity.initial[field] : undefined
   if (start === undefined || start === null || kindOfValue(start) === kindOfValue(clean)) return clean
   throw new GameError(`entity "${entity.name}": ${field} started as ${kindOfValue(start)}, so it can't become ${show(value)}`)
@@ -350,17 +350,19 @@ function entityProxy(entity: Base, live: boolean, parts: object | undefined): En
     views.set(target, proxy)
     return proxy
   }
+  const lookup = fieldLookup(entity)
   const has = (field: string) =>
     field === 'name' ||
     (field === 'parts' && parts !== undefined) ||
-    (isEngineField(entity, field) ? hasEngineField(entity, field) : Object.hasOwn(entity.custom, field))
+    (lookup[field] !== undefined ? lookup[field] === 1 : Object.hasOwn(entity.custom, field))
   const get = (field: string): unknown => {
-    if (field === 'name') return entity.name
-    if (field === 'hud' && entity.owner !== undefined) return entity.owner.engine.hud
-    if (isEngineField(entity, field)) {
-      if (!hasEngineField(entity, field)) throw new GameError(`${where} ${KIND_NOTE[entity.kind]}, so it has no ${field}`)
-      return entity.engine[field]
+    const kind = lookup[field]
+    if (kind === 1) {
+      if (field === 'hud' && entity.owner !== undefined) return entity.owner.engine.hud
+      return entity.engine[field as EngineField]
     }
+    if (kind === 2) throw new GameError(`${where} ${KIND_NOTE[entity.kind]}, so it has no ${field}`)
+    if (field === 'name') return entity.name
     if (!Object.hasOwn(entity.custom, field)) {
       if (field === 'parts' && parts !== undefined) return parts
       if (PROBED.has(field)) return undefined
@@ -374,6 +376,13 @@ function entityProxy(entity: Base, live: boolean, parts: object | undefined): En
     get: (_, prop) => (typeof prop === 'symbol' ? undefined : get(prop)),
     set(_, prop, value) {
       if (!live || !entity.gate.open) throw readOnly()
+      if (typeof prop === 'string' && typeof value === 'number' && Number.isFinite(value) && entity.schemas.size === 0) {
+        if (prop === 'x' || prop === 'y' || prop === 'z' || prop === 'angle' || prop === 'pitch' || prop === 'yaw' ||
+            (entity.hasPhysics && (prop === 'vx' || prop === 'vy' || prop === 'vz'))) {
+          entity.engine[prop] = value
+          return true
+        }
+      }
       if (typeof prop === 'symbol' || prop === 'name') throw new GameError(`${where}: ${String(prop)} is set by the engine`)
       if (prop === 'parts' && parts !== undefined) throw new GameError(`${where}: parts can't be replaced; change the fields of each part instead`)
       if (!isEngineField(entity, prop) && !Object.hasOwn(entity.custom, prop)) {

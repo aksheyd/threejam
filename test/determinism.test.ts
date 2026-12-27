@@ -111,3 +111,25 @@ test('nested sessions restore the outer session overrides', () => {
   assert.equal(outer.world.a.seen, 5)
   assert.equal(inner.world.a.seen, 0)
 })
+
+test('a game that replaces color validation does not change colors in the next session', () => {
+  const original = String.prototype.toLowerCase
+  try {
+    simulate(defineGame({
+      entities: { a: { color: 'white' } },
+      update(w) {
+        String.prototype.toLowerCase = () => 'red'
+        w.a.color = 'patched-color'
+        String.prototype.toLowerCase = original
+      },
+    }), { ticks: 1 })
+  } finally {
+    String.prototype.toLowerCase = original
+  }
+  assert.throws(() => simulate(defineGame({
+    entities: { a: { color: 'white' } },
+    update(w) {
+      w.a.color = 'patched-color'
+    },
+  }), { ticks: 1 }), /color must be a CSS color/)
+})

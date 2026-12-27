@@ -27,6 +27,8 @@ Every release of [`threejam`](https://www.npmjs.com/package/threejam), newest fi
 
 ### Changed
 
+- Games read and write entity fields faster, with the same validation.
+
 - Rigid body physics and joints run faster by reusing temporary values and comparing body properties directly.
 
 - Physics for many bodies with locked rotation finds collisions faster by keeping a spatial grid as bodies move.
