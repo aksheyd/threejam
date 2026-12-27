@@ -375,7 +375,7 @@ export function sandboxEnv(): Record<string, string> {
 
 const MORE_TIME = 'look for a loop that never ends, or allow more time with --timeout'
 
-export function failed(failure: Failure, map: SourceMap, seconds: number): Error {
+export function failed(failure: Failure, map: Pick<SourceMap, 'findOrigin'>, seconds: number): Error {
   switch (failure.kind) {
     case 'usage':
       return new UsageError(failure.message)
@@ -397,7 +397,7 @@ export function failed(failure: Failure, map: SourceMap, seconds: number): Error
 }
 
 // An error as the game threw it, a GameError under the name it had, with its stack pointed at the files it came from.
-function rebuilt(thrown: Thrown, map: SourceMap): GameError {
+function rebuilt(thrown: Thrown, map: Pick<SourceMap, 'findOrigin'>): GameError {
   if (thrown.kind === 'value') return gameFailure(thrown.text)
   const error = new GameError(thrown.message)
   error.name = thrown.name

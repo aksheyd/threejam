@@ -27,6 +27,8 @@ Every release of [`threejam`](https://www.npmjs.com/package/threejam), newest fi
 
 ### Changed
 
+- Sandboxed simulations start faster by reusing the bundled engine and reading source maps only when reporting errors.
+
 - Games read and write entity fields faster, with the same validation.
 
 - Rigid body physics and joints run faster by reusing temporary values and comparing body properties directly.

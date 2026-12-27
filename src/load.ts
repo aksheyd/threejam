@@ -1,6 +1,6 @@
 import type { InputOptions } from './input.ts'
 import { setMaxListeners } from 'node:events'
-import { accessSync, closeSync, constants, existsSync, openSync, readSync, statSync } from 'node:fs'
+import { accessSync, closeSync, constants, existsSync, openSync, readdirSync, readFileSync, readSync, statSync } from 'node:fs'
 import { SourceMap } from 'node:module'
 import { availableParallelism, totalmem } from 'node:os'
 import { dirname, isAbsolute, join, resolve, sep } from 'node:path'
@@ -11,7 +11,7 @@ import { confinePlugin, confineRoots, real } from './confine.ts'
 import { assetsIn, modelProblemIn, modelsIn } from './folder.ts'
 import { reasonOf } from './fs-errors.ts'
 import { BuildError, GameError, IoError, RunError, UsageError, show } from './errors.ts'
-import { ROOT, engineFile } from './package.ts'
+import { ENGINE, NAME, ROOT, engineFile } from './package.ts'
 import { metrics } from './metrics.ts'
 import type { Request } from './sandbox.ts'
 import type { LogEntry, Snapshot, SoundEntry } from './types.ts'
@@ -20,6 +20,8 @@ import { errorFolders, buildMessage } from './load-errors.ts'
 import { timeLimit, bundleWithin } from './bundling.ts'
 
 const ENTRY = 'threejam:entry'
+
+type BundleMap = Pick<SourceMap, 'findOrigin'>
 
 export interface GameFiles {
   readonly folder: string
@@ -129,7 +131,7 @@ async function loadGame(dir: string, options: RunOptions & { readonly outcome?: 
     const request: Request = { ticks, press, hold, pointer, look, set, seed, every, until, only, clip, outcome, assets: files.assets, models, driver: options.driver }
     const reply = parseReply(await inChild({ code, request: JSON.stringify(request), timeout, cancel, every }))
     if (reply.ok) return reply
-    const error = failed(reply.failure, map, seconds)
+    const error = failed(reply.failure, map(), seconds)
     const inner = error instanceof RunError ? error.cause : error
     if (inner instanceof Error) {
       const folders = [files.folder, ...(driver === undefined ? [] : [dirname(driver)])]
@@ -285,35 +287,51 @@ function driverFile(path: string): string {
 }
 
 // One script with the engine, the game, and the driver, whose modules load only when the sandbox runs them, after it has fixed the realm's globals.
-function bundle(files: GameFiles, driver: string | undefined, seconds: number): Promise<{ code: string; map: SourceMap }> {
+function bundle(files: GameFiles, driver: string | undefined, seconds: number): Promise<{ code: string; map: () => BundleMap }> {
   const collector = metrics.collector
   return collector === undefined ? bundleGame(files, driver, seconds) : collector.measureAsync('bundling', () => bundleGame(files, driver, seconds))
 }
 
-async function bundleGame(files: GameFiles, driver: string | undefined, seconds: number): Promise<{ code: string; map: SourceMap }> {
-  const roots = confineRoots({ game: files.folder, driver: driver === undefined ? undefined : dirname(driver) })
-  const seeds = [files.game]
-  const load = (file: string) => `() => require(${JSON.stringify(file)})`
-  const entry = [
-    `import { sandbox } from ${JSON.stringify(engineFile('sandbox'))}`,
-    `sandbox({ game: ${load(files.game)}, driver: ${driver === undefined ? 'undefined' : load(driver)} })`,
-  ].join('\n')
-  const plugins = [entryPlugin(entry), confinePlugin({ roots, seeds, driver })]
+interface Built {
+  readonly code: string
+  readonly map: string
+}
+
+interface EngineBuilt extends Built {
+  readonly api: string
+}
+
+let engineCache: { readonly stamp: string; readonly built: Promise<EngineBuilt>; readonly api: Promise<string> } | undefined
+const SOURCE_ENGINE = engineFile('index').endsWith('.ts')
+
+// A source checkout can change while a long-running process, such as the MCP server, stays open.
+function sourceStamp(): string {
+  const files = readdirSync(ENGINE, { recursive: true, encoding: 'utf8' })
+    .filter((name) => name.endsWith('.ts'))
+    .map((name) => join(ENGINE, name))
+  for (const name of ['package.json', 'tsconfig.json', 'jsconfig.json']) files.push(join(ROOT, name))
+  let stamp = ''
+  for (const file of files) {
+    const stat = statSync(file, { throwIfNoEntry: false })
+    stamp += stat === undefined ? `${file}:-\n` : `${file}:${stat.mtimeMs}:${stat.ctimeMs}:${stat.ino}:${stat.size}\n`
+  }
+  return stamp
+}
+
+async function buildBundle(options: esbuild.BuildOptions, seconds: number, name: string): Promise<Built> {
   const build = esbuild
     .build({
-      entryPoints: [ENTRY],
+      ...options,
       bundle: true,
       write: false,
       format: 'iife',
       platform: 'neutral',
       target: 'es2023',
-      banner: { js: '"use strict";' },
       sourcemap: 'external',
       sourcesContent: false,
       // Sources are relative to ROOT, where the bundle would be if it were written.
       outfile: join(ROOT, BUNDLE),
       logLevel: 'silent',
-      plugins,
     })
     .catch((failure: unknown) => {
       throw new BuildError(buildMessage(failure))
@@ -321,8 +339,148 @@ async function bundleGame(files: GameFiles, driver: string | undefined, seconds:
   const result = await bundleWithin(build, seconds)
   const script = result.outputFiles.find((file) => file.path.endsWith('.js'))
   const map = result.outputFiles.find((file) => file.path.endsWith('.map'))
-  if (script === undefined || map === undefined) throw new Error(`esbuild made no script and source map for ${files.game}`)
-  return { code: script.text, map: new SourceMap(JSON.parse(map.text)) }
+  if (script === undefined || map === undefined) throw new Error(`esbuild made no script and source map for ${name}`)
+  const prefix = `var ${options.globalName} = `
+  if (!script.text.startsWith(prefix)) throw new Error(`esbuild made an unexpected script for ${name}`)
+  // Return the bundle directly so game code has no binding through which to reach it.
+  return { code: 'return'.padEnd(prefix.length) + script.text.slice(prefix.length), map: map.text }
+}
+
+// The public index lists its exports by name. Other export forms fall back to a confined build.
+function namedIndexExports(): string[] | undefined {
+  let source: string
+  try {
+    source = readFileSync(engineFile('index'), 'utf8')
+  } catch {
+    return undefined
+  }
+  const names: string[] = []
+  const rest = source.replace(/^export\s+(type\s+)?\{([^}]*)\}(?:\s+from\s+(['"])[^'"]+\3)?\s*;?/gm, (all: string, type: string | undefined, list: string) => {
+    if (type !== undefined) return ''
+    const found: string[] = []
+    for (const raw of list.split(',')) {
+      const item = raw.trim()
+      if (item === '' || /^type\s/.test(item)) continue
+      const match = /^([A-Za-z_$][\w$]*)(?:\s+as\s+([A-Za-z_$][\w$]*))?$/.exec(item)
+      if (match === null) return all
+      found.push(match[2] ?? match[1])
+    }
+    names.push(...found)
+    return ''
+  })
+  return /\b(?:export|import)\b/.test(rest) ? undefined : names
+}
+
+// An ES module with the public exports gives games the same namespace object as the page.
+async function apiModule(seconds: number): Promise<string> {
+  let names = namedIndexExports()
+  if (names === undefined) {
+    const build = esbuild
+      .build({
+        entryPoints: [engineFile('index')],
+        bundle: true,
+        plugins: [confinePlugin({ roots: { engine: real(ENGINE), game: real(ROOT), driver: undefined }, seeds: [] })],
+        write: false,
+        format: 'esm',
+        platform: 'neutral',
+        metafile: true,
+        outfile: join(ROOT, BUNDLE),
+        logLevel: 'silent',
+      })
+      .catch((failure: unknown) => {
+        throw new BuildError(buildMessage(failure))
+      })
+    const result = await bundleWithin(build, seconds)
+    names = Object.values(result.metafile.outputs).flatMap((output) => output.exports)
+  }
+  return [
+    'const api = getAPI()',
+    ...names.map((name, i) => `const value${i} = api[${JSON.stringify(name)}]\nexport { value${i} as ${name} }`),
+  ].join('\n')
+}
+
+function cachedEngine(seconds: number): Promise<EngineBuilt> {
+  const stamp = SOURCE_ENGINE ? sourceStamp() : ''
+  if (engineCache === undefined || stamp !== engineCache.stamp) {
+    const entry = [
+      `export { sandbox } from ${JSON.stringify(engineFile('sandbox'))}`,
+      `export const api = () => require(${JSON.stringify(engineFile('index'))})`,
+    ].join('\n')
+    const api = apiModule(seconds)
+    const built = Promise.all([
+      buildBundle({
+        entryPoints: [ENTRY],
+        globalName: '__threejamEngine',
+        plugins: [
+          entryPlugin(entry),
+          confinePlugin({ roots: { engine: real(ENGINE), game: real(ROOT), driver: undefined }, seeds: [] }),
+        ],
+      }, seconds, engineFile('sandbox')),
+      api,
+    ]).then(([engine, api]) => ({ ...engine, api }))
+    const cache = { stamp, built, api }
+    engineCache = cache
+    built.catch(() => {
+      if (engineCache === cache) engineCache = undefined
+    })
+  }
+  return engineCache.built
+}
+
+function lines(text: string): number {
+  let count = 0
+  for (let i = text.indexOf('\n'); i !== -1; i = text.indexOf('\n', i + 1)) count++
+  return count
+}
+
+async function bundleGame(files: GameFiles, driver: string | undefined, seconds: number): Promise<{ code: string; map: () => BundleMap }> {
+  const roots = confineRoots({ game: files.folder, driver: driver === undefined ? undefined : dirname(driver) })
+  const seeds = [files.game]
+  const load = (file: string) => `() => require(${JSON.stringify(file)})`
+  const entry = `export { connect } from 'threejam:bridge'\nexport const game = ${load(files.game)}\nexport const driver = ${driver === undefined ? 'undefined' : load(driver)}\n`
+  const cached = cachedEngine(seconds)
+  const apiContent = engineCache?.api ?? cached.then((engine) => engine.api)
+  const api: esbuild.Plugin = {
+    name: 'threejam-api',
+    setup(build) {
+      build.onResolve({ filter: /^threejam$/ }, (args) => (args.path === NAME ? { path: 'api', namespace: 'threejam-api' } : undefined))
+      build.onResolve({ filter: /^threejam:bridge$/ }, (args) => ((args.namespace === 'threejam' && args.importer === 'entry') || args.namespace === 'threejam-api' ? { path: 'bridge', namespace: 'threejam-bridge' } : undefined))
+      build.onLoad({ filter: /.*/, namespace: 'threejam-bridge' }, () => ({
+        contents: 'let source\nexport const connect = (get) => { source = get }\nexport const getAPI = () => source()',
+        loader: 'js',
+      }))
+      build.onLoad({ filter: /.*/, namespace: 'threejam-api' }, async () => ({ contents: `import { getAPI } from 'threejam:bridge'\n${await apiContent}`, loader: 'js' }))
+    },
+  }
+  const plugins = [entryPlugin(entry), api, confinePlugin({ roots, seeds, driver })]
+  const [engine, game] = await Promise.all([
+    cached,
+    buildBundle({ entryPoints: [ENTRY], globalName: '__threejamGame', plugins }, seconds, files.game),
+  ])
+  // Separate scopes keep the engine's internals out of the game's reach.
+  const first = '"use strict";\n((engine, game) => {\ngame.connect(() => engine.api());\nengine.sandbox({ game: game.game, driver: game.driver });\n})((() => {\n'
+  const middle = '\n})(), (() => {\n'
+  const last = '\n})());\n'
+  const code = first + engine.code + middle + game.code + last
+  let parsed: BundleMap | undefined
+  // Only errors need the source map, so successful runs skip parsing it.
+  return {
+    code,
+    map: () => {
+      if (parsed === undefined) {
+        const engineMap = new SourceMap(JSON.parse(engine.map))
+        const gameMap = new SourceMap(JSON.parse(game.map))
+        const engineStart = lines(first)
+        const gameStart = engineStart + lines(engine.code) + lines(middle)
+        parsed = {
+          findOrigin(line, column) {
+            return line > gameStart ? gameMap.findOrigin(line - gameStart, column) : engineMap.findOrigin(line - engineStart, column)
+          },
+        }
+      }
+      return parsed
+    },
+  }
 }
 
 // The one entry point: the generated glue, loaded from a namespace so it isn't a file on disk. confinePlugin confines everything it pulls in.
@@ -330,7 +488,7 @@ function entryPlugin(entry: string): esbuild.Plugin {
   return {
     name: 'threejam-entry',
     setup(build) {
-      build.onResolve({ filter: new RegExp(`^${ENTRY}$`) }, () => ({ path: 'entry', namespace: 'threejam' }))
+      build.onResolve({ filter: new RegExp(`^${ENTRY}$`) }, (args) => (args.kind === 'entry-point' ? { path: 'entry', namespace: 'threejam' } : undefined))
       build.onLoad({ filter: /.*/, namespace: 'threejam' }, () => ({ contents: entry, loader: 'ts', resolveDir: ROOT }))
     },
   }

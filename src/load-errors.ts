@@ -33,7 +33,8 @@ export function buildMessage(failure: unknown): string {
     .map((error: unknown) => {
       if (!isRecord(error) || typeof error.text !== 'string') return String(error)
       const location = error.location
-      return isRecord(location) && typeof location.file === 'string' && location.namespace !== 'threejam' ? `${location.file}:${location.line}: ${error.text}` : error.text
+      const text = error.text.replace('No matching export in "threejam-api:api"', 'No matching export in "threejam"')
+      return isRecord(location) && typeof location.file === 'string' && location.namespace !== 'threejam' ? `${location.file}:${location.line}: ${text}` : text
     })
     .join('; ')
 }
