@@ -1,5 +1,5 @@
 // Deterministic 3D rigid body physics, collision detection, raycasting, sweep, slide, and screen picking.
-import { effective, mulM3, pointVelocity, worldInertia } from './body.ts'
+import { effective, mulM3, pointVelocity, worldInertia, type Body } from './body.ts'
 import { cameraOf, eyeOf, isOpen, storedOf } from './entities.ts'
 import type { Stored } from './entity-fields.ts'
 import { LinearPairs } from './linear-pairs.ts'
@@ -32,7 +32,7 @@ import type {
 } from './types.ts'
 import { EPSILON, GROUND_THRESHOLD, shapeOfEntity, overlappingPairs, mayCollide, layersMatch, aabbOverlap, collide, centerOf, shapeOfBody, shapeOfQuery, type BroadPhase, type BodySnapshot } from './collision.ts'
 import { pt, checkVec3, ZERO3, maxDistance, raycastCandidates, sweepShape, slideShape } from './physics-queries.ts'
-import { newBody, warmContacts, RIGID_ITERATIONS, solveContactVelocity, POSITION_PASSES, MAX_SPIN, physicsTurn, inverseInertia, ratesToWorld, eulerBasis, worldToRates, KINEMATIC_SPEED, KINEMATIC_SPIN, deepest, tangents, toLocal, SLEEP_SPEED, SLEEP_SPIN, SLEEP_TICKS, toWorld, MAX_CORRECTION, POSITION_BIAS, type BodyState, type WarmCache, type Vec3, type Pair, type SolvePoint } from './rigid.ts'
+import { newBody, warmContacts, RIGID_ITERATIONS, solveContactVelocity, POSITION_PASSES, MAX_SPIN, physicsTurn, inverseInertia, ratesToWorld, eulerBasis, worldToRates, KINEMATIC_SPEED, KINEMATIC_SPIN, deepest, tangents, toLocal, SLEEP_SPEED, SLEEP_SPIN, SLEEP_TICKS, MAX_CORRECTION, POSITION_BIAS, type BodyState, type WarmCache, type Vec3, type Pair, type SolvePoint } from './rigid.ts'
 
 const SOLVER_ITERATIONS = 6
 const PENETRATION_SLOP = 0.0002
@@ -94,6 +94,9 @@ function applyLinearImpulse(a: Stored, b: Stored, ix: number, iy: number, iz: nu
     if (!eb.lockPositionZ) eb.vz -= iz * invB
   }
 }
+
+const contactA: Vec3 = [0, 0, 0]
+const contactB: Vec3 = [0, 0, 0]
 
 export class PhysicsWorld {
   readonly #all: readonly Stored[]
@@ -616,7 +619,7 @@ export class PhysicsWorld {
       for (const p of active) this.#warm.set(p.key, p.cache)
       for (let pass = 0; pass < POSITION_PASSES; pass++) {
         for (const p of active) this.#solveContactPosition(p)
-        for (const { j } of jointRows) solvePosition(j, this.#jointBias, 0.2, (b, x, y, z) => this.#turn(b as BodyState, x, y, z))
+        for (const { j } of jointRows) solvePosition(j, this.#jointBias, 0.2, this.#turnBody)
       }
       for (const b of bodies) {
         if (!b.dynamic || !b.turns) continue
@@ -703,8 +706,31 @@ export class PhysicsWorld {
     const turns = dynamic && !e.lockRotation
     const poseChanged = !b.synced || e.x !== b.wxw.x || e.y !== b.wxw.y || e.z !== b.wxw.z || e.yaw !== b.wxw.yaw || e.pitch !== b.wxw.pitch || e.angle !== b.wxw.angle
     const ratesChanged = !b.synced || e.vYaw !== b.wxw.vYaw || e.vPitch !== b.wxw.vPitch || e.vAngle !== b.wxw.vAngle
-    const key = `${e.mass}|${e.w}|${e.h}|${e.d}|${e.collider}|${e.model}|${e.colliderSize?.x}|${e.colliderSize?.y}|${e.colliderSize?.z}|${e.colliderOffset.x}|${e.colliderOffset.y}|${e.colliderOffset.z}|${e.rigidbody}|${e.lockRotation}|${e.lockRotationX}|${e.lockRotationY}|${e.lockRotationZ}|${e.lockPositionX}|${e.lockPositionY}|${e.lockPositionZ}|${e.gravityScale}|${e.trigger}`
-    const shapeChanged = key !== b.key
+    const s = b.properties
+    const shapeChanged =
+      s.length === 0 ||
+      s[0] !== e.mass ||
+      s[1] !== e.w ||
+      s[2] !== e.h ||
+      s[3] !== e.d ||
+      s[4] !== e.collider ||
+      s[5] !== e.model ||
+      s[6] !== e.colliderSize?.x ||
+      s[7] !== e.colliderSize?.y ||
+      s[8] !== e.colliderSize?.z ||
+      s[9] !== e.colliderOffset.x ||
+      s[10] !== e.colliderOffset.y ||
+      s[11] !== e.colliderOffset.z ||
+      s[12] !== e.rigidbody ||
+      s[13] !== e.lockRotation ||
+      s[14] !== e.lockRotationX ||
+      s[15] !== e.lockRotationY ||
+      s[16] !== e.lockRotationZ ||
+      s[17] !== e.lockPositionX ||
+      s[18] !== e.lockPositionY ||
+      s[19] !== e.lockPositionZ ||
+      s[20] !== e.gravityScale ||
+      s[21] !== e.trigger
     const edited = poseChanged || ratesChanged || shapeChanged || e.vx !== b.wxw.vx || e.vy !== b.wxw.vy || e.vz !== b.wxw.vz
     if (b.synced && edited) this.#wake(b)
     b.disturbed = b.disturbed || fresh || (b.synced && (poseChanged || shapeChanged))
@@ -719,7 +745,7 @@ export class PhysicsWorld {
     b.vz = e.vz
     if (reset || poseChanged || shapeChanged) {
       const center = centerOf(entity, this.#models)
-      if (b.key !== '' && (center[0] !== b.ox || center[1] !== b.oy || center[2] !== b.oz)) {
+      if (s.length !== 0 && (center[0] !== b.ox || center[1] !== b.oy || center[2] !== b.oz)) {
         // Joint anchors stay at the same point of the entity when its collider's center moves.
         const adjust = (anchor: number[]) => {
           anchor[0] += b.ox - center[0]
@@ -746,7 +772,28 @@ export class PhysicsWorld {
       b.cz = e.z + r[6] * b.ox + r[7] * b.oy + r[8] * b.oz
     }
     if (reset || shapeChanged) {
-      b.key = key
+      s[0] = e.mass
+      s[1] = e.w
+      s[2] = e.h
+      s[3] = e.d
+      s[4] = e.collider
+      s[5] = e.model
+      s[6] = e.colliderSize?.x
+      s[7] = e.colliderSize?.y
+      s[8] = e.colliderSize?.z
+      s[9] = e.colliderOffset.x
+      s[10] = e.colliderOffset.y
+      s[11] = e.colliderOffset.z
+      s[12] = e.rigidbody
+      s[13] = e.lockRotation
+      s[14] = e.lockRotationX
+      s[15] = e.lockRotationY
+      s[16] = e.lockRotationZ
+      s[17] = e.lockPositionX
+      s[18] = e.lockPositionY
+      s[19] = e.lockPositionZ
+      s[20] = e.gravityScale
+      s[21] = e.trigger
       const invMass = dynamic ? 1 / e.mass : 0
       b.invMass = invMass
       b.imx = e.lockPositionX ? 0 : invMass
@@ -1058,8 +1105,8 @@ export class PhysicsWorld {
     for (const [key, prev] of this.#prevTriggers) {
       if (!nowTriggers.has(key)) triggersOut.push(Object.freeze({ phase: 'exit', trigger: prev.trigger, other: prev.other }))
     }
-    this.#prevContacts = new Map([...nowContacts.entries()].map(([k, v]) => [k, { a: v.a, b: v.b }]))
-    this.#prevTriggers = new Map([...nowTriggers.entries()].map(([k, v]) => [k, { trigger: v.trigger, other: v.other }]))
+    this.#prevContacts = nowContacts
+    this.#prevTriggers = nowTriggers
     this.#contacts = Object.freeze(contactsOut)
     this.#triggers = Object.freeze(triggersOut)
   }
@@ -1152,6 +1199,8 @@ export class PhysicsWorld {
     this.#worldInertia(b)
     this.#holdLocks(b)
   }
+
+  readonly #turnBody = (body: Body, x: number, y: number, z: number): void => this.#turn(body as BodyState, x, y, z)
 
   // Turns a body about its center of mass by a rotation vector.
   #turn(b: BodyState, x: number, y: number, z: number): void {
@@ -1405,21 +1454,23 @@ export class PhysicsWorld {
   // One nonlinear Gauss-Seidel pass over a contact: pushes each point out along the normal from where the bodies now are.
   #solveContactPosition(p: Pair): void {
     const { a, b } = p
-    const n = [p.nx, p.ny, p.nz]
+    const nx = p.nx, ny = p.ny, nz = p.nz
+    const rA = contactA
+    const rB = contactB
     for (const c of p.points) {
-      const rA = toWorld(a.rot, c.lA)
-      const rB = toWorld(b.rot, c.lB)
+      mulM3(a.rot, c.lA[0], c.lA[1], c.lA[2], rA)
+      mulM3(b.rot, c.lB[0], c.lB[1], c.lB[2], rB)
       const dx = a.cx + rA[0] - (b.cx + rB[0])
       const dy = a.cy + rA[1] - (b.cy + rB[1])
       const dz = a.cz + rA[2] - (b.cz + rB[2])
-      const depth = c.depth - (dx * n[0] + dy * n[1] + dz * n[2])
+      const depth = c.depth - (dx * nx + dy * ny + dz * nz)
       const err = Math.max(0, Math.min(MAX_CORRECTION, depth - PENETRATION_SLOP)) * POSITION_BIAS
       if (err <= 0) continue
-      const k = effective(a, n[0], n[1], n[2], rA[0], rA[1], rA[2]) + effective(b, n[0], n[1], n[2], rB[0], rB[1], rB[2])
+      const k = effective(a, nx, ny, nz, rA[0], rA[1], rA[2]) + effective(b, nx, ny, nz, rB[0], rB[1], rB[2])
       if (!(k > 0)) continue
       const j = err / k
-      moveBy(a, n[0] * j, n[1] * j, n[2] * j, rA, (body, x, y, z) => this.#turn(body as BodyState, x, y, z))
-      moveBy(b, 0 - n[0] * j, 0 - n[1] * j, 0 - n[2] * j, rB, (body, x, y, z) => this.#turn(body as BodyState, x, y, z))
+      moveBy(a, nx * j, ny * j, nz * j, rA, this.#turnBody)
+      moveBy(b, 0 - nx * j, 0 - ny * j, 0 - nz * j, rB, this.#turnBody)
     }
   }
 

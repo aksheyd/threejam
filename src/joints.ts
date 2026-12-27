@@ -148,10 +148,20 @@ function conjQ(a: Q): Q {
 
 // The error of the current relative rotation from rest, in a's frame, as rel * conj(rest).
 function relError(j: Joint): Q {
-  const rel = mulQ(conjQ(quatOfBody(j.a)), quatOfBody(j.b))
-  let e = mulQ(rel, conjQ(j.rest))
-  if (e[3] < 0) e = [0 - e[0], 0 - e[1], 0 - e[2], 0 - e[3]]
-  return e
+  const a = quatOfBody(j.a)
+  const b = quatOfBody(j.b)
+  const ax = 0 - a[0], ay = 0 - a[1], az = 0 - a[2], aw = a[3]
+  const rx = aw * b[0] + ax * b[3] + ay * b[2] - az * b[1]
+  const ry = aw * b[1] - ax * b[2] + ay * b[3] + az * b[0]
+  const rz = aw * b[2] + ax * b[1] - ay * b[0] + az * b[3]
+  const rw = aw * b[3] - ax * b[0] - ay * b[1] - az * b[2]
+  const rest = j.rest
+  const sx = 0 - rest[0], sy = 0 - rest[1], sz = 0 - rest[2], sw = rest[3]
+  const x = rw * sx + rx * sw + ry * sz - rz * sy
+  const y = rw * sy - rx * sz + ry * sw + rz * sx
+  const z = rw * sz + rx * sy - ry * sx + rz * sw
+  const w = rw * sw - rx * sx - ry * sy - rz * sz
+  return w < 0 ? [0 - x, 0 - y, 0 - z, 0 - w] : [x, y, z, w]
 }
 
 // Takes the bodies' current poses as the joint's rest pose.
@@ -232,12 +242,18 @@ export interface Prepared {
 }
 
 // World anchors and their offsets from each center of mass.
-export function anchors(j: Joint): Prepared {
-  const pA = anchorWorld(j.a, j.la, [0, 0, 0])
-  const pB = anchorWorld(j.b, j.lb, [0, 0, 0])
-  const rA: Vec = [pA[0] - j.a.cx, pA[1] - j.a.cy, pA[2] - j.a.cz]
-  const rB: Vec = j.b === undefined ? [0, 0, 0] : [pB[0] - j.b.cx, pB[1] - j.b.cy, pB[2] - j.b.cz]
-  return { rA, rB, pA, pB }
+export function anchors(j: Joint, out?: Prepared): Prepared {
+  const pA = anchorWorld(j.a, j.la, out === undefined ? [0, 0, 0] : out.pA)
+  const pB = anchorWorld(j.b, j.lb, out === undefined ? [0, 0, 0] : out.pB)
+  const rA: Vec = out === undefined ? [0, 0, 0] : out.rA
+  const rB: Vec = out === undefined ? [0, 0, 0] : out.rB
+  rA[0] = pA[0] - j.a.cx
+  rA[1] = pA[1] - j.a.cy
+  rA[2] = pA[2] - j.a.cz
+  rB[0] = j.b === undefined ? 0 : pB[0] - j.b.cx
+  rB[1] = j.b === undefined ? 0 : pB[1] - j.b.cy
+  rB[2] = j.b === undefined ? 0 : pB[2] - j.b.cz
+  return out ?? { rA, rB, pA, pB }
 }
 
 const va = [0, 0, 0]
@@ -287,30 +303,32 @@ function angularPair(j: Joint, jx: number, jy: number, jz: number): void {
 
 // The 3×3 effective mass of the anchor pair, with locked linear axes left out.
 function blockK(j: Joint, rA: Vec, rB: Vec, k: number[]): void {
+  blockBody(j.a, rA, k)
+  if (j.b !== undefined) blockBody(j.b, rB, k)
+}
+
+function blockBody(body: Body, r: Vec, k: number[]): void {
+  k[0] += body.imx
+  k[4] += body.imy
+  k[8] += body.imz
+  if (!body.turns) return
+  const m = body.invI
+  const x = r[0], y = r[1], z = r[2]
   for (let i = 0; i < 3; i++) {
     const ex = i === 0 ? 1 : 0
     const ey = i === 1 ? 1 : 0
     const ez = i === 2 ? 1 : 0
-    for (const [body, r] of [
-      [j.a, rA],
-      [j.b, rB],
-    ] as const) {
-      if (body === undefined) continue
-      k[i * 3 + i] += i === 0 ? body.imx : i === 1 ? body.imy : body.imz
-      if (!body.turns) continue
-      // r × e
-      const tx = r[1] * ez - r[2] * ey
-      const ty = r[2] * ex - r[0] * ez
-      const tz = r[0] * ey - r[1] * ex
-      const m = body.invI
-      const ux = m[0] * tx + m[1] * ty + m[2] * tz
-      const uy = m[3] * tx + m[4] * ty + m[5] * tz
-      const uz = m[6] * tx + m[7] * ty + m[8] * tz
-      // (I⁻¹ (r × e)) × r
-      k[i] += uy * r[2] - uz * r[1]
-      k[3 + i] += uz * r[0] - ux * r[2]
-      k[6 + i] += ux * r[1] - uy * r[0]
-    }
+    // r × e
+    const tx = y * ez - z * ey
+    const ty = z * ex - x * ez
+    const tz = x * ey - y * ex
+    const ux = m[0] * tx + m[1] * ty + m[2] * tz
+    const uy = m[3] * tx + m[4] * ty + m[5] * tz
+    const uz = m[6] * tx + m[7] * ty + m[8] * tz
+    // (I⁻¹ (r × e)) × r
+    k[i] += uy * z - uz * y
+    k[3 + i] += uz * x - ux * z
+    k[6 + i] += ux * y - uy * x
   }
 }
 
@@ -324,17 +342,24 @@ function invertBlock(k: readonly number[], out: number[]): boolean {
     for (let i = 0; i < 9; i++) out[i] *= factor
     return out.every((v) => Number.isFinite(v))
   }
-  const free = [k[0] > 1e-12, k[4] > 1e-12, k[8] > 1e-12]
-  const m = k.slice()
-  for (let i = 0; i < 3; i++) {
-    if (free[i]) continue
-    for (let t = 0; t < 3; t++) {
-      m[i * 3 + t] = 0
-      m[t * 3 + i] = 0
-    }
-    m[i * 4] = 1
+  const free0 = k[0] > 1e-12
+  const free1 = k[4] > 1e-12
+  const free2 = k[8] > 1e-12
+  let a = k[0], b = k[1], c = k[2]
+  let d = k[3], e = k[4], f = k[5]
+  let g = k[6], h = k[7], i = k[8]
+  if (!free0) {
+    a = 1
+    b = c = d = g = 0
   }
-  const [a, b, c, d, e, f, g, h, i] = m
+  if (!free1) {
+    e = 1
+    b = d = f = h = 0
+  }
+  if (!free2) {
+    i = 1
+    c = f = g = h = 0
+  }
   const c00 = e * i - f * h
   const c01 = f * g - d * i
   const c02 = d * h - e * g
@@ -351,16 +376,20 @@ function invertBlock(k: readonly number[], out: number[]): boolean {
   out[6] = c02 * inv
   out[7] = (b * g - a * h) * inv
   out[8] = (a * e - b * d) * inv
-  for (let t = 0; t < 3; t++) {
-    if (free[t]) continue
-    out[t] = 0
-    out[3 + t] = 0
-    out[6 + t] = 0
-    out[t * 3] = 0
-    out[t * 3 + 1] = 0
-    out[t * 3 + 2] = 0
+  if (!free0) {
+    out[0] = out[1] = out[2] = 0
+    out[3] = out[6] = 0
   }
-  return out.every((v) => Number.isFinite(v))
+  if (!free1) {
+    out[3] = out[4] = out[5] = 0
+    out[1] = out[7] = 0
+  }
+  if (!free2) {
+    out[6] = out[7] = out[8] = 0
+    out[2] = out[5] = 0
+  }
+  for (let t = 0; t < 9; t++) if (!Number.isFinite(out[t])) return false
+  return true
 }
 
 interface Rows {
@@ -550,7 +579,7 @@ export function solveVelocity(j: Joint, rows: Rows, dt: number): void {
     return
   }
   for (let axis = 0; axis < 3; axis++) {
-    const n: Vec = [axis === 0 ? 1 : 0, axis === 1 ? 1 : 0, axis === 2 ? 1 : 0]
+    const n = AXES[axis]
     const k = effective(j.a, n[0], n[1], n[2], rA[0], rA[1], rA[2]) + (j.b === undefined ? 0 : effective(j.b, n[0], n[1], n[2], rB[0], rB[1], rB[2]))
     if (!(k > 0)) continue
     const u = velocityA(j, rA)
@@ -637,19 +666,30 @@ function turnBy(b: Body | undefined, jx: number, jy: number, jz: number, turn: (
   turn(b, m[0] * jx + m[1] * jy + m[2] * jz, m[3] * jx + m[4] * jy + m[5] * jz, m[6] * jx + m[7] * jy + m[8] * jz)
 }
 
+const positionA: Vec = [0, 0, 0]
+const positionB: Vec = [0, 0, 0]
+const positionS: Vec = [0, 0, 0]
+const positionT: Vec = [0, 0, 0]
+const positionInverse = [0, 0, 0, 0, 0, 0, 0, 0, 0]
+const positionAnchors: Prepared = { rA: [0, 0, 0], rB: [0, 0, 0], pA: [0, 0, 0], pB: [0, 0, 0] }
+const AXES: readonly Vec[] = [[1, 0, 0], [0, 1, 0], [0, 0, 1]]
+
+function clampPositionAngle(v: number): number {
+  return Math.max(-0.5, Math.min(0.5, v))
+}
+
 // One pass of the joint's position rows, pushing poses straight back toward the joint's hold.
 export function solvePosition(j: Joint, bias: number, maxMove: number, turn: (b: Body, x: number, y: number, z: number) => void): void {
   const init = j.init
   measure(j)
-  const clampAngle = (v: number) => Math.max(-0.5, Math.min(0.5, v))
   // Angular first.
   if (init.kind === 'fixed') {
     const e = relError(j)
     // Error of b relative to a in a's frame; turn a toward b.
-    const w = rotate(rotOf(j.a), 2 * e[0], 2 * e[1], 2 * e[2], [0, 0, 0])
+    const w = rotate(rotOf(j.a), 2 * e[0], 2 * e[1], 2 * e[2], positionA)
     for (let axis = 0; axis < 3; axis++) {
-      const n: Vec = [axis === 0 ? 1 : 0, axis === 1 ? 1 : 0, axis === 2 ? 1 : 0]
-      const err = clampAngle(w[0] * n[0] + w[1] * n[1] + w[2] * n[2]) * bias
+      const n = AXES[axis]
+      const err = clampPositionAngle(w[0] * n[0] + w[1] * n[1] + w[2] * n[2]) * bias
       const k = angularEffective(j.a, n[0], n[1], n[2]) + (j.b === undefined ? 0 : angularEffective(j.b, n[0], n[1], n[2]))
       if (!(k > 0) || err === 0) continue
       const lambda = err / k
@@ -657,16 +697,20 @@ export function solvePosition(j: Joint, bias: number, maxMove: number, turn: (b:
       turnBy(j.b, 0 - n[0] * lambda, 0 - n[1] * lambda, 0 - n[2] * lambda, turn)
     }
   } else if (init.kind === 'hinge') {
-    const axA = rotate(rotOf(j.a), j.axisA[0], j.axisA[1], j.axisA[2], [0, 0, 0])
-    const axB = rotate(rotOf(j.b), j.axisB[0], j.axisB[1], j.axisB[2], [0, 0, 0])
-    const s = rotate(rotOf(j.a), j.sideA[0], j.sideA[1], j.sideA[2], [0, 0, 0])
-    const t: Vec = [axA[1] * s[2] - axA[2] * s[1], axA[2] * s[0] - axA[0] * s[2], axA[0] * s[1] - axA[1] * s[0]]
+    const axA = rotate(rotOf(j.a), j.axisA[0], j.axisA[1], j.axisA[2], positionA)
+    const axB = rotate(rotOf(j.b), j.axisB[0], j.axisB[1], j.axisB[2], positionB)
+    const s = rotate(rotOf(j.a), j.sideA[0], j.sideA[1], j.sideA[2], positionS)
+    const t = positionT
+    t[0] = axA[1] * s[2] - axA[2] * s[1]
+    t[1] = axA[2] * s[0] - axA[0] * s[2]
+    t[2] = axA[0] * s[1] - axA[1] * s[0]
     // b's axis off a's, as a turn of a toward it.
     const ex = axA[1] * axB[2] - axA[2] * axB[1]
     const ey = axA[2] * axB[0] - axA[0] * axB[2]
     const ez = axA[0] * axB[1] - axA[1] * axB[0]
-    for (const n of [s, t]) {
-      const err = clampAngle(ex * n[0] + ey * n[1] + ez * n[2]) * bias
+    for (let axis = 0; axis < 2; axis++) {
+      const n = axis === 0 ? s : t
+      const err = clampPositionAngle(ex * n[0] + ey * n[1] + ez * n[2]) * bias
       const k = angularEffective(j.a, n[0], n[1], n[2]) + (j.b === undefined ? 0 : angularEffective(j.b, n[0], n[1], n[2]))
       if (!(k > 0) || err === 0) continue
       const lambda = err / k
@@ -676,23 +720,23 @@ export function solvePosition(j: Joint, bias: number, maxMove: number, turn: (b:
     if (init.limit !== undefined) {
       const [lo, hi] = init.limit
       const over = j.angle > hi ? hi - j.angle : j.angle < lo ? lo - j.angle : 0
-      if (over !== 0) positionTurn(j, axA, clampAngle(over) * bias, turn)
+      if (over !== 0) positionTurn(j, axA, clampPositionAngle(over) * bias, turn)
     }
   } else if (init.kind === 'ball') {
-    const axA = rotate(rotOf(j.a), j.axisA[0], j.axisA[1], j.axisA[2], [0, 0, 0])
-    const axB = rotate(rotOf(j.b), j.axisB[0], j.axisB[1], j.axisB[2], [0, 0, 0])
+    const axA = rotate(rotOf(j.a), j.axisA[0], j.axisA[1], j.axisA[2], positionA)
+    const axB = rotate(rotOf(j.b), j.axisB[0], j.axisB[1], j.axisB[2], positionB)
     if (init.swing !== undefined && j.swing > init.swing) {
       const n = normalize([axB[1] * axA[2] - axB[2] * axA[1], axB[2] * axA[0] - axB[0] * axA[2], axB[0] * axA[1] - axB[1] * axA[0]])
-      if (n !== undefined) positionTurn(j, n, clampAngle(init.swing - j.swing) * bias, turn)
+      if (n !== undefined) positionTurn(j, n, clampPositionAngle(init.swing - j.swing) * bias, turn)
     }
     if (init.twist !== undefined && j.swing < Math.PI - 1e-3) {
       const over = j.twist > init.twist[1] ? init.twist[1] - j.twist : j.twist < init.twist[0] ? init.twist[0] - j.twist : 0
       const mid = normalize([axA[0] + axB[0], axA[1] + axB[1], axA[2] + axB[2]])
-      if (over !== 0 && mid !== undefined) positionTurn(j, mid, clampAngle(over) * bias, turn)
+      if (over !== 0 && mid !== undefined) positionTurn(j, mid, clampPositionAngle(over) * bias, turn)
     }
   }
 
-  const { rA, rB, pA, pB } = anchors(j)
+  const { rA, rB, pA, pB } = anchors(j, positionAnchors)
   let ex = pA[0] - pB[0]
   let ey = pA[1] - pB[1]
   let ez = pA[2] - pB[2]
@@ -720,7 +764,7 @@ export function solvePosition(j: Joint, bias: number, maxMove: number, turn: (b:
   ez *= scale
   K.fill(0)
   blockK(j, rA, rB, K)
-  const invK = [0, 0, 0, 0, 0, 0, 0, 0, 0]
+  const invK = positionInverse
   if (invertBlock(K, invK)) {
     const jx = invK[0] * ex + invK[1] * ey + invK[2] * ez
     const jy = invK[3] * ex + invK[4] * ey + invK[5] * ez
@@ -731,7 +775,7 @@ export function solvePosition(j: Joint, bias: number, maxMove: number, turn: (b:
     return
   }
   for (let axis = 0; axis < 3; axis++) {
-    const n: Vec = [axis === 0 ? 1 : 0, axis === 1 ? 1 : 0, axis === 2 ? 1 : 0]
+    const n = AXES[axis]
     const err = ex * n[0] + ey * n[1] + ez * n[2]
     const k = effective(j.a, n[0], n[1], n[2], rA[0], rA[1], rA[2]) + (j.b === undefined ? 0 : effective(j.b, n[0], n[1], n[2], rB[0], rB[1], rB[2]))
     if (!(k > 0)) continue

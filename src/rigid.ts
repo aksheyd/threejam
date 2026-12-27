@@ -52,7 +52,7 @@ export interface BodyState extends Body {
   seen: boolean
   solid: boolean
   spawns: number
-  key: string
+  properties: unknown[]
   wxw: Written
   locked: readonly boolean[] | undefined
   asleep: boolean
@@ -82,7 +82,7 @@ export function newBody(entity: Stored): BodyState {
     invI: [0, 0, 0, 0, 0, 0, 0, 0, 0],
     dynamic: false, kinematic: false, turns: false, lx: false, ly: false, lz: false,
     kvx: 0, kvy: 0, kvz: 0, kwx: 0, kwy: 0, kwz: 0,
-    synced: false, seen: e.visible, solid: false, spawns: entity.spawns.count, key: '',
+    synced: false, seen: e.visible, solid: false, spawns: entity.spawns.count, properties: [],
     wxw: { x: 0, y: 0, z: 0, yaw: 0, pitch: 0, angle: 0, vYaw: 0, vPitch: 0, vAngle: 0, vx: 0, vy: 0, vz: 0 },
     locked: undefined, asleep: false, still: 0, island: UNSET, touching: new Set(), kprev: undefined,
     disturbed: false, carried: false, euler: [e.yaw, e.pitch, e.angle], rates: [0, 0, 0], rated: [0, 0, 0],
@@ -255,10 +255,6 @@ export function tangents(nx: number, ny: number, nz: number): [Vec3, Vec3] {
 
 export function toLocal(m: Mat3, v: Vec3): Vec3 {
   return [m[0] * v[0] + m[3] * v[1] + m[6] * v[2], m[1] * v[0] + m[4] * v[1] + m[7] * v[2], m[2] * v[0] + m[5] * v[1] + m[8] * v[2]]
-}
-
-export function toWorld(m: Mat3, v: Vec3): Vec3 {
-  return [m[0] * v[0] + m[1] * v[1] + m[2] * v[2], m[3] * v[0] + m[4] * v[1] + m[5] * v[2], m[6] * v[0] + m[7] * v[1] + m[8] * v[2]]
 }
 
 export function deepest(m: ManifoldShape): ContactPoint {
