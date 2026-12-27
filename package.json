@@ -41,6 +41,7 @@
     "threejam": "node src/cli.ts",
     "test": "node scripts/test.ts",
     "typecheck": "tsc -p .",
+    "test:performance": "node scripts/performance.ts",
     "build": "node scripts/build.ts",
     "test:package": "node scripts/verify-package.ts"
   },

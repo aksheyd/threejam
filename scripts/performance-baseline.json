@@ -1,0 +1,19 @@
+{
+  "description": "Fixed performance workloads. expectedHash is the required final state of the candidate. referenceMs is an informational median recorded in the environment below; for metrics workloads it is the overhead of collecting metrics. CI measures the base checkout live. Update with npm run test:performance -- --record.",
+  "environment": {"node":"v22.24.0","platform":"linux","arch":"x64","cpu":"Intel(R) Xeon(R) Processor"},
+  "workloads": [
+    {"name":"fps","mode":"simulation","game":"scripts/performance/fps","driver":"autopilot.ts","ticks":300,"repeats":1,"seed":0,"expectedHash":"b3e8da6aa3ca7ecd15084ed10a1604de9e17ea12ee22914354dc3db3d8f416ea","referenceMs":787.50175},
+    {"name":"ragdoll","mode":"simulation","game":"scripts/performance/ragdoll","driver":"autopilot.ts","ticks":600,"repeats":1,"seed":0,"expectedHash":"facbe6250b39ece753ec7fece233cb67e41e4b4d9b05dade5db4f0b87bb1134f","referenceMs":752.7982},
+    {"name":"breakout","mode":"simulation","game":"scripts/performance/breakout","driver":"autopilot.ts","ticks":600,"repeats":4,"seed":0,"expectedHash":"100eb60a8bf2c5fd42a0f76c3b40bc58de7a194cbaadcc25d07c0722d67ad345","referenceMs":255.78864399999998},
+    {"name":"2d-physics-500","mode":"simulation","game":"scripts/performance/2d-physics-500","driver":null,"ticks":60,"repeats":1,"seed":0,"expectedHash":"4ddf76e77fa461e5e3662c5785e5664e99c8a5f18bbcab558457defbca21dfa3","referenceMs":454.062835},
+    {"name":"3d-physics-300","mode":"simulation","game":"scripts/performance/3d-physics-300","driver":null,"ticks":120,"repeats":1,"seed":0,"expectedHash":"0731c8e1eb8166f2f36ed0490092ba9c84034b2ad8c3fc560392a276ec4e0d9a","referenceMs":362.65718400000003},
+    {"name":"benchmark-2d","mode":"simulation","game":"scripts/performance/benchmark-2d","driver":null,"ticks":1200,"repeats":4,"seed":0,"expectedHash":"a2e6d7c00cac77ab8be5a6b431aba9b24af22fa33abacca8c3e764db62317e77","referenceMs":168.00549199999995},
+    {"name":"benchmark-3d","mode":"simulation","game":"scripts/performance/benchmark-3d","driver":null,"ticks":1200,"repeats":1,"seed":0,"expectedHash":"d5f14fb0fbe0b6be39e3fb0d8ed750116ba55540df51e9dd8257787694bcfd16","referenceMs":213.55752999999999},
+    {"name":"sandbox-fps","mode":"sandbox","game":"scripts/performance/fps","driver":"autopilot.ts","ticks":300,"repeats":1,"seed":0,"expectedHash":"b3e8da6aa3ca7ecd15084ed10a1604de9e17ea12ee22914354dc3db3d8f416ea","referenceMs":1089.57411},
+    {"name":"sandbox-breakout","mode":"sandbox","game":"scripts/performance/breakout","driver":"autopilot.ts","ticks":600,"repeats":1,"seed":0,"expectedHash":"100eb60a8bf2c5fd42a0f76c3b40bc58de7a194cbaadcc25d07c0722d67ad345","referenceMs":237.484435},
+    {"name":"sandbox-2d-physics-500","mode":"sandbox","game":"scripts/performance/2d-physics-500","driver":null,"ticks":60,"repeats":1,"seed":0,"expectedHash":"4ddf76e77fa461e5e3662c5785e5664e99c8a5f18bbcab558457defbca21dfa3","referenceMs":604.6679670000001},
+    {"name":"sandbox-repeated-benchmark-2d","mode":"sandbox","game":"scripts/performance/benchmark-2d","driver":null,"ticks":60,"repeats":3,"seed":0,"expectedHash":"1e386fa73bca7e9e6ec32641ed80a97660c2c54f50fdd2107e253fda18ca4d05","referenceMs":407.0656830000001},
+    {"name":"metrics-breakout","mode":"metrics","game":"scripts/performance/breakout","driver":"autopilot.ts","ticks":600,"repeats":2,"seed":0,"expectedHash":"100eb60a8bf2c5fd42a0f76c3b40bc58de7a194cbaadcc25d07c0722d67ad345","referenceMs":-3.2854599999999152},
+    {"name":"metrics-sandbox-breakout","mode":"metrics-sandbox","game":"scripts/performance/breakout","driver":"autopilot.ts","ticks":600,"repeats":1,"seed":0,"expectedHash":"100eb60a8bf2c5fd42a0f76c3b40bc58de7a194cbaadcc25d07c0722d67ad345","referenceMs":-3.953540500000088}
+  ]
+}

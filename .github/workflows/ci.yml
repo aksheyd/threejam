@@ -112,3 +112,79 @@ jobs:
         run: npm run test:package
         env:
           CHROME_PATH: ${{ steps.chrome.outputs.chrome-path }}
+
+  performance:
+    name: Performance
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version: '26'
+          cache: npm
+
+      - run: npm ci
+
+      - name: Check out the base
+        id: base
+        env:
+          BEFORE: ${{ github.event.before }}
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+        run: |
+          base=""
+          if [ "$GITHUB_REF_TYPE" = tag ]; then
+            git fetch --no-tags origin '+refs/tags/v*:refs/tags/v*'
+            while read -r tag; do
+              if [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] && [ "$tag" != "$GITHUB_REF_NAME" ]; then
+                base=$(git rev-parse "$tag^{commit}")
+                break
+              fi
+            done < <(git tag --merged HEAD --list 'v[0-9]*' --sort=-v:refname)
+          elif [ "$GITHUB_EVENT_NAME" = pull_request ]; then
+            if git rev-parse --verify --quiet 'HEAD^2' > /dev/null; then
+              base=$(git rev-parse 'HEAD^1')
+            else
+              base="$PR_BASE"
+            fi
+          elif [ -n "$BEFORE" ] && [ "$BEFORE" != 0000000000000000000000000000000000000000 ]; then
+            base="$BEFORE"
+          fi
+
+          if [ -z "$base" ]; then
+            echo "No base commit; recording the current performance."
+            exit 0
+          fi
+          if ! git cat-file -e "$base^{commit}" 2>/dev/null; then
+            git fetch --no-tags --depth=1 origin "$base"
+          fi
+          dir="$RUNNER_TEMP/threejam-base"
+          git worktree add --detach "$dir" "$base"
+          if cmp -s package-lock.json "$dir/package-lock.json"; then
+            ln -s "$GITHUB_WORKSPACE/node_modules" "$dir/node_modules"
+          else
+            (cd "$dir" && npm ci)
+          fi
+          echo "dir=$dir" >> "$GITHUB_OUTPUT"
+
+      - name: Compare performance
+        env:
+          BASE_DIR: ${{ steps.base.outputs.dir }}
+        run: |
+          args=(--out "$RUNNER_TEMP/performance.json")
+          if [ -n "$BASE_DIR" ]; then args+=(--base "$BASE_DIR"); fi
+          if [ -n "$BASE_DIR" ] && [ "$GITHUB_REF_TYPE" = tag ]; then args+=(--release); fi
+          npm run test:performance -- "${args[@]}"
+
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        if: always()
+        with:
+          name: performance
+          path: ${{ runner.temp }}/performance.json
+          if-no-files-found: warn
